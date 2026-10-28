@@ -56,13 +56,14 @@ internal object HerdrKeys {
      * Returns true when Herdr accepts [spec] as a key of `pane.send_keys`.
      *
      * This function follows `normalize_api_key_alias` in `src/app/api_helpers.rs` and `parse_key_combo` in
-     * `src/config/keybinds.rs` of Herdr 0.9.5. Herdr 0.9.0 has no rule for a modifier and then `++`, so it does not
-     * accept `ctrl++`. Both versions accept `ctrl+plus`.
+     * `src/config/keybinds.rs` of Herdr 0.9.5. Herdr 0.9.5 also accepts a modifier and then `++`, for example
+     * `ctrl++`, but Herdr 0.9.0 and 0.9.1 do not. Thus this function does not accept that form. All these versions
+     * accept `ctrl+plus`.
      */
     fun isSupportedName(spec: String): Boolean {
         val key = spec.trim()
         if (key in KEY_ALIASES) return true
-        if (key.endsWith("++")) return isModifierCombo(key.dropLast(2))
+        if (key.endsWith("++")) return false
         var keyPart: String? = null
         for (part in key.split('+')) {
             val trimmed = part.trim()
@@ -87,10 +88,6 @@ internal object HerdrKeys {
         if (digits.length == name.length || digits.isEmpty() || digits.any { it !in '0'..'9' }) return false
         return digits.trimStart('0').let { it.length <= 3 && (it.toIntOrNull() ?: 0) <= 255 }
     }
-
-    /** Returns true when each `+` part of [combo] is a modifier token, as `parse_modifier_combo` requires. */
-    private fun isModifierCombo(combo: String): Boolean =
-        combo.split('+').all { it.trim().lowercase() in MODIFIERS }
 
     private fun named(event: ClientKeyEvent, base: String): HerdrKeyInput.Named? {
         val spec = buildString {

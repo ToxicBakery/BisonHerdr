@@ -1338,6 +1338,15 @@ internal class RealHerdrSshClient(
             return true
         }
 
+        // A paste over the limit does not go to Herdr, so it gets no optimistic echo. See buildCoalescedInputCommands.
+        if (event is ClientPaneInputEvent.Paste) {
+            val requestBytes = pasteRequestBytes(targetPaneId, event.text)
+            if (requestBytes > MAX_PASTE_REQUEST_BYTES) {
+                recordRefusedPaste(machine.id, requestBytes)
+                return false
+            }
+        }
+
         // Herdr keeps the scroll position when input arrives. Go back to the bottom, like a terminal,
         // so that the user sees the prompt and the echo.
         if ((paneScrolls[machine.id]?.get(targetPaneId)?.offsetFromBottom ?: 0u) > 0u) {
@@ -1449,15 +1458,7 @@ internal class RealHerdrSshClient(
                         isError = true,
                     )
                 },
-                onRefusedPaste = { requestBytes ->
-                    sshDebugLog.record(
-                        machineId = machine.id,
-                        tag = "RealSSH",
-                        message = "The paste request has $requestBytes bytes. The app does not send a paste over " +
-                            "$MAX_PASTE_REQUEST_BYTES bytes, so the client did not send it.",
-                        isError = true,
-                    )
-                },
+                onRefusedPaste = { requestBytes -> recordRefusedPaste(machine.id, requestBytes) },
             )
             if (coalescedRpcCommands.isEmpty()) continue
 
@@ -1617,9 +1618,12 @@ internal class RealHerdrSshClient(
             this.paneId = null
             this.kind = null
             if (value.isEmpty()) return
-            val line = paneInputLine(paneId, PaneInputKind.Paste, text = value)
-            val requestBytes = line.ndjsonLine.encodeToByteArray().size
-            if (requestBytes > MAX_PASTE_REQUEST_BYTES) onRefused(requestBytes) else lines += line
+            val requestBytes = pasteRequestBytes(paneId, value)
+            if (requestBytes > MAX_PASTE_REQUEST_BYTES) {
+                onRefused(requestBytes)
+            } else {
+                lines += paneInputLine(paneId, PaneInputKind.Paste, text = value)
+            }
         }
 
         /** Adds the Herdr key name [spec]. */
@@ -1660,6 +1664,32 @@ internal class RealHerdrSshClient(
         }
     }
 
+    /**
+     * Returns the bytes of the request line of a paste of [text] to [paneId]. The line has the longest `id`, so that
+     * [sendPaneInput] and [buildCoalescedInputCommands] get the same result for one paste.
+     */
+    private fun pasteRequestBytes(paneId: String, text: String): Int = buildJsonObject {
+        put("id", "in_${Long.MAX_VALUE}")
+        put("method", PaneInputKind.Paste.method)
+        put(
+            "params",
+            buildJsonObject {
+                put("pane_id", paneId)
+                put("text", text)
+            },
+        )
+    }.toString().encodeToByteArray().size
+
+    private fun recordRefusedPaste(machineId: String, requestBytes: Int) {
+        sshDebugLog.record(
+            machineId = machineId,
+            tag = "RealSSH",
+            message = "The paste request has $requestBytes bytes. The app does not send a paste over " +
+                "$MAX_PASTE_REQUEST_BYTES bytes, so the client did not send it.",
+            isError = true,
+        )
+    }
+
     /** Returns the pane input line of [kind] for [paneId], with [text] and [keys]. */
     private fun paneInputLine(
         paneId: String,
@@ -1695,10 +1725,11 @@ internal class RealHerdrSshClient(
      * batch.
      *
      * When Herdr answers `invalid_key` for a line, Herdr writes nothing of that line, and the batch script does not
-     * run the next input lines (see [appendBatchCommands]). This function then sends each key of that line in a
-     * separate request, and then the lines that did not run. Then only the unknown key does not get to the pane, and
-     * the pane gets the other input in the typed order. All batches run in one lock of the lane, so no other request
-     * of the lane, for example a key chord, gets to the pane between them.
+     * run the next input lines (see [appendBatchCommands]). The answer names the unknown key. This function then
+     * sends that line and the lines that did not run again, with no key of that name. Thus one more batch is enough
+     * for each unknown name, and the pane gets the other input in the typed order. When the answer does not name a
+     * key of the line, this function sends each key of that line in a separate request. All batches run in one lock
+     * of the lane, so no other request of the lane, for example a key chord, gets to the pane between them.
      *
      * A line that ran with no answer is a failure. For example, Herdr drops a request over its size limit with no
      * answer. This function writes an error to the debug log for such a line, and does not send it again.
@@ -1746,17 +1777,30 @@ internal class RealHerdrSshClient(
         }
         if (rejectedIndex < 0) return emptyList()
         val rejected = lines[rejectedIndex]
+        val notRun = lines.drop(rejectedIndex + 1).filter { answers[requestId(it)] == null }
         val message = runCatching {
             json.parseToJsonElement(answers.getValue(requestId(rejected))).jsonObject["error"]
                 ?.jsonObject?.get("message")?.jsonPrimitive?.content
         }.getOrNull()
+        // Herdr names the first unknown key: "unsupported key <name>" (`handle_pane_send_keys` in
+        // `src/app/api/panes.rs` of Herdr 0.9.5).
+        val unknownKey = message?.takeIf { it.startsWith(UNKNOWN_KEY_MESSAGE) }?.removePrefix(UNKNOWN_KEY_MESSAGE)
+        if (unknownKey == null || unknownKey !in keyLineOf(rejected)?.second.orEmpty()) {
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "Herdr did not accept a key ($message). The client sends each key of the request again.",
+                isError = true,
+            )
+            return splitRejectedLine(rejected) + notRun
+        }
         sshDebugLog.record(
             machineId = machine.id,
             tag = "RealSSH",
-            message = "Herdr did not accept a key ($message). The client sends the other input again.",
+            message = "Herdr has no key \"$unknownKey\". The client sends the other input again without that key.",
             isError = true,
         )
-        return splitRejectedLine(rejected) + lines.drop(rejectedIndex + 1).filter { answers[requestId(it)] == null }
+        return (listOf(rejected) + notRun).mapNotNull { withoutKey(it, unknownKey) }
     }
 
     /**
@@ -1765,13 +1809,31 @@ internal class RealHerdrSshClient(
      * Thus each split removes a key or a line, and [executePaneInputLines] always stops.
      */
     private fun splitRejectedLine(line: RemoteShellCommand.ApiBridgeLine): List<RemoteShellCommand.ApiBridgeLine> {
-        val params = runCatching {
-            json.parseToJsonElement(line.ndjsonLine).jsonObject["params"]?.jsonObject
-        }.getOrNull() ?: return emptyList()
-        val paneId = params["pane_id"]?.jsonPrimitive?.content ?: return emptyList()
-        val keys = (params["keys"] as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty()
+        val (paneId, keys) = keyLineOf(line) ?: return emptyList()
         if (keys.size < 2) return emptyList()
         return keys.map { paneInputLine(paneId, PaneInputKind.Keys, keys = listOf(it)) }
+    }
+
+    /**
+     * Returns [line] with no key named [key]. A `pane.send_keys` line that has no other key gives null. A line of an
+     * other method stays the same.
+     */
+    private fun withoutKey(line: RemoteShellCommand.ApiBridgeLine, key: String): RemoteShellCommand.ApiBridgeLine? {
+        val (paneId, keys) = keyLineOf(line) ?: return line
+        if (key !in keys) return line
+        val otherKeys = keys.filter { it != key }
+        return if (otherKeys.isEmpty()) null else paneInputLine(paneId, PaneInputKind.Keys, keys = otherKeys)
+    }
+
+    /** Returns the pane and the key names of a `pane.send_keys` [line], or null for a line of an other method. */
+    private fun keyLineOf(line: RemoteShellCommand.ApiBridgeLine): Pair<String, List<String>>? {
+        if (!line.ndjsonLine.contains("\"method\":\"${PaneInputKind.Keys.method}\"")) return null
+        val params = runCatching {
+            json.parseToJsonElement(line.ndjsonLine).jsonObject["params"]?.jsonObject
+        }.getOrNull() ?: return null
+        val paneId = params["pane_id"]?.jsonPrimitive?.content ?: return null
+        val keys = (params["keys"] as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty()
+        return paneId to keys
     }
 
     /** Returns the `id` of the request of [line], or an empty string. The client puts the `id` first. */
@@ -3675,6 +3737,9 @@ internal class RealHerdrSshClient(
         private const val OPTIMISTIC_ECHO_TTL_MS = 1_500L
         private const val MAX_OPTIMISTIC_EDITS = 128
         private const val PANE_SCROLL_ACCEPTED_RESPONSE = """{"id":"pane_scroll","result":{"type":"pane_scroll_queued"}}"""
+
+        /** The start of the message of an `invalid_key` answer. The name of the unknown key follows it. */
+        private const val UNKNOWN_KEY_MESSAGE = "unsupported key "
 
         /** The text of an `invalid_key` answer of Herdr, for a key name that Herdr does not know. */
         private const val INVALID_KEY_ANSWER = "\"code\":\"invalid_key\""

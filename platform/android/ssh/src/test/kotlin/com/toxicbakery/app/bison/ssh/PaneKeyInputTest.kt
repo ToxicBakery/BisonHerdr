@@ -48,12 +48,14 @@ class PaneKeyInputTest {
      * A Herdr 0.9.5 server for the input lane. It does not accept a request with a key name in [unknownKeys], and it
      * writes nothing of that request. Like the batch script, it then does not run the next pane input lines of the
      * batch. When [holdFirstBatch] is true, it holds the first batch until the test completes [release]. It gives no
-     * answer to a request with a method in [silentMethods].
+     * answer to a request with a method in [silentMethods]. When [nameUnknownKey] is false, its `invalid_key` answer
+     * does not name the key.
      */
     private class FakeHerdr(
         private val unknownKeys: Set<String> = emptySet(),
         private val holdFirstBatch: Boolean = false,
         private val silentMethods: Set<String> = emptySet(),
+        private val nameUnknownKey: Boolean = true,
     ) {
         val held = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -64,6 +66,10 @@ class PaneKeyInputTest {
         /** The input that the pane got. A named key shows as `<name>`, and a paste as `(paste:text)`. */
         val paneInput: String
             get() = synchronized(this) { written.toString() }
+
+        /** The number of batches that Herdr got. */
+        val batchCount: Int
+            get() = synchronized(this) { batches }
 
         /** The requests that Herdr did not accept. */
         val notAcceptedRequests: List<InputRequest>
@@ -96,7 +102,8 @@ class PaneKeyInputTest {
                         stopped = true
                         notAccepted += request
                         val key = request.keys.first { it in unknownKeys }
-                        appendLine("""{"id":"$id","error":{"code":"invalid_key","message":"unsupported key $key"}}""")
+                        val message = if (nameUnknownKey) "unsupported key $key" else "invalid key"
+                        appendLine("""{"id":"$id","error":{"code":"invalid_key","message":"$message"}}""")
                     }
 
                     else -> {
@@ -158,11 +165,10 @@ class PaneKeyInputTest {
 
     @Test
     fun theNameCheckAcceptsTheNamesThatHerdrAccepts() {
-        // Herdr 0.9.5 accepted each of these names in `pane.send_keys`. Herdr 0.9.0 does not accept "ctrl++" and
-        // "ctrl+shift+alt++", because it has no rule for a modifier and then "++".
+        // Herdr 0.9.5 accepted each of these names in `pane.send_keys`.
         val accepted = listOf(
             "Enter", "Esc", "Tab", "Backspace", "Up", "F5", "f12", "f0", "f255", "f", "shift+Tab", "ctrl+Right",
-            "alt+Left", "shift+Up", "ctrl+alt+c", "ctrl+space", "Space", "ctrl++", "ctrl+shift+alt++", "+", "C-c",
+            "alt+Left", "shift+Up", "ctrl+alt+c", "ctrl+space", "Space", "+", "C-c",
             "c-c", "a", "A", "é", "ctrl+é", "control+c", "meta+x", "super+x", "hyper+x", "cmd+x", "option+x", " Up ",
             "ctrl + c", "return", "bs", "double-quote", "ctrl+plus", "f0005",
         )
@@ -178,6 +184,9 @@ class PaneKeyInputTest {
             "alt+ ", "f256", "++", "ctrl", "ctrl+", "shift", "a+b", "", " ", "f\u0665", "f\u0660", "F\u0665",
         )
         notAccepted.forEach { assertFalse(HerdrKeys.isSupportedName(it), "\"$it\"") }
+        // Herdr 0.9.5 accepts a modifier and then "++", but Herdr 0.9.0 and 0.9.1 do not. The check follows the older
+        // versions, and the app sends "ctrl+plus".
+        listOf("ctrl++", "ctrl+shift+alt++").forEach { assertFalse(HerdrKeys.isSupportedName(it), "\"$it\"") }
     }
 
     @Test
@@ -366,6 +375,71 @@ class PaneKeyInputTest {
 
         awaitRealTime { fake.paneInput == "a<Up>$ESC[Hb" }
         assertEquals("a<Up>$ESC[Hb", fake.paneInput)
+        assertEquals(listOf(InputRequest("pane.send_keys", keys = listOf("Down", "Up"))), fake.notAcceptedRequests)
+        assertTrue(debugLog.entries.value.any { it.isError && it.message.contains("no key \"Down\"") })
+    }
+
+    @Test
+    fun manyRefusedKeysOfOneNameNeedOneResendBatch() = runBlocking {
+        val fake = FakeHerdr(unknownKeys = setOf("Down"), holdFirstBatch = true)
+        val client = client(fake)
+
+        assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, text("a").event))
+        withTimeout(TIMEOUT) { fake.held.await() }
+        // 15 "Down" keys, 15 "Up" keys, Home, and "b" go in one batch.
+        repeat(15) {
+            assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, keyInput(ClientKeyCode.Down).event))
+            assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, keyInput(ClientKeyCode.Up).event))
+        }
+        assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, keyInput(ClientKeyCode.Home).event))
+        assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, text("b").event))
+        fake.release.complete(Unit)
+
+        val expected = "a" + "<Up>".repeat(15) + "$ESC[Hb"
+        awaitRealTime { fake.paneInput == expected }
+        assertEquals(expected, fake.paneInput)
+        // The batch of "a", the batch that Herdr did not accept, and one resend batch.
+        assertEquals(3, fake.batchCount)
+    }
+
+    @Test
+    fun eachUnknownKeyNameNeedsOneResendBatch() = runBlocking {
+        val fake = FakeHerdr(unknownKeys = setOf("Down", "Left"), holdFirstBatch = true)
+        val client = client(fake)
+
+        assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, text("a").event))
+        withTimeout(TIMEOUT) { fake.held.await() }
+        for (code in listOf(ClientKeyCode.Down, ClientKeyCode.Up, ClientKeyCode.Left, ClientKeyCode.Right)) {
+            assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, keyInput(code).event))
+        }
+        fake.release.complete(Unit)
+
+        awaitRealTime { fake.paneInput == "a<Up><Right>" }
+        assertEquals("a<Up><Right>", fake.paneInput)
+        assertEquals(
+            listOf(
+                InputRequest("pane.send_keys", keys = listOf("Down", "Up", "Left", "Right")),
+                InputRequest("pane.send_keys", keys = listOf("Up", "Left", "Right")),
+            ),
+            fake.notAcceptedRequests,
+        )
+        assertEquals(4, fake.batchCount)
+    }
+
+    @Test
+    fun anAnswerWithNoKeyNameGivesARequestForEachKey() = runBlocking {
+        val fake = FakeHerdr(unknownKeys = setOf("Down"), holdFirstBatch = true, nameUnknownKey = false)
+        val client = client(fake)
+
+        assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, text("a").event))
+        withTimeout(TIMEOUT) { fake.held.await() }
+        for (item in AFTER_HELD_INPUT) {
+            assertTrue(client.sendPaneInput(MACHINE, ROUTE, PANE, item.event))
+        }
+        fake.release.complete(Unit)
+
+        awaitRealTime { fake.paneInput == "a<Up>$ESC[Hb" }
+        assertEquals("a<Up>$ESC[Hb", fake.paneInput)
         assertEquals(
             listOf(
                 InputRequest("pane.send_keys", keys = listOf("Down", "Up")),
@@ -373,7 +447,19 @@ class PaneKeyInputTest {
             ),
             fake.notAcceptedRequests,
         )
-        assertTrue(debugLog.entries.value.any { it.isError && it.message.contains("unsupported key Down") })
+    }
+
+    @Test
+    fun aPasteOverTheRequestLimitGetsNoEchoAndNoRequest() = runBlocking {
+        var batches = 0
+        val debugLog = SshDebugLog()
+        val client = countingClient(debugLog) { batches++ }
+        val large = ClientPaneInputEvent.Paste("p".repeat(RealHerdrSshClient.MAX_PASTE_REQUEST_BYTES))
+
+        // The client refuses the paste before the optimistic echo and before the input queue.
+        assertFalse(client.sendPaneInput(MACHINE, ROUTE, PANE, large))
+        assertEquals(0, batches)
+        assertTrue(debugLog.entries.value.any { it.isError && it.message.contains("did not send it") })
     }
 
     @Test
@@ -392,11 +478,9 @@ class PaneKeyInputTest {
 
             awaitRealTime { writtenInput(File(home, "input.log")) == "a<Up>$ESC[Hb" }
             assertEquals("a<Up>$ESC[Hb", writtenInput(File(home, "input.log")))
+            // The answer names "Down", so one resend without "Down" is enough.
             assertEquals(
-                listOf(
-                    InputRequest("pane.send_keys", keys = listOf("Down", "Up")),
-                    InputRequest("pane.send_keys", keys = listOf("Down")),
-                ),
+                listOf(InputRequest("pane.send_keys", keys = listOf("Down", "Up"))),
                 File(home, "not-accepted.log").readLines().map(::inputRequest),
             )
         }
