@@ -99,8 +99,10 @@ class SelectingSshBackendTest {
 
         assertEquals(real.submitPromptResult, realAnswer)
         assertEquals(simulated.submitPromptResult, fakeAnswer)
-        assertEquals(listOf("authenticate ${realMachine.id}", "submitPrompt ${realMachine.id}"), real.calls)
-        assertEquals(listOf("submitPrompt $FAKE_ID"), simulated.calls)
+        assertEquals(listOf("authenticate ${realMachine.id}", "submitPrompt ${realMachine.id} w1:p1"), real.calls)
+        assertEquals(listOf("submitPrompt $FAKE_ID w1:p1"), simulated.calls)
+        assertEquals(listOf("hello"), real.submittedPrompts)
+        assertEquals(listOf("hello"), simulated.submittedPrompts)
     }
 
     /** Calls each of the 7 [SshBackend] methods once for [machine], with [SshBackend.authenticate] first. */

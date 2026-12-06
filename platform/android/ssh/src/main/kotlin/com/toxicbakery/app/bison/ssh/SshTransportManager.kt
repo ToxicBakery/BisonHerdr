@@ -47,7 +47,7 @@ import kotlinx.serialization.json.putJsonObject
  * 3. `VerifyingUdpOrHello`: The backend looks for `mosh-server` on the host, except for an SSH-only machine. When
  *    the host has it, the backbone tells it in [ActiveBackbone.SshEndpoint.fallbackReason]. No Herdr hello occurs.
  * 4. `SyncingHerdrSnapshot`: The backend reads the Herdr snapshot and the visible panes, and starts its poll. The
- *    real backend runs `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `agent.prompt`,
+ *    real backend runs `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `pane.send_input`,
  *    and others) on persistent `sh` channels of the SSH session. This version does not run
  *    `herdr remote-client-bridge`.
  * 5. Background parking ([setSurfaceLease]) and the session checks after a network change ([onNetworkAvailable]
@@ -489,10 +489,20 @@ class SshTransportManager(
     }
 
     /**
-     * Submits a prompt from the Native Compose Prompt Composer to [paneId] / [agentName].
+     * Sends [prompt] to [paneId] on [machineId] as one paste and then `Enter` after a delay (issue #68).
      *
-     * If [machineId] is currently in [RoamingStatus.RoamingReconnect] or not yet connected, queues
-     * the prompt locally in [SshStateManager] to be flushed automatically on stream resume.
+     * When [machineId] is not connected or is in [RoamingStatus.RoamingReconnect], this function puts the prompt in
+     * the queue of [SshStateManager] and returns false. When the session comes back, [flushOfflinePrompts] calls this
+     * function for each queued prompt.
+     *
+     * This function uses [SshBackend.submitPrompt] for every pane, with or without [agentName]. It does not use
+     * `agent.prompt` for three reasons. First, `agent.prompt` runs on a different lane, so it does not keep the order
+     * with typed keys. Second, Herdr refuses `agent.prompt` for a blocked agent with `agent_blocked`, and the Reply
+     * action of an agent alert targets a blocked agent. Third, Herdr refuses `agent.prompt` for a pane with no known
+     * agent.
+     *
+     * Returns true when the backend gave an answer. Returns false when the prompt went to the queue, the machine has
+     * no profile, or the backend gave no answer.
      */
     suspend fun submitAgentPrompt(
         machineId: String,
@@ -517,21 +527,30 @@ class SshTransportManager(
             return false
         }
 
-        val request = if (!agentName.isNullOrBlank()) {
-            HerdrRpcBuilder.agentPrompt(
-                prompt = prompt,
-                paneId = paneId,
-                name = agentName,
+        val machine = activeMachines[machineId]
+        if (machine == null) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "PromptSubmit",
+                message = "No machine profile for $machineId; did not send prompt to $paneId",
+                isError = true,
             )
-        } else {
-            HerdrRpcBuilder.paneSendInput(
-                paneId = paneId,
-                text = prompt,
-                keys = listOf("Enter"),
-            )
+            return false
         }
-        sendEndpointCommand(machineId, request)
-        return true
+        val isMoshActive = sshStateManager.activeTransportBackbone.value[machineId] is ActiveBackbone.MoshUdp
+        val sent = backend.submitPrompt(
+            machine = machine,
+            route = proxyJumpTunnel.resolveRoute(machine),
+            paneId = paneId,
+            text = prompt,
+            isMoshActive = isMoshActive,
+        ) != null
+        sshDebugLog.record(
+            machineId = machineId,
+            tag = "PromptSubmit",
+            message = "Sent prompt (${prompt.length} chars) to $paneId as a paste and then Enter (ok=$sent)",
+        )
+        return sent
     }
 
     /**
