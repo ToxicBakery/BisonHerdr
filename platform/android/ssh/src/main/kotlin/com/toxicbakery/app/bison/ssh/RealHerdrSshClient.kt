@@ -1380,23 +1380,58 @@ internal class RealHerdrSshClient(
                 }
             }
 
-            FocusMethod.Pane, FocusMethod.Agent -> {
+            FocusMethod.Pane -> {
                 val paramsObj = parseParamsObject(request.paramsJson)
                 val paneId = paramsObj["pane_id"]?.jsonPrimitive?.content
                 if (!paneId.isNullOrBlank()) {
-                    sel.focusedPaneId = paneId
-                    val currentSnap = endpointSnapshotBus.snapshotFor(machineId)
-                    val pane = currentSnap?.panes?.firstOrNull { it.paneId == paneId }
-                    if (pane != null) {
-                        sel.focusedWorkspaceId = pane.workspaceId
-                        sel.focusedTabId = pane.tabId
-                    }
-                    discardRunningPolls(machineId)
-                    applyOptimisticPaneFocus(machineId, paneId)
+                    applyPaneSelection(machineId, sel, paneId, endpointSnapshotBus.snapshotFor(machineId))
+                }
+            }
+
+            FocusMethod.Agent -> {
+                val paramsObj = parseParamsObject(request.paramsJson)
+                val target = (paramsObj["target"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?.takeIf { it.isNotBlank() }
+                val currentSnap = endpointSnapshotBus.snapshotFor(machineId)
+                val paneId = if (target != null && currentSnap != null) {
+                    resolveAgentTargetPaneId(currentSnap, target)
+                } else {
+                    null
+                }
+                if (!paneId.isNullOrBlank()) {
+                    applyPaneSelection(machineId, sel, paneId, currentSnap)
                 }
             }
         }
     }
+
+    private fun applyPaneSelection(
+        machineId: String,
+        sel: ClientSelectionState,
+        paneId: String,
+        currentSnap: ClientShellSnapshot?,
+    ) {
+        sel.focusedPaneId = paneId
+        val pane = currentSnap?.panes?.firstOrNull { it.paneId == paneId }
+        if (pane != null) {
+            sel.focusedWorkspaceId = pane.workspaceId
+            sel.focusedTabId = pane.tabId
+        }
+        discardRunningPolls(machineId)
+        applyOptimisticPaneFocus(machineId, paneId)
+    }
+
+    /**
+     * Resolves an `agent.focus` [target] against [snapshot] with the Herdr rules. When a pane of [snapshot] has that
+     * pane ID, this function returns it. Else when one agent of [snapshot] has that name, this function returns the
+     * `paneId` of that agent. Else it returns null.
+     */
+    private fun resolveAgentTargetPaneId(snapshot: ClientShellSnapshot, target: String): String? =
+        if (snapshot.panes.any { it.paneId == target }) {
+            target
+        } else {
+            snapshot.agents.singleOrNull { it.name == target }?.paneId
+        }
 
     /**
      * Sends a pane input event in these steps:

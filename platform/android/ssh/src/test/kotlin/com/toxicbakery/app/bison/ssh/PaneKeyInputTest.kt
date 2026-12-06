@@ -312,7 +312,7 @@ class PaneKeyInputTest {
             client.executeEndpointRpc(
                 MACHINE,
                 ROUTE,
-                HerdrRpcBuilder.agentSendKeys(paneId = PANE, name = null, keys = listOf("Enter", "Home")),
+                HerdrRpcBuilder.agentSendKeys(target = PANE, keys = listOf("Enter", "Home")),
             ),
         )
         assertEquals(0, batches)

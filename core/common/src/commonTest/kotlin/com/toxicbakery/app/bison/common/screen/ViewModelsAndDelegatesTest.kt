@@ -7,6 +7,9 @@ import com.toxicbakery.app.bison.common.screen.machine.ConnectingMachineViewMode
 import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.protocol.AgentStatus
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientKeyEvent
+import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
@@ -19,14 +22,17 @@ import com.toxicbakery.app.bison.store.MachineStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ViewModelsAndDelegatesTest {
@@ -78,6 +84,48 @@ class ViewModelsAndDelegatesTest {
         assertEquals("Allow Bash: ./gradlew build?", federated[0].snippet)
         assertEquals(AgentStatus.Done, federated[1].agent.agentStatus)
         assertEquals(AgentStatus.Working, federated[2].agent.agentStatus)
+    }
+
+    @Test
+    fun approveAgentSendsOneEnterPaneInput() = runTest {
+        val requestManager = SshRequestManager()
+        val delegate = AgentActionDelegateImpl(requestManager, SemanticNotificationBus(), EndpointSnapshotBus())
+
+        delegate.approveAgent(machineId = "m1", paneId = "w1:p1", agentName = "claude")
+
+        val first = withTimeoutOrNull(1_000) { requestManager.bus.first() }
+        val second = withTimeoutOrNull(1_000) { requestManager.bus.first() }
+
+        assertEquals(
+            SshRequest.SendPaneInput(
+                machineId = "m1",
+                paneId = "w1:p1",
+                event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Enter)),
+            ),
+            first,
+        )
+        assertNull(second)
+    }
+
+    @Test
+    fun rejectAgentSendsOneEscapePaneInput() = runTest {
+        val requestManager = SshRequestManager()
+        val delegate = AgentActionDelegateImpl(requestManager, SemanticNotificationBus(), EndpointSnapshotBus())
+
+        delegate.rejectAgent(machineId = "m1", paneId = "w1:p1", agentName = "claude")
+
+        val first = withTimeoutOrNull(1_000) { requestManager.bus.first() }
+        val second = withTimeoutOrNull(1_000) { requestManager.bus.first() }
+
+        assertEquals(
+            SshRequest.SendPaneInput(
+                machineId = "m1",
+                paneId = "w1:p1",
+                event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Escape)),
+            ),
+            first,
+        )
+        assertNull(second)
     }
 
     @Test
