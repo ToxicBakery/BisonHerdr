@@ -383,7 +383,7 @@ The app uses the **Design 2 ("Zen Canvas")** architecture: **the full-bleed hard
    - **Right Agent Attention Pill (`🔴 1 Blocked · 1 Working · ☰ Agents`) & Split Pill (`◫ Splits`):**
      - Pulses when any agent across any federated machine enters `Blocked` or finishes (`Done`).
      - Tapping toggles the **Slide-Over Floating Agent Command Center Drawer** on the right side of the canvas without leaving or resizing the underlying terminal panes.
-     - The **Slide-Over Agent Command Center** lists all active agents across all connected machines sorted by priority (`Blocked` → `Done` → `Working` → `Idle`), fetching live bottom-buffer snippets via `agent.read` (using `source: "visible"` for `Working`/`Blocked` agents so alternate-screen TUIs never fail with `agent_not_idle`) or `pane.read` and providing **inline one-tap `[ ✓ Approve ]` (`ClientShellPaneInput` / `agent.send_keys`), `[ ✕ Reject ]`, and `[ Jump to Pane ]` (`pane.focus` / `agent.focus`) buttons**.
+     - The **Slide-Over Agent Command Center** lists all active agents across all connected machines sorted by priority (`Blocked` → `Done` → `Working` → `Idle`), fetching live bottom-buffer snippets via `agent.read` (using `source: "visible"` for `Working`/`Blocked` agents so alternate-screen TUIs never fail with `agent_not_idle`) or `pane.read` and providing **inline one-tap `[ ✓ Approve ]` (pane input on the `ClientShellPaneInput` / `pane.send_keys` path), `[ ✕ Reject ]`, and `[ Jump to Pane ]` (`pane.focus` / `agent.focus`) buttons**.
 3. **Ergonomic Split-Thumb Floating Bottom Controls:**
    - Designed specifically for holding a tablet with two hands (or typing on a split/floating keyboard):
    - **Left Thumb Cluster:** `[Esc]`, `[Tab]`, sticky/chorded `[Ctrl]`, `[Alt]`, `[^C]` (plus customizable quick keys like `[^B]`, `[/]`, `[|]`).
@@ -392,7 +392,7 @@ The app uses the **Design 2 ("Zen Canvas")** architecture: **the full-bleed hard
      - Sits ergonomically between the left and right thumb pads.
      - Shows contextual one-tap **`[ ✓ Approve ]`** / **`[ ✕ Reject ]`** buttons whenever the focused pane's agent is `Blocked`.
      - Tapping the prompt input expands into a multi-line native Compose `OutlinedTextField` card supporting **Gboard swipe typing, Android Voice Dictation, multi-line editing, image clipboard paste (`ClientMessage::ClipboardImage`, planned), and an offline prompt queue during a reconnect**.
-     - Submitting sends the prompt atomically (`agent.prompt` over a `herdr remote-api-bridge` SSH exec channel or `ClientShellPaneInput` `Paste` + `Enter`, tracking subsequent state transitions reactively via `shell.snapshot.v1`).
+     - The app sends the prompt as a paste with `pane.send_input`, and `Enter` 300 ms later with `pane.send_keys`. Both requests hold the input lane.
 
 ---
 
@@ -564,7 +564,7 @@ Both transport backbones are engineered so backgrounding the tablet app consumes
 3. **Actionable Android System Notifications (`BisonSessionService`):**
    - Runs as a `specialUse` `ForegroundService` (*"BisonHerdr: 2 machines (SSH)"*). The ongoing notification has a **Disconnect All** action. The service stops itself after 30 s with no connected machine, no connection in progress, and no started activity.
    - When an agent transitions to `Blocked` or `Done` (`SemanticNotification` or `ClientShellSnapshot` agent status change), posts a native Android notification with direct `PendingIntent` actions. **This version:** only the demo server sends these agent events, so a real host gives no agent alert. Agent alerts for real hosts are planned. The actions:
-     - **Approve (`Enter`)** — sends `Enter` to the blocked pane in the background (via `ClientMessage::ClientShellPaneInput` or a `herdr remote-api-bridge` `pane.send_keys` / `agent.send_keys` exec channel).
+     - **Approve (`Enter`)** — sends `Enter` to the blocked pane in the background as pane input (on the `ClientShellPaneInput` / `pane.send_keys` path).
      - **Reject (`Esc`)** — sends `Esc` to the blocked pane in the background.
      - **Inline Reply (`RemoteInput`)** — lets the user type or dictate a reply directly from the notification shade or smartwatch.
    - **Agent alerts for real hosts:** [Issue #53](https://github.com/ToxicBakery/BisonHerdr/issues/53) holds the work.

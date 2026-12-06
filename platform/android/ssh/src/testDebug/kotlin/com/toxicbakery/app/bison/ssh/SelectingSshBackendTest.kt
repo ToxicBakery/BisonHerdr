@@ -82,6 +82,29 @@ class SelectingSshBackendTest {
         assertSame(simulated, backend.backendFor(machine.id))
     }
 
+    @Test
+    fun submitPromptGoesToTheSelectedBackend() = runTest {
+        val realMachine = machine(id = "host-studio-local-ian", hostname = "studio.local")
+        val fakeMachine = machine(id = FAKE_ID, hostname = "100.64.0.12")
+        val realRoute = ProxyJumpTunnel().resolveRoute(realMachine)
+        val fakeRoute = ProxyJumpTunnel().resolveRoute(fakeMachine)
+        real.submitPromptResult = """{"id":"${PromptSubmission.ENTER_REQUEST_ID}","result":{"type":"real"}}"""
+        simulated.submitPromptResult = """{"id":"${PromptSubmission.ENTER_REQUEST_ID}","result":{"type":"simulated"}}"""
+
+        backend.authenticate(realMachine, realRoute)
+        fakeIds += realMachine.id
+
+        val realAnswer = backend.submitPrompt(realMachine, realRoute, "w1:p1", "hello", isMoshActive = false)
+        val fakeAnswer = backend.submitPrompt(fakeMachine, fakeRoute, "w1:p1", "hello", isMoshActive = false)
+
+        assertEquals(real.submitPromptResult, realAnswer)
+        assertEquals(simulated.submitPromptResult, fakeAnswer)
+        assertEquals(listOf("authenticate ${realMachine.id}", "submitPrompt ${realMachine.id} w1:p1"), real.calls)
+        assertEquals(listOf("submitPrompt $FAKE_ID w1:p1"), simulated.calls)
+        assertEquals(listOf("hello"), real.submittedPrompts)
+        assertEquals(listOf("hello"), simulated.submittedPrompts)
+    }
+
     /** Calls each of the 7 [SshBackend] methods once for [machine], with [SshBackend.authenticate] first. */
     private suspend fun callAllMethods(machine: HostMachine) {
         val route = ProxyJumpTunnel().resolveRoute(machine)

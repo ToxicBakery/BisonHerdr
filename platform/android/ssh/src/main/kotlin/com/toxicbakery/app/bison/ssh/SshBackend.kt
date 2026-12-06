@@ -5,6 +5,7 @@ import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import kotlin.time.Duration
+import kotlinx.coroutines.delay
 
 /**
  * Does the work of [SshTransportManager] that uses the connection to a machine.
@@ -53,6 +54,39 @@ interface SshBackend {
         request: ClientShellEndpointRequest,
         isMoshActive: Boolean,
     ): String?
+
+    /**
+     * Sends [text] to [paneId] on [machine] as one paste, and then sends `Enter` in a separate request (issue #68).
+     * The `Enter` request goes at least [PromptSubmission.ENTER_DELAY] after Herdr accepted the paste. No `Enter`
+     * request goes out after a refused paste or no answer. Returns the last answer, or null when the backend gave no
+     * answer.
+     *
+     * The default implementation sends both requests with [sendEndpointCommand] and waits on the client. A backend
+     * with an input lane overrides this function to keep the input order.
+     */
+    suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+        isMoshActive: Boolean,
+    ): String? {
+        val pasteRequest = PromptSubmission.pasteRequest(paneId = paneId, text = text)
+        val pasteAnswer = sendEndpointCommand(
+            machine = machine,
+            route = route,
+            request = pasteRequest,
+            isMoshActive = isMoshActive,
+        )
+        if (!PromptSubmission.accepted(pasteRequest, pasteAnswer)) return pasteAnswer
+        delay(PromptSubmission.ENTER_DELAY)
+        return sendEndpointCommand(
+            machine = machine,
+            route = route,
+            request = PromptSubmission.enterRequest(paneId = paneId),
+            isMoshActive = isMoshActive,
+        )
+    }
 
     /**
      * Sends one input [event] to [paneId] on [machine]. Returns false when the backend did not send it.
