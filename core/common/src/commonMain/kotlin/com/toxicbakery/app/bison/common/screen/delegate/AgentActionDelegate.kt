@@ -42,7 +42,20 @@ interface AgentActionDelegate {
         snippets: Map<String, String> = agentSnippets.value,
     ): List<FederatedAgentItem>
 
+    /**
+     * Sends one Enter key to [paneId] on [machineId] as pane input ([SshRequest.SendPaneInput]).
+     *
+     * Pane input goes on the Input lane, so it keeps the order with typed keys. It works for each pane, also for an
+     * agent that Herdr does not know.
+     */
     suspend fun approveAgent(machineId: String, paneId: String, agentName: String? = null)
+
+    /**
+     * Sends one Escape key to [paneId] on [machineId] as pane input ([SshRequest.SendPaneInput]).
+     *
+     * Pane input goes on the Input lane, so it keeps the order with typed keys. It works for each pane, also for an
+     * agent that Herdr does not know.
+     */
     suspend fun rejectAgent(machineId: String, paneId: String, agentName: String? = null)
     suspend fun focusAgentPane(machineId: String, paneId: String, agentName: String? = null)
     suspend fun requestAgentSnippet(
@@ -106,15 +119,6 @@ class AgentActionDelegateImpl(
                 event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Enter)),
             )
         )
-        sshRequestManager.emit(
-            SshRequest.SendEndpointCommand(
-                machineId = machineId,
-                request = HerdrRpcBuilder.agentSendKeys(
-                    target = paneId,
-                    keys = listOf("Enter"),
-                ),
-            )
-        )
     }
 
     override suspend fun rejectAgent(machineId: String, paneId: String, agentName: String?) {
@@ -123,15 +127,6 @@ class AgentActionDelegateImpl(
                 machineId = machineId,
                 paneId = paneId,
                 event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Escape)),
-            )
-        )
-        sshRequestManager.emit(
-            SshRequest.SendEndpointCommand(
-                machineId = machineId,
-                request = HerdrRpcBuilder.agentSendKeys(
-                    target = paneId,
-                    keys = listOf("Esc"),
-                ),
             )
         )
     }
