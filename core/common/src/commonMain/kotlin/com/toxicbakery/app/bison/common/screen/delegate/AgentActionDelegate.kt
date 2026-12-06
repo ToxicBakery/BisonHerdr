@@ -52,8 +52,8 @@ interface AgentActionDelegate {
         agentStatus: AgentStatus = AgentStatus.Working,
     )
     /**
-     * Sends the [prompt] of the composer as a paste, and then the Enter key: `agent.prompt` for an agent, or
-     * `pane.send_input` with the Enter key.
+     * Sends the [prompt] of the composer as a paste with `pane.send_input`, and then `Enter` 300 ms later with
+     * `pane.send_keys`.
      */
     suspend fun submitPrompt(
         machineId: String,

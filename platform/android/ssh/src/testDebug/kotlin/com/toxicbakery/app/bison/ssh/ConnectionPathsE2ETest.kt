@@ -27,6 +27,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 
@@ -499,6 +500,7 @@ class ConnectionPathsE2ETest {
 
         val logCountBeforeRoam = h.debugLog.entries.value.size
         h.transport.onNetworkAvailable(machineId)
+        advanceTimeBy(PromptSubmission.ENTER_DELAY * 2)
         runCurrent()
 
         assertEquals(RoamingStatus.Healthy, h.stateManager.roamingState.value[machineId])
@@ -508,12 +510,14 @@ class ConnectionPathsE2ETest {
         assertIs<ActiveBackbone.SshEndpoint>(h.stateManager.activeTransportBackbone.value[machineId])
         assertFalse(h.moshEngine.isSessionActive(machineId))
 
-        val rpcLogsAfterRoam = h.debugLog.entries.value
+        val promptLogsAfterRoam = h.debugLog.entries.value
             .drop(logCountBeforeRoam)
-            .filter { it.machineId == machineId && it.tag == "RPC" }
-        assertEquals(2, rpcLogsAfterRoam.size)
-        assertTrue(rpcLogsAfterRoam[0].message.contains("First prompt while switching Wi-Fi to 5G"))
-        assertTrue(rpcLogsAfterRoam[1].message.contains("Second prompt while switching Wi-Fi to 5G"))
+            .filter { it.machineId == machineId && it.tag == "PromptSubmit" }
+        assertEquals(2, promptLogsAfterRoam.size)
+        assertTrue(promptLogsAfterRoam[0].message.contains("${"First prompt while switching Wi-Fi to 5G".length}"))
+        assertTrue(promptLogsAfterRoam[1].message.contains("${"Second prompt while switching Wi-Fi to 5G".length}"))
+        assertFalse(promptLogsAfterRoam[0].message.contains("First prompt"))
+        assertFalse(promptLogsAfterRoam[1].message.contains("Second prompt"))
     }
 
     @Test

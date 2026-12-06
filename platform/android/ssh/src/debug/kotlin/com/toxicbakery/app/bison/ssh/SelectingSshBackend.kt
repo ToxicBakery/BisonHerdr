@@ -58,6 +58,14 @@ class SelectingSshBackend(
         isMoshActive: Boolean,
     ): String? = backendFor(machine.id).sendEndpointCommand(machine, route, request, isMoshActive)
 
+    override suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+        isMoshActive: Boolean,
+    ): String? = backendFor(machine.id).submitPrompt(machine, route, paneId, text, isMoshActive)
+
     override suspend fun sendInput(
         machine: HostMachine,
         route: ResolvedSshRoute,

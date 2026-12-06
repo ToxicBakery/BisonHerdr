@@ -1254,6 +1254,86 @@ internal class RealHerdrSshClient(
     }
 
     /**
+     * Sends [text] to [paneId] on [machine] as one paste, and then sends `Enter` in a separate request (issue #68).
+     *
+     * When a client sends the text and `Enter` in one `pane.send_input` request, Herdr writes both together. Claude
+     * Code then keeps the text in its input box and does not start a turn (Herdr issue 1878). Herdr `agent.prompt`
+     * waits 300 ms between the paste and `Enter` for this reason.
+     *
+     * The wait runs on the host with [PromptSubmission.hostSleepCommand], so network delay cannot shorten the gap.
+     * Both batches run in one [WorkerLane.Input] lock, so later input of [machine] waits until `Enter` goes out. When
+     * Herdr refuses the paste, this function sends no `Enter` request. Returns the output of the last batch, or null
+     * on an error or a paste over [MAX_HERDR_REQUEST_BYTES] bytes.
+     */
+    internal suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val pasteRequest = PromptSubmission.pasteRequest(paneId = paneId, text = text)
+        val pasteLine = HerdrRpcBuilder.toNdjsonLine(pasteRequest).trim()
+        val requestBytes = pasteLine.encodeToByteArray().size
+        if (requestBytes > MAX_HERDR_REQUEST_BYTES) {
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "The ${pasteRequest.method} request has $requestBytes bytes. Herdr reads at most " +
+                    "$MAX_HERDR_REQUEST_BYTES bytes, so the client did not send it.",
+                isError = true,
+            )
+            return@withContext null
+        }
+
+        val enterLine = HerdrRpcBuilder.toNdjsonLine(PromptSubmission.enterRequest(paneId = paneId)).trim()
+        runCatching {
+            awaitInputFlush(machine.id)
+            var sentFollowUp = false
+            val out = executeBatchOnLane(
+                machine = machine,
+                route = route,
+                lane = WorkerLane.Input,
+                commands = listOf(RemoteShellCommand.ApiBridgeLine(pasteLine)),
+                nextBatch = { output ->
+                    if (sentFollowUp || !PromptSubmission.accepted(pasteRequest, output)) {
+                        null
+                    } else {
+                        sentFollowUp = true
+                        buildList {
+                            add(RemoteShellCommand.Exec(PromptSubmission.hostSleepCommand()))
+                            add(RemoteShellCommand.ApiBridgeLine(enterLine))
+                            if (paneId.isNotBlank()) {
+                                add(RemoteShellCommand.ApiBridgeLine(buildPaneReadJsonLine(paneId)))
+                            }
+                        }
+                    }
+                },
+            )
+            if (paneId.isNotBlank()) {
+                val updatedAnsi = extractPaneAnsiFromResponse(out, paneId)
+                if (updatedAnsi != null) {
+                    updateFocusedPaneSurfaceFromInput(
+                        machineId = machine.id,
+                        paneId = paneId,
+                        paneAnsi = updatedAnsi,
+                        confirmedSeq = inputSequence.get(),
+                    )
+                }
+            }
+            out
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "Prompt submit error: ${err.message}",
+                isError = true,
+            )
+            null
+        }
+    }
+
+    /**
      * Sets the selection of [machineId] from a focus [request] at once, so that a switch of workspace, tab, or pane
      * shows at once. The caller holds the frame lock of the machine, so that a poll cannot parse the snapshot during
      * the change. After a change, the polls that started before the change publish nothing.
