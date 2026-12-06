@@ -2,15 +2,13 @@ package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.SshAuthMethod
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
-import com.toxicbakery.app.bison.protocol.ClientSurfaceSize
-import com.toxicbakery.app.bison.protocol.EndpointClientHello
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
-import com.toxicbakery.app.bison.protocol.MoshBootstrapConfig
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.SurfaceDeltaAssembler
 import java.io.IOException
@@ -32,22 +30,28 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
- * Android SSH2 + Herdr Endpoint Generation 1 transport coordinator.
+ * Android SSH transport coordinator for Herdr hosts.
  *
- * Implements the 4-phase Connection Lifecycle State Machine (`Part IV.1 & IV.2` of `01-core-app-design.md`):
- * 1. `AuthenticatingSsh` (via [AndroidKeystoreKeyManager] or `Password`, optionally via [ProxyJumpTunnel]).
- *    A machine with an [SshAuthMethod] that this version does not support fails before this phase (issue #23).
+ * Runs the connect steps of a machine (`Part IV.2` of `01-core-app-design.md` gives the target design):
+ * 1. `AuthenticatingSsh` (via [AndroidKeystoreKeyManager], `Password`, or a FIDO2 security key, optionally via
+ *    [ProxyJumpTunnel]). A machine with an [SshAuthMethod] that [featureFlags] does not support fails before this
+ *    phase (issue #23).
  * 2. `BootstrappingMoshOrBridge`: The backend selects the backbone ([SshBackend.negotiateBackbone]). This version
- *    has no Mosh transport (issue #22), so the backbone is always [ActiveBackbone.SshEndpoint]
- *    (`herdr remote-client-bridge --idle-timeout-v1` with `surface_active: true`). When the host has
- *    `mosh-server`, the backbone tells it in [ActiveBackbone.SshEndpoint.fallbackReason].
- * 3. `VerifyingUdpOrHello`: The Herdr Endpoint Gen 1 hello over the SSH session.
- * 4. Persistent Control Sideband (`herdr remote-client-bridge`) + multiplexed SSH2 `herdr remote-api-bridge` exec
- *    channels for `events.subscribe`, `pane.layout`, `agent.read` (`source: "visible"`), and `agent.prompt`.
- * 5. Zero-bandwidth background parking ([setSurfaceLease]) and `NetworkCallback` fast-roaming ([onNetworkAvailable]
- *    and [onNetworkLost]).
+ *    has no Mosh transport (issue #22), so the backbone is always [ActiveBackbone.SshEndpoint]: the SSH session of
+ *    the machine.
+ * 3. `VerifyingUdpOrHello`: The backend looks for `mosh-server` on the host, except for an SSH-only machine. When
+ *    the host has it, the backbone tells it in [ActiveBackbone.SshEndpoint.fallbackReason]. No Herdr hello occurs.
+ * 4. `SyncingHerdrSnapshot`: The backend reads the Herdr snapshot and the visible panes, and starts its poll. The
+ *    real backend runs `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `agent.prompt`,
+ *    and others) on persistent `sh` channels of the SSH session. This version does not run
+ *    `herdr remote-client-bridge`.
+ * 5. Background parking ([setSurfaceLease]) and the session checks after a network change ([onNetworkAvailable]
+ *    and [onNetworkLost]). While the surface lease is off, the poll reads no snapshot and no panes.
  *
  * The code for a Mosh backbone ([ActiveBackbone.MoshUdp] and [moshUdpEngine]) stays for issue #22, but the
  * backends never select it, and [MoshUdpEngine] starts no session.
@@ -72,6 +76,8 @@ class SshTransportManager(
     var proxyJumpTunnel: ProxyJumpTunnel = ProxyJumpTunnel(sshDebugLog = sshDebugLog),
     private val timeSource: TimeSource = TimeSource.Monotonic,
     private val promptScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    /** Decides which [SshAuthMethod] values the manager connects. See [SshAuthMethod.isSupported]. */
+    private val featureFlags: FeatureFlags = FeatureFlags(),
 ) {
     private val surfaceDeltaAssembler = SurfaceDeltaAssembler()
     private val activeMachines = ConcurrentHashMap<String, HostMachine>()
@@ -166,7 +172,13 @@ class SshTransportManager(
             )
 
             is SshRequest.TriggerNetworkRoam -> onNetworkAvailable(request.machineId)
-            is SshRequest.PromptHardwareKeyTouch -> sshStateManager.setHardwareKeyTouchPrompt(request)
+            // Only a HardwareKeySigner call puts a touch prompt, because only the call can stop when the user closes
+            // the prompt. A prompt from a request has no owner, so the manager ignores it.
+            is SshRequest.PromptHardwareKeyTouch -> sshDebugLog.record(
+                machineId = request.machineId,
+                tag = "FIDO2",
+                message = "Ignored a touch prompt request with no security key call",
+            )
         }
     }
 
@@ -212,7 +224,7 @@ class SshTransportManager(
         // A connect from the user removes the cause of an earlier stop.
         sshStateManager.clearHostKeyPrompt(machineId)
         sshStateManager.clearNeedsUser(machineId)
-        if (!machine.authMethod.isSupported) {
+        if (!machine.authMethod.isSupported(featureFlags)) {
             // The backend does not get the machine, so the app makes no network connection.
             sshDebugLog.record(
                 machineId = machineId,
@@ -230,9 +242,9 @@ class SshTransportManager(
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.AuthenticatingSsh)
         val proxy = machine.proxyJump
         if (machine.hostname.isBlank() || !machine.isValidPort ||
-            (proxy != null && (proxy.bastionHost.isBlank() || proxy.bastionPort !in 1..65535 || proxy.bastionHost.endsWith(".invalid")))
+            (proxy != null && (proxy.bastionHost.isBlank() || proxy.bastionPort !in 1..65535))
         ) {
-            val message = "Invalid or unreachable SSH/Bastion endpoint for ${machine.displayAddress}"
+            val message = "Invalid SSH or bastion endpoint for ${machine.displayAddress}"
             sshDebugLog.record(
                 machineId = machineId,
                 tag = "ProxyJump",
@@ -336,8 +348,8 @@ class SshTransportManager(
     }
 
     /**
-     * Disconnects [machineId] and clears its cached control streams. It also stops the Mosh session of the machine,
-     * but this version starts no Mosh session (issue #22).
+     * Disconnects [machineId] and clears its session state in the manager. It also stops the Mosh session of the
+     * machine, but this version starts no Mosh session (issue #22).
      */
     suspend fun disconnect(machineId: String) {
         releaseConnection(machineId)
@@ -354,21 +366,28 @@ class SshTransportManager(
     }
 
     /**
-     * Toggles the zero-bandwidth surface lease (`onStop()` -> `active = false`, `onStart()` -> `active = true`).
+     * Turns the surface lease of [machineId] on or off (`onStart()` -> `active = true`, `onStop()` -> `active = false`).
      *
      * - Sets the parked state of the Mosh session. This version has no Mosh session (issue #22).
-     * - Sends `client_shell.surface.set { active }` over the Herdr control stream.
-     * - When resuming (`active == true`), arms `endpoint.presentation.sync.v1` and replies with
-     *   `endpoint.presentation.ready.v1` as soon as the fresh [PaneSurfaceFrame] is committed.
+     * - While the lease is off, the poll of the backend reads no snapshot and no panes. Thus the SSH session stays
+     *   open with no terminal traffic. This version does not send `client_shell.surface.set` to the Herdr server.
+     * - When the lease comes on (`active == true`), the manager publishes the last [PaneSurfaceFrame] again with a
+     *   new presentation epoch, and the next poll reads the new state. The app does not send
+     *   `endpoint.presentation.ready.v1` in this version.
      */
     suspend fun setSurfaceLease(machineId: String, active: Boolean) {
         surfaceLeaseActive[machineId] = active
         moshUdpEngine.setParked(machineId, parked = !active)
         val leaseRequest = HerdrRpcBuilder.clientShellSurfaceSet(active = active)
+        val leaseText = if (active) {
+            "on: the poll reads the snapshot and the panes"
+        } else {
+            "off: the poll reads no snapshot and no panes"
+        }
         sshDebugLog.record(
             machineId = machineId,
             tag = "SurfaceLease",
-            message = "Dispatched ${leaseRequest.method} { active: $active }",
+            message = "Surface lease $leaseText. The app does not send ${leaseRequest.method} in this version.",
         )
 
         if (!active) {
@@ -376,67 +395,64 @@ class SshTransportManager(
         } else {
             val epoch = presentationEpochCounter.getAndIncrement().toULong()
             surfaceDeltaAssembler.onPresentationSync(machineId, epoch)
-            val currentSurface = paneSurfaceBus.surfaceFor(machineId)
-            if (currentSurface != null) {
+            // In the frame lock, a frame of the backend cannot occur between the read and the publish of the copy.
+            val readyControl = backend.withFrameLock(machineId) {
+                val currentSurface = paneSurfaceBus.surfaceFor(machineId) ?: return@withFrameLock null
                 val assembled = surfaceDeltaAssembler.commitFullFrame(
                     machineId = machineId,
                     frame = currentSurface.copy(presentationEpoch = epoch),
                 )
                 paneSurfaceBus.publish(machineId, assembled.frame)
-                val readyControl = assembled.presentationReadyControl
-                if (readyControl != null) {
-                    sshDebugLog.record(
-                        machineId = machineId,
-                        tag = "PresentationFence",
-                        message = "Sent ${readyControl.kind} ${readyControl.dataJson}",
-                    )
-                }
+                assembled.presentationReadyControl
+            }
+            if (readyControl != null) {
+                sshDebugLog.record(
+                    machineId = machineId,
+                    tag = "PresentationFence",
+                    message = "Resumed: published the last frame again with presentation epoch $epoch",
+                )
             }
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.Healthy)
         }
     }
 
     /**
-     * Routes a Herdr RPC over either `herdr remote-api-bridge` (`herdr.sock`) or
-     * `ClientMessage::ClientShellEndpointRequest` (`herdr-client.sock`):
-     * - In Mosh UDP mode (not in this version, issue #22), focus/navigation RPCs (`workspace.focus`, `tab.focus`,
-     *   `pane.focus`, `agent.focus`)
-     *   are always dispatched over `herdr.sock` ([MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode])
-     *   so `focus_all_shell_clients_on_default_target()` switches the Mosh `herdr` view.
-     * - Non-`client_shell` methods (`agent.read`, `pane.read`, `agent.prompt`, `pane.send_input`, `pane.layout`)
-     *   or requests sent while `surface_active == false` also use multiplexed SSH2 `herdr remote-api-bridge` channels.
+     * Sends a Herdr RPC to the backend of [machineId], and returns the response line of the backend. The real backend
+     * sends each request as a `herdr remote-api-bridge` line.
+     *
+     * When the machine has no profile, or when the backend gives no response, the manager returns an error response
+     * with the code [NO_RESPONSE_CODE]. Thus a caller cannot take a failed RPC for a success. A backend writes the
+     * cause of its error to the debug log, so the manager writes an error only for a machine with no profile.
      */
     suspend fun sendEndpointCommand(
         machineId: String,
         request: ClientShellEndpointRequest,
-    ): String? {
-        val backbone = sshStateManager.activeTransportBackbone.value[machineId]
-        val isMoshActive = backbone is ActiveBackbone.MoshUdp
-        val isLeaseActive = surfaceLeaseActive[machineId] != false
-
-        val useApiSocket = (isMoshActive && MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode(request.method)) ||
-            !MoshBootstrapConfig.isClientShellSupportedMethod(request.method) ||
-            !isLeaseActive
-
-        val transportLane = if (useApiSocket) API_BRIDGE_LANE else CLIENT_BRIDGE_LANE
-        val wireLine = HerdrRpcBuilder.toNdjsonLine(request).trim()
+    ): String {
+        val isMoshActive = sshStateManager.activeTransportBackbone.value[machineId] is ActiveBackbone.MoshUdp
         sshDebugLog.record(
             machineId = machineId,
             tag = "RPC",
-            message = "[$transportLane] $wireLine",
+            message = HerdrRpcBuilder.toNdjsonLine(request).trim(),
         )
         val machine = activeMachines[machineId]
-        val response = machine?.let {
-            backend.sendEndpointCommand(it, proxyJumpTunnel.resolveRoute(it), request, isMoshActive)
+        if (machine == null) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "RPC",
+                message = "No machine profile for $machineId; did not send ${request.method}",
+                isError = true,
+            )
+            return noResponseError(request, "The machine has no profile, so the app did not send ${request.method}")
         }
-        return response ?: """{"id":"${request.id}","result":{"type":"ok","lane":"$transportLane"}}"""
+        return backend.sendEndpointCommand(machine, proxyJumpTunnel.resolveRoute(machine), request, isMoshActive)
+            ?: noResponseError(request, "The backend gave no response for ${request.method}")
     }
 
     suspend fun sendEndpointCommand(
         machineId: String,
         method: String,
         paramsJson: String = "{}",
-    ): String? = sendEndpointCommand(
+    ): String = sendEndpointCommand(
         machineId = machineId,
         request = ClientShellEndpointRequest(
             id = "rpc_${presentationEpochCounter.getAndIncrement()}",
@@ -519,8 +535,9 @@ class SshTransportManager(
     }
 
     /**
-     * Resizes the remote terminal viewport (`ClientSurfaceSize(cols, rows)`) on the Herdr Endpoint control stream,
-     * and on the Mosh engine when it has a session. This version has no Mosh session (issue #22).
+     * Sets the viewport size of [machineId] in the backend, and in the Mosh engine when it has a session. The real
+     * backend draws the frame again for the new size from the last pane reads. It does not resize a terminal on the
+     * host. This version has no Mosh session (issue #22).
      */
     suspend fun resizeShell(
         machineId: String,
@@ -536,7 +553,7 @@ class SshTransportManager(
         sshDebugLog.record(
             machineId = machineId,
             tag = "Resize",
-            message = "Resized shell to ${cols}x$rows (cell=${cellWidthPx}x${cellHeightPx}px)",
+            message = "Set the viewport to ${cols}x$rows (cell=${cellWidthPx}x${cellHeightPx}px)",
         )
     }
 
@@ -655,8 +672,9 @@ class SshTransportManager(
         if (surfaceLeaseActive[machineId] == false) RoamingStatus.SurfaceParked else RoamingStatus.Healthy
 
     /**
-     * Restores [machineId] after the reconnect loop opened a new session. It sends `client_shell.surface.set
-     * { active: true }` again when the surface lease is on, reads the surface again, and sends the queued prompts.
+     * Restores [machineId] after the reconnect loop opened a new session. When the surface lease is on, it publishes
+     * the last frame again and sets [RoamingStatus.Healthy]. When the lease is off, it keeps
+     * [RoamingStatus.SurfaceParked]. Then it reads the surface again and sends the queued prompts.
      */
     private suspend fun restoreAfterReconnect(machineId: String) {
         val machine = activeMachines[machineId] ?: return
@@ -687,16 +705,11 @@ class SshTransportManager(
         backbone: ActiveBackbone,
     ) {
         val machineId = machine.id
-        val isMosh = backbone is ActiveBackbone.MoshUdp
-        val sidebandHello = EndpointClientHello(
-            surfaceSize = ClientSurfaceSize(cols = DEFAULT_COLS, rows = DEFAULT_ROWS),
-            surfaceActive = !isMosh,
-        )
         sshDebugLog.record(
             machineId = machineId,
-            tag = "ControlSideband",
-            message = "Started ${buildSshEndpointBridgeCommand()} (surface_active=${sidebandHello.surfaceActive}) + " +
-                "multiplexed ${buildSshApiBridgeCommand()} events.subscribe stream",
+            tag = "Surface",
+            message = "The backend reads the Herdr snapshot and the visible panes, and then polls them while the " +
+                "surface lease is on. The real backend runs herdr api snapshot and ${buildSshApiBridgeCommand()}.",
         )
         backend.openSurface(machine, route, backbone) {
             surfaceLeaseActive[machineId] != false
@@ -722,6 +735,8 @@ class SshTransportManager(
                 "InputRequired (${result.hostPort}, ${if (result.timedOut) "time limit" else "no UI"})"
 
             is SshAuthResult.InputCancelled -> "InputCancelled (${result.hostPort})"
+            is SshAuthResult.LocalNetworkBlocked ->
+                "LocalNetworkBlocked (${result.hostPort}${if (result.timedOut) ", time limit" else ""})"
         }
 
     /** Returns the host key prompt for [result], or null when [result] is not a host key rejection. */
@@ -754,6 +769,8 @@ class SshTransportManager(
             }
             is SshAuthResult.InputRequired -> causeOf(result)
             is SshAuthResult.InputCancelled -> NeedsUserCause.InputCancelled(result.hostPort)
+            is SshAuthResult.LocalNetworkBlocked ->
+                NeedsUserCause.LocalNetworkPermission(result.hostPort, result.timedOut)
             is SshAuthResult.NetworkError -> NeedsUserCause.Unreachable(detailOf(result.cause))
             is SshAuthResult.Failed -> causeOf(result.cause)
             // A login that passed needs nothing. Only an error in the caller gets here.
@@ -772,9 +789,12 @@ class SshTransportManager(
     private fun causeOf(error: Throwable): NeedsUserCause {
         val chain = generateSequence(error) { it.cause }.take(MAX_CAUSE_DEPTH).toList()
         val userInput = chain.filterIsInstance<UserInputException>().firstOrNull()
+        val hardwareKey = chain.filterIsInstance<HardwareKeyException>().firstOrNull()
         return when {
             userInput != null -> causeOf(userInput.result)
             chain.any { it is MissingSecretException } -> NeedsUserCause.PasswordMissing
+            // A security key error with an IOException cause is not a network error.
+            hardwareKey != null -> NeedsUserCause.Other(detailOf(hardwareKey))
             chain.any { it is IOException } -> NeedsUserCause.Unreachable(detailOf(error))
             else -> NeedsUserCause.Other(detailOf(error))
         }
@@ -821,8 +841,11 @@ class SshTransportManager(
 
     companion object {
         const val REMOTE_TABLET_CONFIG_PATH: String = "/tmp/herdr-bison-tablet.toml"
-        internal const val API_BRIDGE_LANE: String = "herdr remote-api-bridge (herdr.sock)"
-        internal const val CLIENT_BRIDGE_LANE: String = "herdr remote-client-bridge (herdr-client.sock)"
+        /**
+         * The error code of the response of [sendEndpointCommand] when the machine has no profile, or when the backend
+         * gives no response.
+         */
+        const val NO_RESPONSE_CODE: String = "no_response"
         internal val DEFAULT_COLS: UShort = 120u
         internal val DEFAULT_ROWS: UShort = 36u
 
@@ -843,8 +866,9 @@ class SshTransportManager(
         private const val MAX_CAUSE_DEPTH = 16
 
         /**
-         * The error text for a machine that uses [SshAuthMethod.HardwareSecurityKey]. This version does not
-         * support that method. Issue #23 (https://github.com/ToxicBakery/BisonHerdr/issues/23) adds FIDO2 keys.
+         * The error text for a machine that uses [SshAuthMethod.HardwareSecurityKey] when the build does not support
+         * it: [FeatureFlags.hardwareSecurityKeys] is false, or the key type is not FIDO2. Issue #23
+         * (https://github.com/ToxicBakery/BisonHerdr/issues/23) adds FIDO2 keys.
          */
         internal const val HARDWARE_KEY_NOT_SUPPORTED: String =
             "This version does not support hardware security keys (issue #23)"
@@ -852,23 +876,26 @@ class SshTransportManager(
         /**
          * Builds the SSH bootstrap command that probes `mosh-server`, writes the ephemeral tablet
          * `HERDR_CONFIG_PATH` config, and launches `mosh-server new -s -c 256 -l LANG=en_US.UTF-8 -p <port_range> -- env HERDR_CONFIG_PATH=<tablet_cfg> herdr`.
-         * No code runs this command in this version. Issue #22 adds the Mosh path.
+         * No code runs this command in this version. Issue #22 adds the Mosh path. The `herdr` command selects the
+         * Herdr session of the machine. See [HerdrCommand].
          */
         fun buildMoshServerBootstrapCommand(machine: HostMachine): String {
             val moshBin = machine.moshServerPath?.takeIf { it.isNotBlank() } ?: "mosh-server"
             val portRange = machine.moshUdpPortRange.ifBlank { HostMachine.DEFAULT_MOSH_UDP_PORT_RANGE }
-            val sessionArg = machine.herdrSessionName?.takeIf { it.isNotBlank() }?.let { " --session $it" }.orEmpty()
             return "command -v $moshBin >/dev/null 2>&1 && " +
                 "$moshBin new -s -c 256 -l LANG=en_US.UTF-8 -p $portRange -- " +
-                "env HERDR_CONFIG_PATH=$REMOTE_TABLET_CONFIG_PATH herdr$sessionArg"
+                "env HERDR_CONFIG_PATH=$REMOTE_TABLET_CONFIG_PATH ${HerdrCommand.of(machine)}"
         }
 
-        fun buildSshEndpointBridgeCommand(idleTimeoutV1: Boolean = true): String =
-            if (idleTimeoutV1) {
-                "herdr remote-client-bridge --idle-timeout-v1"
-            } else {
-                "herdr remote-client-bridge"
-            }
+        /** Returns the error response line of [request] with the code [NO_RESPONSE_CODE] and [message]. */
+        internal fun noResponseError(request: ClientShellEndpointRequest, message: String): String =
+            buildJsonObject {
+                put("id", request.id)
+                putJsonObject("error") {
+                    put("code", NO_RESPONSE_CODE)
+                    put("message", message)
+                }
+            }.toString()
 
         fun buildSshApiBridgeCommand(): String = "herdr remote-api-bridge"
     }
