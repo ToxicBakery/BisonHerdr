@@ -68,6 +68,21 @@ internal class RecordingSshBackend(
         return null
     }
 
+    /** The answer that [submitPrompt] returns. */
+    @Volatile
+    var submitPromptResult: String? = null
+
+    override suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+        isMoshActive: Boolean,
+    ): String? {
+        calls += "submitPrompt ${machine.id}"
+        return submitPromptResult
+    }
+
     override suspend fun sendInput(
         machine: HostMachine,
         route: ResolvedSshRoute,
