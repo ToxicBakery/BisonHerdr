@@ -42,7 +42,20 @@ interface AgentActionDelegate {
         snippets: Map<String, String> = agentSnippets.value,
     ): List<FederatedAgentItem>
 
+    /**
+     * Sends one Enter key to [paneId] on [machineId] as pane input ([SshRequest.SendPaneInput]).
+     *
+     * Pane input goes on the Input lane, so it keeps the order with typed keys. It works for each pane, also for an
+     * agent that Herdr does not know.
+     */
     suspend fun approveAgent(machineId: String, paneId: String, agentName: String? = null)
+
+    /**
+     * Sends one Escape key to [paneId] on [machineId] as pane input ([SshRequest.SendPaneInput]).
+     *
+     * Pane input goes on the Input lane, so it keeps the order with typed keys. It works for each pane, also for an
+     * agent that Herdr does not know.
+     */
     suspend fun rejectAgent(machineId: String, paneId: String, agentName: String? = null)
     suspend fun focusAgentPane(machineId: String, paneId: String, agentName: String? = null)
     suspend fun requestAgentSnippet(
@@ -51,14 +64,24 @@ interface AgentActionDelegate {
         agentName: String? = null,
         agentStatus: AgentStatus = AgentStatus.Working,
     )
+    /**
+     * Sends the [prompt] of the composer as a paste with `pane.send_input`, and then `Enter` 300 ms later with
+     * `pane.send_keys`.
+     */
     suspend fun submitPrompt(
         machineId: String,
         paneId: String,
         agentName: String?,
         prompt: String,
     )
+
+    /** Sends one key, with `pane.send_keys` or as the terminal bytes of the key. */
     suspend fun sendKeyEvent(machineId: String, paneId: String, keyEvent: ClientKeyEvent)
+
+    /** Sends the Herdr key name [chord], for example `ctrl+c`, with `pane.send_keys`. */
     suspend fun sendKeyChord(machineId: String, paneId: String, chord: String)
+
+    /** Sends [text] as typed input. See [ClientPaneInputEvent.TextCommit]. */
     suspend fun sendLiteralText(machineId: String, paneId: String, text: String)
 }
 
@@ -106,16 +129,6 @@ class AgentActionDelegateImpl(
                 event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Enter)),
             )
         )
-        sshRequestManager.emit(
-            SshRequest.SendEndpointCommand(
-                machineId = machineId,
-                request = HerdrRpcBuilder.agentSendKeys(
-                    paneId = paneId,
-                    name = agentName,
-                    keys = listOf("Enter"),
-                ),
-            )
-        )
     }
 
     override suspend fun rejectAgent(machineId: String, paneId: String, agentName: String?) {
@@ -126,23 +139,13 @@ class AgentActionDelegateImpl(
                 event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Escape)),
             )
         )
-        sshRequestManager.emit(
-            SshRequest.SendEndpointCommand(
-                machineId = machineId,
-                request = HerdrRpcBuilder.agentSendKeys(
-                    paneId = paneId,
-                    name = agentName,
-                    keys = listOf("Esc"),
-                ),
-            )
-        )
     }
 
     override suspend fun focusAgentPane(machineId: String, paneId: String, agentName: String?) {
         sshRequestManager.emit(
             SshRequest.SendEndpointCommand(
                 machineId = machineId,
-                request = HerdrRpcBuilder.agentFocus(paneId = paneId, name = agentName),
+                request = HerdrRpcBuilder.agentFocus(target = paneId),
             )
         )
     }
@@ -157,8 +160,7 @@ class AgentActionDelegateImpl(
             SshRequest.SendEndpointCommand(
                 machineId = machineId,
                 request = HerdrRpcBuilder.agentRead(
-                    paneId = paneId,
-                    name = agentName,
+                    target = paneId,
                     agentStatus = agentStatus,
                 ),
             )

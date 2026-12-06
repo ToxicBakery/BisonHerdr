@@ -183,7 +183,7 @@ class AgentAlertsTest {
 
     /** The fake `herdr` of [server] and its state. See the resource `fake-herdr-agents.sh`. */
     private class FakeHerdrHost(server: TestSshServer) {
-        private val state = File(server.homeDirectory, "state").apply { mkdirs() }
+        private val state = File(server.commandHome, "state").apply { mkdirs() }
         private val events = File(state, "events").apply { mkdirs() }
 
         init {

@@ -275,30 +275,38 @@ object HerdrRpcBuilder {
         },
     )
 
+    /**
+     * Builds an `agent.focus` request (`AgentTarget`).
+     *
+     * [target] is the public pane ID of an agent pane or the Herdr name of the agent. Herdr 0.9.1 to 0.9.5 does not
+     * accept a terminal ID.
+     */
     fun agentFocus(
-        paneId: String? = null,
-        name: String? = null,
+        target: String,
         requestId: String = "agent_focus",
     ): ClientShellEndpointRequest = buildRequest(
         id = requestId,
         method = "agent.focus",
         params = buildJsonObject {
-            paneId?.let { put("pane_id", it) }
-            name?.let { put("name", it) }
+            put("target", target)
         },
     )
 
+    /**
+     * Builds an `agent.send_keys` request (`AgentSendKeysParams`).
+     *
+     * [target] is the public pane ID of an agent pane or the Herdr name of the agent. Herdr 0.9.1 to 0.9.5 does not
+     * accept a terminal ID.
+     */
     fun agentSendKeys(
-        paneId: String? = null,
-        name: String? = null,
+        target: String,
         keys: List<String>,
         requestId: String = "agent_send_keys",
     ): ClientShellEndpointRequest = buildRequest(
         id = requestId,
         method = "agent.send_keys",
         params = buildJsonObject {
-            paneId?.let { put("pane_id", it) }
-            name?.let { put("name", it) }
+            put("target", target)
             put(
                 "keys",
                 buildJsonArray {
@@ -340,34 +348,35 @@ object HerdrRpcBuilder {
         },
     )
 
+    /**
+     * Builds an `agent.prompt` request (`AgentPromptParams`).
+     *
+     * [target] is the public pane ID of an agent pane or the Herdr name of the agent. Herdr 0.9.1 to 0.9.5 does not
+     * accept a terminal ID. Herdr waits 300 ms between the paste of [text] and Enter.
+     */
     fun agentPrompt(
-        prompt: String,
-        paneId: String? = null,
-        name: String? = null,
-        until: AgentStatus? = null,
-        timeoutMs: Long? = null,
+        target: String,
+        text: String,
         requestId: String = "agent_prompt",
     ): ClientShellEndpointRequest = buildRequest(
         id = requestId,
         method = "agent.prompt",
         params = buildJsonObject {
-            put("prompt", prompt)
-            paneId?.let { put("pane_id", it) }
-            name?.let { put("name", it) }
-            until?.let { put("until", it.wireName) }
-            timeoutMs?.let { put("timeout_ms", it) }
+            put("target", target)
+            put("text", text)
         },
     )
 
     /**
-     * Builds an `agent.read` request.
+     * Builds an `agent.read` request (`AgentReadParams`).
      *
-     * Uses `source = "visible"` automatically when [agentStatus] is [AgentStatus.Working] or
-     * [AgentStatus.Blocked] so alternate-screen coding agent TUIs never fail with `agent_not_idle`.
+     * [target] is the public pane ID of an agent pane or the Herdr name of the agent. Herdr 0.9.1 to 0.9.5 does not
+     * accept a terminal ID. When [sourceOverride] is null, this function sets `source` to `"visible"` for
+     * [AgentStatus.Working] and [AgentStatus.Blocked], and to `"recent"` for each other status. Thus alternate-screen
+     * agent TUIs do not fail with `agent_not_idle`.
      */
     fun agentRead(
-        paneId: String? = null,
-        name: String? = null,
+        target: String,
         agentStatus: AgentStatus = AgentStatus.Working,
         sourceOverride: String? = null,
         requestId: String = "agent_read",
@@ -380,8 +389,7 @@ object HerdrRpcBuilder {
             id = requestId,
             method = "agent.read",
             params = buildJsonObject {
-                paneId?.let { put("pane_id", it) }
-                name?.let { put("name", it) }
+                put("target", target)
                 put("source", resolvedSource)
             },
         )

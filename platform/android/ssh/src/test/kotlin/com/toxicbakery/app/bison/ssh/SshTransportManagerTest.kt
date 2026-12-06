@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.ssh
 
+import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.KnownHost
@@ -41,6 +42,11 @@ class SshTransportManagerTest {
     private val stateManager = SshStateManager()
 
     private val lanBox = HostMachine(id = "lan-box", name = "lan-box", hostname = "192.168.1.42", username = "ian")
+
+    /** The foreground state of the app. A test changes it as `MainActivity.onStart` and `onStop` do. */
+    @Volatile
+    private var inForeground = true
+    private val foreground = ForegroundState { inForeground }
     private val gpuRig = HostMachine(id = "gpu-rig", name = "gpu-rig", hostname = "192.168.1.44", username = "ian")
 
     /** Returns a manager that sends the queued prompts of a network check in the background scope of the test. */
@@ -48,6 +54,7 @@ class SshTransportManagerTest {
         backend: SshBackend,
         timeSource: TimeSource = TimeSource.Monotonic,
         surfaceBus: PaneSurfaceBus = PaneSurfaceBus(),
+        foregroundState: ForegroundState = ForegroundState.ALWAYS,
     ): SshTransportManager {
         return SshTransportManager(
             backend = backend,
@@ -57,6 +64,7 @@ class SshTransportManagerTest {
             paneSurfaceBus = surfaceBus,
             timeSource = timeSource,
             promptScope = backgroundScope,
+            foregroundState = foregroundState,
         )
     }
 
@@ -428,7 +436,8 @@ class SshTransportManagerTest {
         manager.onNetworkAvailable(lanBox.id)
         runCurrent()
 
-        assertEquals(listOf("checkLiveness lan-box", "sendEndpointCommand lan-box"), backend.calls)
+        assertEquals(listOf("checkLiveness lan-box", "submitPrompt lan-box w1:p1"), backend.calls)
+        assertEquals(listOf("Fix the test"), backend.submittedPrompts)
         assertEquals(RoamingStatus.Healthy, stateManager.roamingState.value[lanBox.id])
         assertTrue(stateManager.queuedPromptsForMachine(lanBox.id).isEmpty())
     }
@@ -437,7 +446,7 @@ class SshTransportManagerTest {
     fun aSlowPromptAfterACheckDoesNotStopTheNextNetworkEvent() = runTest {
         val promptSent = CompletableDeferred<Unit>()
         val timeSource = TestTimeSource()
-        val backend = RecordingSshBackend(onSendEndpointCommand = { promptSent.await() })
+        val backend = RecordingSshBackend(onSubmitPrompt = { promptSent.await() })
         val manager = manager(backend, timeSource)
         connectAll(manager, backend, lanBox)
         stateManager.setRoamingStatus(lanBox.id, RoamingStatus.RoamingReconnect)
@@ -446,7 +455,7 @@ class SshTransportManagerTest {
         // The check passes, and the prompt waits for a slow session.
         manager.onNetworkAvailable()
         runCurrent()
-        assertEquals(listOf("checkLiveness lan-box", "sendEndpointCommand lan-box"), backend.calls)
+        assertEquals(listOf("checkLiveness lan-box", "submitPrompt lan-box w1:p1"), backend.calls)
 
         // The network goes away while the prompt waits. The event does not wait for the prompt.
         manager.onNetworkLost()
@@ -459,7 +468,7 @@ class SshTransportManagerTest {
         promptSent.complete(Unit)
         runCurrent()
 
-        assertEquals(1, backend.calls.count { it == "sendEndpointCommand lan-box" }, backend.calls.toString())
+        assertEquals(1, backend.calls.count { it == "submitPrompt lan-box w1:p1" }, backend.calls.toString())
         assertTrue(stateManager.queuedPromptsForMachine(lanBox.id).isEmpty())
     }
 
@@ -501,7 +510,8 @@ class SshTransportManagerTest {
         events.onReconnected(lanBox.id)
 
         assertEquals(RoamingStatus.Healthy, stateManager.roamingState.value[lanBox.id])
-        assertEquals(listOf("refreshSurface lan-box", "sendEndpointCommand lan-box"), backend.calls)
+        assertEquals(listOf("refreshSurface lan-box", "submitPrompt lan-box w1:p1"), backend.calls)
+        assertEquals(listOf("Fix the test"), backend.submittedPrompts)
         assertTrue(stateManager.queuedPromptsForMachine(lanBox.id).isEmpty())
         assertTrue(
             debugLog.entries.value.any {
@@ -546,6 +556,101 @@ class SshTransportManagerTest {
         events.onReconnected(lanBox.id)
 
         assertEquals(RoamingStatus.SurfaceParked, stateManager.roamingState.value[lanBox.id])
+        assertFalse("refreshSurface lan-box" in backend.calls, "A parked surface must not read the surface")
+    }
+
+    @Test
+    fun aConnectThatCompletesAfterOnStopKeepsTheLeaseOffAndThePollReadsNothing() = runTest {
+        // onStop occurs during the connect. MainActivity sends no lease request, because the machine is not
+        // connected yet.
+        val backend = RecordingSshBackend(onOpenSurface = { inForeground = false })
+        val manager = manager(backend, foregroundState = foreground)
+
+        assertTrue(manager.connect(lanBox), debugLogDump())
+
+        assertTrue(stateManager.isMachineConnected(lanBox.id))
+        assertEquals(RoamingStatus.SurfaceParked, stateManager.roamingState.value[lanBox.id])
+        val pollGate = assertNotNull(backend.surfaceGates[lanBox.id])
+        assertFalse(pollGate(), "The poll must read no snapshot and no panes in the background")
+        // The connect turned the lease off. Only a lease request turns it on again.
+        inForeground = true
+        assertFalse(pollGate(), "The lease must stay off until onStart sends a lease request")
+    }
+
+    @Test
+    fun aLeaseRequestThatComesAfterOnStopKeepsTheLeaseOff() = runTest {
+        // The workspace screen sends a connect and then a lease request. onStop occurs during the connect, so the
+        // lease request comes from the control queue when the app is in the background.
+        val backend = RecordingSshBackend(onOpenSurface = { inForeground = false })
+        val manager = manager(backend, foregroundState = foreground)
+        assertTrue(manager.connect(lanBox), debugLogDump())
+
+        manager.handleRequest(SshRequest.SetSurfaceLease(lanBox.id, active = true))
+
+        assertEquals(RoamingStatus.SurfaceParked, stateManager.roamingState.value[lanBox.id])
+        assertFalse(assertNotNull(backend.surfaceGates[lanBox.id]).invoke())
+        assertTrue(
+            debugLog.entries.value.any { it.message == "The app is in the background, so the surface lease stays off." },
+            debugLogDump(),
+        )
+    }
+
+    @Test
+    fun aReconnectInTheBackgroundKeepsTheLeaseOffAndAnOnStartTurnsItOn() = runTest {
+        inForeground = false
+        val backend = RecordingSshBackend()
+        val manager = manager(backend, foregroundState = foreground)
+        connectAll(manager, backend, lanBox)
+        val events = assertNotNull(backend.sessionEvents)
+        val pollGate = assertNotNull(backend.surfaceGates[lanBox.id])
+
+        events.onReconnecting(lanBox.id, IOException("Connection reset"))
+        assertFalse(queuePrompt(manager), "The prompt was not queued")
+        events.onReconnected(lanBox.id)
+
+        assertEquals(RoamingStatus.SurfaceParked, stateManager.roamingState.value[lanBox.id])
+        assertFalse(pollGate(), "The poll must read nothing after a reconnect in the background")
+        // The reconnect reads no surface, but it sends the queued prompt.
+        assertEquals(listOf("submitPrompt lan-box w1:p1"), backend.calls)
+        assertTrue(stateManager.queuedPromptsForMachine(lanBox.id).isEmpty())
+
+        // onStart: MainActivity changes the foreground state, and then sends a lease request for each connected
+        // machine.
+        inForeground = true
+        manager.handleRequest(SshRequest.SetSurfaceLease(lanBox.id, active = true))
+
+        assertEquals(RoamingStatus.Healthy, stateManager.roamingState.value[lanBox.id])
+        assertTrue(pollGate(), "The poll must read again after onStart")
+    }
+
+    @Test
+    fun aNetworkCheckInTheBackgroundKeepsTheParkedStatus() = runTest {
+        inForeground = false
+        val backend = RecordingSshBackend()
+        val manager = manager(backend, foregroundState = foreground)
+        connectAll(manager, backend, lanBox)
+        assertEquals(RoamingStatus.SurfaceParked, stateManager.roamingState.value[lanBox.id])
+
+        manager.onNetworkLost()
+        assertEquals(RoamingStatus.RoamingReconnect, stateManager.roamingState.value[lanBox.id])
+        manager.onNetworkAvailable()
+
+        assertEquals(RoamingStatus.SurfaceParked, stateManager.roamingState.value[lanBox.id])
+        assertFalse(assertNotNull(backend.surfaceGates[lanBox.id]).invoke())
+    }
+
+    @Test
+    fun anOnStartDuringTheConnectTurnsTheLeaseOnWhenTheConnectCompletes() = runTest {
+        // The connect starts in the background. onStart occurs during the connect, and MainActivity sends no lease
+        // request, because the machine is not connected yet.
+        inForeground = false
+        val backend = RecordingSshBackend(onOpenSurface = { inForeground = true })
+        val manager = manager(backend, foregroundState = foreground)
+
+        assertTrue(manager.connect(lanBox), debugLogDump())
+
+        assertEquals(RoamingStatus.Healthy, stateManager.roamingState.value[lanBox.id])
+        assertTrue(assertNotNull(backend.surfaceGates[lanBox.id]).invoke(), "The poll must read in the foreground")
     }
 
     @Test
@@ -598,6 +703,46 @@ class SshTransportManagerTest {
         assertTrue(manager.connect(lanBox.id))
         assertNull(stateManager.needsUser.value[lanBox.id])
         assertTrue(stateManager.isMachineConnected(lanBox.id))
+    }
+
+    @Test
+    fun submitAgentPromptWithAndWithoutAnAgentNameCallsSubmitPrompt() = runTest {
+        val backend = RecordingSshBackend()
+        val manager = manager(backend)
+        connectAll(manager, backend, lanBox)
+
+        assertTrue(manager.submitAgentPrompt(lanBox.id, "w1:p1", agentName = "claude", prompt = "Fix the build"))
+        assertTrue(manager.submitAgentPrompt(lanBox.id, "w1:p2", agentName = null, prompt = "Run the tests"))
+
+        assertEquals(listOf("submitPrompt lan-box w1:p1", "submitPrompt lan-box w1:p2"), backend.calls)
+        assertTrue(backend.calls.none { it.startsWith("sendEndpointCommand") }, backend.calls.toString())
+        assertEquals(listOf("Fix the build", "Run the tests"), backend.submittedPrompts)
+        val promptLogs = debugLog.entries.value.filter { it.tag == "PromptSubmit" }
+        assertEquals(2, promptLogs.size, debugLogDump())
+        assertTrue(promptLogs[0].message.contains("${"Fix the build".length}"), promptLogs[0].message)
+        assertTrue(promptLogs[1].message.contains("${"Run the tests".length}"), promptLogs[1].message)
+        assertFalse(promptLogs[0].message.contains("Fix the build"), promptLogs[0].message)
+        assertFalse(promptLogs[1].message.contains("Run the tests"), promptLogs[1].message)
+
+        backend.submitPromptResult = null
+        assertFalse(manager.submitAgentPrompt(lanBox.id, "w1:p1", agentName = "claude", prompt = "Retry"))
+    }
+
+    @Test
+    fun submitAgentPromptWithNoMachineProfileReturnsFalseAndCallsNothing() = runTest {
+        val backend = RecordingSshBackend()
+        val manager = manager(backend)
+        stateManager.markMachineConnected("unknown-box", ActiveBackbone.SshEndpoint(rttMs = 1))
+
+        assertFalse(manager.submitAgentPrompt("unknown-box", "w1:p1", agentName = null, prompt = "Fix the test"))
+
+        assertTrue(backend.calls.isEmpty(), "The backend got ${backend.calls}")
+        assertTrue(stateManager.queuedPromptsForMachine("unknown-box").isEmpty())
+        assertEquals(
+            listOf("No machine profile for unknown-box; did not send prompt to w1:p1"),
+            errorMessages(),
+            debugLogDump(),
+        )
     }
 
     private fun knownHost(fingerprint: String): KnownHost = KnownHost(
