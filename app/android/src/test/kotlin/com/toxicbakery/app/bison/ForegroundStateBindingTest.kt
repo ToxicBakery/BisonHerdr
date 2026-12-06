@@ -4,6 +4,7 @@ import com.toxicbakery.app.bison.activity.StartedActivityCounter
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.ssh.ForegroundState
 import com.toxicbakery.app.bison.ssh.LocalNetworkGuard
+import com.toxicbakery.app.bison.ssh.LocalNetworkView
 import com.toxicbakery.app.bison.ssh.SshRequest
 import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.ssh.SshTransportManager
@@ -32,7 +33,7 @@ class ForegroundStateBindingTest {
         // The Application binds this directory and the local network guard with its Context.
         bindSingleton<StoreIOProvider>(tag = StoreIOProviderTags.SECRETS) { InMemoryStoreIOProvider() }
         bindSingleton<LocalNetworkGuard> {
-            LocalNetworkGuard(hasPermission = { true }, localPrefixes = { emptyList() })
+            LocalNetworkGuard(hasPermission = { true }, localNetwork = { LocalNetworkView.EMPTY })
         }
     }
 
