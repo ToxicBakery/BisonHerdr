@@ -4,6 +4,7 @@ import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration
 import kotlinx.coroutines.delay
@@ -12,25 +13,35 @@ import kotlinx.coroutines.delay
  * An [SshBackend] that records each call and opens no connection. [authenticate] returns [authResult].
  * A test can change [authResult] between two calls.
  *
- * [checkLiveness] waits for [livenessDelay] and then returns [liveness]. [openSurface] runs [onOpenSurface], and
- * [sendEndpointCommand] runs [onSendEndpointCommand], so that a test can make the step throw or wait.
- * [sessionEvents] is the receiver that [setSessionEvents] got, so that a test can send the events of a
- * reconnect loop. [withFrameLock] runs [onFrameLockEnd] after its block, so that a test can read the state at the
- * end of the lock.
+ * [checkLiveness] waits for [livenessDelay] and then returns [liveness]. [openSurface] runs [onOpenSurface],
+ * [sendEndpointCommand] runs [onSendEndpointCommand], and [submitPrompt] runs [onSubmitPrompt], so that a test can
+ * make the step throw or wait. [sessionEvents] is the receiver that [setSessionEvents] got, so that a test can send
+ * the events of a reconnect loop. [withFrameLock] runs [onFrameLockEnd] after its block, so that a test can read the
+ * state at the end of the lock. [surfaceGates] keeps the poll gate of each machine from [openSurface].
  */
 internal class RecordingSshBackend(
     @Volatile var authResult: SshAuthResult = SshAuthResult.Success,
     @Volatile var liveness: LivenessResult = LivenessResult.Live,
     private val onOpenSurface: (suspend () -> Unit)? = null,
     private val onSendEndpointCommand: (suspend () -> Unit)? = null,
+    private val onSubmitPrompt: (suspend () -> Unit)? = null,
 ) : SshBackend {
 
     /** One entry for each call: the method name and the machine id, for example `resize workbox`. */
     val calls: MutableList<String> = CopyOnWriteArrayList()
 
+    /** The prompt texts that [submitPrompt] got, in sequence. */
+    val submittedPrompts: MutableList<String> = CopyOnWriteArrayList()
+
     /** The time that each liveness check takes. */
     @Volatile
     var livenessDelay: Duration = Duration.ZERO
+
+    /**
+     * The `isSurfaceActive` function of the last [openSurface] call of each machine. A real backend reads the
+     * snapshot and the panes in its poll only while this function returns true.
+     */
+    val surfaceGates: MutableMap<String, () -> Boolean> = ConcurrentHashMap()
 
     /** The receiver of the reconnect events, or null before [setSessionEvents]. */
     @Volatile
@@ -54,6 +65,7 @@ internal class RecordingSshBackend(
         isSurfaceActive: () -> Boolean,
     ) {
         calls += "openSurface ${machine.id}"
+        surfaceGates[machine.id] = isSurfaceActive
         onOpenSurface?.invoke()
     }
 
@@ -66,6 +78,23 @@ internal class RecordingSshBackend(
         calls += "sendEndpointCommand ${machine.id}"
         onSendEndpointCommand?.invoke()
         return null
+    }
+
+    /** The answer that [submitPrompt] returns. */
+    @Volatile
+    var submitPromptResult: String? = """{"id":"${PromptSubmission.ENTER_REQUEST_ID}","result":{"type":"ok"}}"""
+
+    override suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+        isMoshActive: Boolean,
+    ): String? {
+        calls += "submitPrompt ${machine.id} $paneId"
+        submittedPrompts += text
+        onSubmitPrompt?.invoke()
+        return submitPromptResult
     }
 
     override suspend fun sendInput(
