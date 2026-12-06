@@ -21,6 +21,9 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class FakeHerdrServerTest {
 
@@ -131,5 +134,114 @@ class FakeHerdrServerTest {
         // An id with no store entry gets an ad hoc machine that the server made.
         assertTrue(fakeServer.handleConnect("demo-adhoc"))
         assertTrue(fakeServer.isFakeMachine("demo-adhoc"))
+    }
+
+    @Test
+    fun agentEndpointCommandsResolveTargetAndRejectInvalidParams() = runTest {
+        val snapshotBus = EndpointSnapshotBus()
+        val fakeServer = FakeHerdrServer(
+            machineStore = null,
+            sshStateManager = SshStateManager(),
+            sshDebugLog = SshDebugLog(),
+            endpointSnapshotBus = snapshotBus,
+            paneSurfaceBus = PaneSurfaceBus(),
+            semanticNotificationBus = SemanticNotificationBus(),
+        )
+        fakeServer.enable()
+
+        // Focus by agent pane ID switches focus from w1:p1 to w1:p3.
+        val focusByPaneReq = HerdrRpcBuilder.agentFocus(target = "w1:p3")
+        val focusByPaneResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", focusByPaneReq.method, focusByPaneReq.paramsJson),
+        )
+        assertEquals(
+            "w1:p3",
+            Json.parseToJsonElement(focusByPaneResp).jsonObject
+                .getValue("result").jsonObject
+                .getValue("pane_id").jsonPrimitive.content,
+        )
+        assertEquals("w1:p3", snapshotBus.snapshotFor("workbox")?.focusedPaneId)
+
+        // Focus by agent name switches focus back to w1:p1 (claude).
+        val focusByNameReq = HerdrRpcBuilder.agentFocus(target = "claude")
+        val focusByNameResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", focusByNameReq.method, focusByNameReq.paramsJson),
+        )
+        assertEquals(
+            "w1:p1",
+            Json.parseToJsonElement(focusByNameResp).jsonObject
+                .getValue("result").jsonObject
+                .getValue("pane_id").jsonPrimitive.content,
+        )
+        assertEquals("w1:p1", snapshotBus.snapshotFor("workbox")?.focusedPaneId)
+
+        // The old params form with no target fails with invalid_request and does not change the pane.
+        val snapshotBeforeOldPrompt = assertNotNull(snapshotBus.snapshotFor("workbox"))
+        val titleBeforeOldPrompt = snapshotBeforeOldPrompt.agents.first { it.paneId == "w1:p1" }.title
+        val oldPromptResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", "agent.prompt", """{"pane_id":"w1:p1","prompt":"x"}"""),
+        )
+        assertEquals(
+            "invalid_request",
+            Json.parseToJsonElement(oldPromptResp).jsonObject
+                .getValue("error").jsonObject
+                .getValue("code").jsonPrimitive.content,
+        )
+        val snapshotAfterOldPrompt = assertNotNull(snapshotBus.snapshotFor("workbox"))
+        assertEquals(snapshotBeforeOldPrompt.revision, snapshotAfterOldPrompt.revision)
+        assertEquals(titleBeforeOldPrompt, snapshotAfterOldPrompt.agents.first { it.paneId == "w1:p1" }.title)
+
+        // An empty text fails with empty_agent_prompt and does not change the pane.
+        val emptyPromptReq = HerdrRpcBuilder.agentPrompt(target = "w1:p1", text = "")
+        val emptyPromptResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", emptyPromptReq.method, emptyPromptReq.paramsJson),
+        )
+        assertEquals(
+            "empty_agent_prompt",
+            Json.parseToJsonElement(emptyPromptResp).jsonObject
+                .getValue("error").jsonObject
+                .getValue("code").jsonPrimitive.content,
+        )
+        val snapshotAfterEmptyPrompt = assertNotNull(snapshotBus.snapshotFor("workbox"))
+        assertEquals(snapshotBeforeOldPrompt.revision, snapshotAfterEmptyPrompt.revision)
+        assertEquals(titleBeforeOldPrompt, snapshotAfterEmptyPrompt.agents.first { it.paneId == "w1:p1" }.title)
+
+        // An unknown target fails with agent_not_found and does not change the blocked agent.
+        val missingTargetReq = HerdrRpcBuilder.agentSendKeys(target = "missing", keys = listOf("Enter"))
+        val missingTargetResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", missingTargetReq.method, missingTargetReq.paramsJson),
+        )
+        assertEquals(
+            "agent_not_found",
+            Json.parseToJsonElement(missingTargetResp).jsonObject
+                .getValue("error").jsonObject
+                .getValue("code").jsonPrimitive.content,
+        )
+        assertEquals(
+            AgentStatus.Blocked,
+            snapshotBus.snapshotFor("workbox")?.agents?.first { it.name == "claude" }?.agentStatus,
+        )
+    }
+
+    @Test
+    fun agentPromptAcceptsTextOfOneSpace() = runTest {
+        val fakeServer = FakeHerdrServer(
+            machineStore = null,
+            sshStateManager = SshStateManager(),
+            sshDebugLog = SshDebugLog(),
+            endpointSnapshotBus = EndpointSnapshotBus(),
+            paneSurfaceBus = PaneSurfaceBus(),
+            semanticNotificationBus = SemanticNotificationBus(),
+        )
+        fakeServer.enable()
+
+        val spacePromptReq = HerdrRpcBuilder.agentPrompt(target = "w1:p1", text = " ")
+        val spacePromptResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", spacePromptReq.method, spacePromptReq.paramsJson),
+        )
+        val result = Json.parseToJsonElement(spacePromptResp).jsonObject
+            .getValue("result").jsonObject
+        assertEquals("agent_prompted", result.getValue("type").jsonPrimitive.content)
+        assertEquals("w1:p1", result.getValue("pane_id").jsonPrimitive.content)
     }
 }

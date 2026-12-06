@@ -92,6 +92,7 @@
     <string name="machine_field_mosh_path_label">Custom mosh-server Path (Optional)</string>
     <string name="machine_transport_mosh_planned_hint">This version connects each machine over SSH. Mosh UDP is planned for a later version. The app only checks if the host has mosh-server.</string>
     <string name="machine_field_mosh_ports_label">Mosh UDP Port Range (planned)</string>
+    <string name="machine_field_herdr_session_invalid">Use only the letters A to Z and a to z, the digits 0 to 9, dots, underscores, and hyphens. Use a maximum of 64 characters. Herdr does not accept the names . and .. alone.</string>
     <string name="machine_field_auth_method_label">Authentication Method</string>
     <string name="machine_auth_keystore">Android Keystore Key</string>
     <string name="machine_key_error_no_secure_lock_screen">This key needs a secure screen lock. Set a PIN, a pattern, or a password in the device settings. Then show the public key again.</string>
@@ -192,8 +193,10 @@
     <string name="notification_permission_rationale_dismiss">Not now</string>
     <string name="local_network_permission_title">Local network permission</string>
     <string name="local_network_permission_rationale_body">BisonHerdr connects to %1$s on your local network. Android permits this connection only when the app has the Nearby devices permission. Allow the permission in the next dialog.</string>
+    <string name="local_network_permission_rationale_body_timed_out">BisonHerdr did not get a connection to %1$s. This host has a private address, and Android can stop such a connection when the app does not have the Nearby devices permission. Allow the permission in the next dialog.</string>
     <string name="local_network_permission_rationale_continue">Continue</string>
     <string name="local_network_permission_settings_body">BisonHerdr does not have the Nearby devices permission, so it cannot connect to %1$s on your local network. You can allow Nearby devices in the app settings.</string>
+    <string name="local_network_permission_settings_body_timed_out">BisonHerdr did not get a connection to %1$s. This host has a private address, and Android can stop such a connection when the app does not have the Nearby devices permission. You can allow Nearby devices in the app settings.</string>
     <string name="local_network_permission_settings_open">Open settings</string>
     <string name="local_network_permission_dismiss">Not now</string>
     <string name="agent_alert_channel_name">Coding Agent Alerts</string>
