@@ -190,7 +190,8 @@ fun TerminalSurfaceCanvas(
     var activeDragSplit by remember { mutableStateOf<PaneSurfaceSplit?>(null) }
     var activeDragRatio by remember { mutableFloatStateOf(0.5f) }
     var activeSelection by remember { mutableStateOf<TerminalSelectionRange?>(null) }
-    var scrollAccumulatorPx by remember { mutableFloatStateOf(0f) }
+    val dragScroll = remember { PaneDragScroll() }
+    val dragTarget = remember { PaneDragTarget() }
     var canvasSizePx by remember { mutableStateOf(IntSize.Zero) }
 
     Box(
@@ -459,12 +460,13 @@ fun TerminalSurfaceCanvas(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
+                        dragScroll.start()
+                        dragTarget.start()
                         var isPinching = false
-                        // One drag scrolls one pane. The offset starts from the pane offset at the
-                        // first scroll step and then follows the finger, so that each step adds to it.
-                        var dragScrollPaneId: String? = null
-                        var dragScrollOffset = 0
-                        var dragScrollMax = 0
+                        // One drag scrolls one pane. PaneDragTarget keeps the distance from the top of
+                        // the history when new lines arrive, and adds each scroll step to it.
+                        // A 120 Hz display sends small pan deltas of 1 to 3 px in each frame during a slow drag.
+                        // PaneDragScroll adds the movement across frames and starts each gesture with no remainder.
                         do {
                             val event = awaitPointerEvent()
                             val pressedCount = event.changes.count { it.pressed }
@@ -478,34 +480,28 @@ fun TerminalSurfaceCanvas(
                                 event.changes.forEach { it.consume() }
                             } else if (!isPinching && pressedCount == 1) {
                                 val pan = event.calculatePan()
-                                if (abs(pan.y) > abs(pan.x) && abs(pan.y) > 3f) {
-                                    scrollAccumulatorPx += pan.y
+                                val step = dragScroll.onPan(
+                                    panX = pan.x,
+                                    panY = pan.y,
+                                    cellHeightPx = currentEffectiveCellHeight,
+                                    touchSlopPx = viewConfiguration.touchSlop,
+                                )
+                                if (step.lineDelta != 0) {
                                     val cellH = currentEffectiveCellHeight.coerceAtLeast(8f)
-                                    val lineDelta = (scrollAccumulatorPx / cellH).toInt()
-                                    if (lineDelta != 0) {
-                                        scrollAccumulatorPx -= lineDelta * cellH
-                                        val centroid = event.calculateCentroid(useCurrent = true)
-                                        val col = (centroid.x / currentEffectiveCellWidth).toInt()
-                                        val row = (centroid.y / cellH).toInt()
-                                        if (dragScrollPaneId == null) {
-                                            val targetPane = currentSurfaceFrame?.panes?.firstOrNull { it.rect.contains(col, row) }
-                                                ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
-                                            if (targetPane != null) {
-                                                dragScrollPaneId = targetPane.paneId
-                                                dragScrollOffset = targetPane.scroll.offsetFromBottom.toInt()
-                                                dragScrollMax = targetPane.scroll.maxScrollback.toInt()
-                                            }
-                                        }
-                                        val scrollPaneId = dragScrollPaneId
-                                        if (scrollPaneId != null) {
-                                            val nextOffset = nextPaneScrollOffset(dragScrollOffset, lineDelta, dragScrollMax)
-                                            if (nextOffset != dragScrollOffset) {
-                                                dragScrollOffset = nextOffset
-                                                currentOnPaneScroll(scrollPaneId, nextOffset)
-                                            }
-                                        }
-                                        event.changes.forEach { it.consume() }
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    val col = (centroid.x / currentEffectiveCellWidth).toInt()
+                                    val row = (centroid.y / cellH).toInt()
+                                    dragTarget.step(
+                                        lineDelta = step.lineDelta,
+                                        panes = currentSurfaceFrame?.panes.orEmpty(),
+                                        col = col,
+                                        row = row,
+                                    )?.let { request ->
+                                        currentOnPaneScroll(request.paneId, request.offsetFromBottom)
                                     }
+                                }
+                                if (step.consume) {
+                                    event.changes.forEach { it.consume() }
                                 }
                             }
                         } while (event.changes.any { it.pressed })
