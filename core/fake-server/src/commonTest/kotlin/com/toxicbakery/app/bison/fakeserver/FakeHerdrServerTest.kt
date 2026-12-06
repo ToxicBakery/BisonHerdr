@@ -222,4 +222,26 @@ class FakeHerdrServerTest {
             snapshotBus.snapshotFor("workbox")?.agents?.first { it.name == "claude" }?.agentStatus,
         )
     }
+
+    @Test
+    fun agentPromptAcceptsTextOfOneSpace() = runTest {
+        val fakeServer = FakeHerdrServer(
+            machineStore = null,
+            sshStateManager = SshStateManager(),
+            sshDebugLog = SshDebugLog(),
+            endpointSnapshotBus = EndpointSnapshotBus(),
+            paneSurfaceBus = PaneSurfaceBus(),
+            semanticNotificationBus = SemanticNotificationBus(),
+        )
+        fakeServer.enable()
+
+        val spacePromptReq = HerdrRpcBuilder.agentPrompt(target = "w1:p1", text = " ")
+        val spacePromptResp = assertNotNull(
+            fakeServer.handleEndpointCommand("workbox", spacePromptReq.method, spacePromptReq.paramsJson),
+        )
+        val result = Json.parseToJsonElement(spacePromptResp).jsonObject
+            .getValue("result").jsonObject
+        assertEquals("agent_prompted", result.getValue("type").jsonPrimitive.content)
+        assertEquals("w1:p1", result.getValue("pane_id").jsonPrimitive.content)
+    }
 }

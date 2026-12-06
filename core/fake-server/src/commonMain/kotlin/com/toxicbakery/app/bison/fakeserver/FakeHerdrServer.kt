@@ -786,7 +786,7 @@ class FakeHerdrServer(
                 }
                 val promptText = (params["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                     ?: return errorResponse("invalid_request", "invalid request: missing field `text`")
-                if (promptText.isBlank()) {
+                if (promptText.isEmpty()) {
                     return errorResponse("empty_agent_prompt", "agent prompt must not be empty")
                 }
                 submitPromptToPane(machineId, state, targetPaneId, promptText)
