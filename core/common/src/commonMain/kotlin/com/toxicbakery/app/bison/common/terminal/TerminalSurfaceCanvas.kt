@@ -190,7 +190,7 @@ fun TerminalSurfaceCanvas(
     var activeDragSplit by remember { mutableStateOf<PaneSurfaceSplit?>(null) }
     var activeDragRatio by remember { mutableFloatStateOf(0.5f) }
     var activeSelection by remember { mutableStateOf<TerminalSelectionRange?>(null) }
-    var scrollAccumulatorPx by remember { mutableFloatStateOf(0f) }
+    val dragScroll = remember { PaneDragScroll() }
     var canvasSizePx by remember { mutableStateOf(IntSize.Zero) }
 
     Box(
@@ -474,34 +474,32 @@ fun TerminalSurfaceCanvas(
                                 event.changes.forEach { it.consume() }
                             } else if (!isPinching && pressedCount == 1) {
                                 val pan = event.calculatePan()
-                                if (abs(pan.y) > abs(pan.x) && abs(pan.y) > 3f) {
-                                    scrollAccumulatorPx += pan.y
+                                val step = dragScroll.onPan(pan.x, pan.y, currentEffectiveCellHeight)
+                                if (step.lineDelta != 0) {
                                     val cellH = currentEffectiveCellHeight.coerceAtLeast(8f)
-                                    val lineDelta = (scrollAccumulatorPx / cellH).toInt()
-                                    if (lineDelta != 0) {
-                                        scrollAccumulatorPx -= lineDelta * cellH
-                                        val centroid = event.calculateCentroid(useCurrent = true)
-                                        val col = (centroid.x / currentEffectiveCellWidth).toInt()
-                                        val row = (centroid.y / cellH).toInt()
-                                        if (dragScrollPaneId == null) {
-                                            val targetPane = currentSurfaceFrame?.panes?.firstOrNull { it.rect.contains(col, row) }
-                                                ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
-                                            if (targetPane != null) {
-                                                dragScrollPaneId = targetPane.paneId
-                                                dragScrollOffset = targetPane.scroll.offsetFromBottom.toInt()
-                                                dragScrollMax = targetPane.scroll.maxScrollback.toInt()
-                                            }
+                                    val centroid = event.calculateCentroid(useCurrent = true)
+                                    val col = (centroid.x / currentEffectiveCellWidth).toInt()
+                                    val row = (centroid.y / cellH).toInt()
+                                    if (dragScrollPaneId == null) {
+                                        val targetPane = currentSurfaceFrame?.panes?.firstOrNull { it.rect.contains(col, row) }
+                                            ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
+                                        if (targetPane != null) {
+                                            dragScrollPaneId = targetPane.paneId
+                                            dragScrollOffset = targetPane.scroll.offsetFromBottom.toInt()
+                                            dragScrollMax = targetPane.scroll.maxScrollback.toInt()
                                         }
-                                        val scrollPaneId = dragScrollPaneId
-                                        if (scrollPaneId != null) {
-                                            val nextOffset = nextPaneScrollOffset(dragScrollOffset, lineDelta, dragScrollMax)
-                                            if (nextOffset != dragScrollOffset) {
-                                                dragScrollOffset = nextOffset
-                                                currentOnPaneScroll(scrollPaneId, nextOffset)
-                                            }
-                                        }
-                                        event.changes.forEach { it.consume() }
                                     }
+                                    val scrollPaneId = dragScrollPaneId
+                                    if (scrollPaneId != null) {
+                                        val nextOffset = nextPaneScrollOffset(dragScrollOffset, step.lineDelta, dragScrollMax)
+                                        if (nextOffset != dragScrollOffset) {
+                                            dragScrollOffset = nextOffset
+                                            currentOnPaneScroll(scrollPaneId, nextOffset)
+                                        }
+                                    }
+                                }
+                                if (step.consume) {
+                                    event.changes.forEach { it.consume() }
                                 }
                             }
                         } while (event.changes.any { it.pressed })
