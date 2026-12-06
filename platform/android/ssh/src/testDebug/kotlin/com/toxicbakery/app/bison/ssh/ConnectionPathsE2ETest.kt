@@ -152,7 +152,7 @@ class ConnectionPathsE2ETest {
         val surfaceAfterPaneFocus = assertNotNull(h.surfaceBus.surfaceFor("workbox-1a"))
         assertTrue(surfaceAfterPaneFocus.panes.first { it.paneId == "w1:p2" }.focused)
 
-        h.assertSentOnSshEndpointLane("workbox-1a", HerdrRpcBuilder.agentFocus(paneId = "w1:p1", name = "claude"))
+        h.assertSentOnSshEndpointLane("workbox-1a", HerdrRpcBuilder.agentFocus(target = "w1:p1"))
         assertEquals("w1:p1", h.snapshotBus.snapshotFor("workbox-1a")?.focusedPaneId)
         val surfaceAfterAgentFocus = assertNotNull(h.surfaceBus.surfaceFor("workbox-1a"))
         assertTrue(surfaceAfterAgentFocus.panes.first { it.paneId == "w1:p1" }.focused)

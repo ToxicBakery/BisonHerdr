@@ -223,19 +223,19 @@ class ProtocolTest {
     @Test
     fun herdrRpcBuilderBuildsExpectedPayloadsAndUsesVisibleForWorkingOrBlockedAgents() {
         val blockedRead = HerdrRpcBuilder.agentRead(
-            paneId = "w1:p1",
+            target = "w1:p1",
             agentStatus = AgentStatus.Blocked,
         )
         assertTrue(blockedRead.paramsJson.contains(""""source":"visible""""))
 
         val workingRead = HerdrRpcBuilder.agentRead(
-            paneId = "w1:p2",
+            target = "w1:p2",
             agentStatus = AgentStatus.Working,
         )
         assertTrue(workingRead.paramsJson.contains(""""source":"visible""""))
 
         val idleRead = HerdrRpcBuilder.agentRead(
-            paneId = "w1:p3",
+            target = "w1:p3",
             agentStatus = AgentStatus.Idle,
         )
         assertTrue(idleRead.paramsJson.contains(""""source":"recent""""))

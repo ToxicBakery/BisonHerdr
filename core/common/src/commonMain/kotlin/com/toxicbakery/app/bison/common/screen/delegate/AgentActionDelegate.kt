@@ -110,8 +110,7 @@ class AgentActionDelegateImpl(
             SshRequest.SendEndpointCommand(
                 machineId = machineId,
                 request = HerdrRpcBuilder.agentSendKeys(
-                    paneId = paneId,
-                    name = agentName,
+                    target = paneId,
                     keys = listOf("Enter"),
                 ),
             )
@@ -130,8 +129,7 @@ class AgentActionDelegateImpl(
             SshRequest.SendEndpointCommand(
                 machineId = machineId,
                 request = HerdrRpcBuilder.agentSendKeys(
-                    paneId = paneId,
-                    name = agentName,
+                    target = paneId,
                     keys = listOf("Esc"),
                 ),
             )
@@ -142,7 +140,7 @@ class AgentActionDelegateImpl(
         sshRequestManager.emit(
             SshRequest.SendEndpointCommand(
                 machineId = machineId,
-                request = HerdrRpcBuilder.agentFocus(paneId = paneId, name = agentName),
+                request = HerdrRpcBuilder.agentFocus(target = paneId),
             )
         )
     }
@@ -157,8 +155,7 @@ class AgentActionDelegateImpl(
             SshRequest.SendEndpointCommand(
                 machineId = machineId,
                 request = HerdrRpcBuilder.agentRead(
-                    paneId = paneId,
-                    name = agentName,
+                    target = paneId,
                     agentStatus = agentStatus,
                 ),
             )

@@ -519,9 +519,8 @@ class SshTransportManager(
 
         val request = if (!agentName.isNullOrBlank()) {
             HerdrRpcBuilder.agentPrompt(
-                prompt = prompt,
-                paneId = paneId,
-                name = agentName,
+                target = paneId,
+                text = prompt,
             )
         } else {
             HerdrRpcBuilder.paneSendInput(
