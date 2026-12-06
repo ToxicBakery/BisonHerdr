@@ -133,4 +133,88 @@ class PaneDragTargetTest {
             target.step(lineDelta = 10, panes = panes, col = 5, row = 3),
         )
     }
+
+    @Test
+    fun aDragKeepsItsTextWhenThePanePrintsNewLines() {
+        val target = PaneDragTarget()
+        target.start()
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 13),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 12u, p1Max = 263u), col = 5, row = 3),
+        )
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 44),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 13u, p1Max = 293u), col = 5, row = 3),
+        )
+    }
+
+    @Test
+    fun aDragDownKeepsItsTextWhenThePanePrintsNewLines() {
+        val target = PaneDragTarget()
+        target.start()
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 49),
+            target.step(lineDelta = -1, panes = sideBySidePanes(p1Offset = 50u, p1Max = 263u), col = 5, row = 3),
+        )
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 68),
+            target.step(lineDelta = -1, panes = sideBySidePanes(p1Offset = 49u, p1Max = 283u), col = 5, row = 3),
+        )
+    }
+
+    @Test
+    fun aDragAtTheBottomFollowsTheNewLines() {
+        val target = PaneDragTarget()
+        target.start()
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 0),
+            target.step(lineDelta = -1, panes = sideBySidePanes(p1Offset = 1u, p1Max = 100u), col = 5, row = 3),
+        )
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 1),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 0u, p1Max = 130u), col = 5, row = 3),
+        )
+    }
+
+    @Test
+    fun aSmallerHistoryMovesTheDragDown() {
+        val target = PaneDragTarget()
+        target.start()
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 41),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 40u, p1Max = 100u), col = 5, row = 3),
+        )
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 2),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 41u, p1Max = 60u), col = 5, row = 3),
+        )
+    }
+
+    @Test
+    fun aFrameWithNoKnownHistoryKeepsTheLastMaximum() {
+        val target = PaneDragTarget()
+        target.start()
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 11),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 10u, p1Max = 100u), col = 5, row = 3),
+        )
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 12),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 11u, p1Max = 0u), col = 5, row = 3),
+        )
+    }
+
+    @Test
+    fun aClosedPaneKeepsTheLastMaximum() {
+        val target = PaneDragTarget()
+        target.start()
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 11),
+            target.step(lineDelta = 1, panes = sideBySidePanes(p1Offset = 10u, p1Max = 100u), col = 5, row = 3),
+        )
+        assertEquals(
+            PaneDragScrollRequest(paneId = "p1", offsetFromBottom = 12),
+            target.step(lineDelta = 1, panes = emptyList(), col = 5, row = 3),
+        )
+    }
 }

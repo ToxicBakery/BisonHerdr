@@ -12,17 +12,23 @@ internal data class PaneDragScrollRequest(
 
 /**
  * Keeps the target pane and the scroll position of one drag on the terminal canvas.
+ *
+ * Herdr keeps a scrolled viewport on the same text when new lines arrive
+ * (`vendor/libghostty-vt/src/terminal/PageList.zig:476-479` in Herdr v0.9.5).
+ * Thus, `offsetFromBottom` and `maxScrollback` both increase with new output.
+ * This class keeps the distance from the top of the history during the drag, while a viewport at
+ * the bottom stays at offset 0.
  */
 internal class PaneDragTarget {
     private var paneId: String? = null
     private var offset: Int = 0
-    private var maxOffset: Int = 0
+    private var basisMax: Int = 0
 
     /** Starts a new drag with no target pane. */
     fun start() {
         paneId = null
         offset = 0
-        maxOffset = 0
+        basisMax = 0
     }
 
     /**
@@ -42,15 +48,27 @@ internal class PaneDragTarget {
             if (targetPane != null) {
                 paneId = targetPane.paneId
                 offset = targetPane.scroll.offsetFromBottom.toInt()
-                maxOffset = targetPane.scroll.maxScrollback.toInt()
+                basisMax = targetPane.scroll.maxScrollback.toInt()
             }
         }
         val scrollPaneId = paneId ?: return null
-        val nextOffset = nextPaneScrollOffset(offset, lineDelta, maxOffset)
-        if (nextOffset == offset) {
-            return null
+        val paneMax = panes.firstOrNull { it.paneId == scrollPaneId }?.scroll?.maxScrollback?.toInt() ?: 0
+        val frameMax = if (paneMax > 0) paneMax else basisMax
+        val current = if (offset > 0 && basisMax > 0) {
+            (offset.toLong() + (frameMax.toLong() - basisMax.toLong()))
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
+        } else {
+            offset
         }
-        offset = nextOffset
-        return PaneDragScrollRequest(paneId = scrollPaneId, offsetFromBottom = nextOffset)
+        val next = nextPaneScrollOffset(current, lineDelta, frameMax)
+        val changed = next != offset
+        basisMax = frameMax
+        offset = next
+        return if (changed) {
+            PaneDragScrollRequest(paneId = scrollPaneId, offsetFromBottom = next)
+        } else {
+            null
+        }
     }
 }
