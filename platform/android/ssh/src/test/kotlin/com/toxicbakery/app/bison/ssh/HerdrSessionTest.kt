@@ -233,7 +233,8 @@ class HerdrSessionTest {
 
         /**
          * A fake `herdr` for POSIX `sh`. It writes its arguments to `$HOME/herdr-calls`, one line for each argument.
-         * It answers `--version`, `api snapshot`, and one request of `remote-api-bridge`.
+         * It answers `--version`, `api snapshot`, and one request of `remote-api-bridge`. It writes the request line of
+         * each `remote-api-bridge` call to `$HOME/bridge-requests`.
          *
          * Three files change its answers:
          * - `$HOME/snapshot-error`: `api snapshot` writes this text to standard error and exits with code 1, as Herdr
@@ -267,6 +268,7 @@ class HerdrSessionTest {
                         exit 1
                     fi
                     IFS= read -r request
+                    printf '%s\n' "${'$'}request" >> "${'$'}HOME/bridge-requests"
                     case ${'$'}request in
                         *'"pane.read"'*) cat "${'$'}HOME/read.json" ;;
                         *) echo '{"id":"keys","result":{"type":"ok"}}' ;;

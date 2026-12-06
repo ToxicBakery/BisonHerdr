@@ -26,8 +26,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Tests the surface lease of [SshTransportManager] in the background with [RealSshBackend] on a real SSH server
- * ([TestSshServer]). The server has the fake `herdr` of [HerdrSessionTest], which writes each call to [callLog]. Thus
- * the test counts the `herdr api snapshot` and `herdr remote-api-bridge` calls of the poll.
+ * ([TestSshServer]). The server has the fake `herdr` of [HerdrSessionTest], which writes each call to [callLog] and
+ * each bridge request to [bridgeRequestLog]. Thus the test counts the `herdr api snapshot` calls and the `pane.read`
+ * requests of the poll. While the lease is off, the agent watch of issue #53 also runs `herdr remote-api-bridge`
+ * with an `events.subscribe` request. The test does not count these requests, because the watch is not the poll.
  *
  * [inForeground] is the foreground state of the app. The test changes it as `MainActivity.onStart` and `onStop` do:
  * first the state, and then a lease request for each connected machine.
@@ -36,6 +38,7 @@ class SurfaceLeaseForegroundTest {
 
     private val home = createTempDirectory("bison-lease-home").toFile()
     private val callLog = File(home, "herdr-calls")
+    private val bridgeRequestLog = File(home, "bridge-requests")
     private val server = TestSshServer().apply { homeDirectory = home }.start()
     private val knownHostsStore = KnownHostsStore(InMemoryStoreIOProvider()).apply {
         runBlocking { put(server.knownHost()) }
@@ -164,15 +167,16 @@ class SurfaceLeaseForegroundTest {
         transport.handleRequest(SshRequest.SetSurfaceLease(machine.id, active = false))
     }
 
-    /** The number of `herdr api snapshot` and `herdr remote-api-bridge` calls in [callLog]. */
-    private data class HerdrReads(val snapshots: Int, val bridgeCalls: Int)
+    /** The number of `herdr api snapshot` calls in [callLog] and `pane.read` requests in [bridgeRequestLog]. */
+    private data class HerdrReads(val snapshots: Int, val paneReads: Int)
 
-    /** Reads [callLog]. The fake writes each argument on its own line. */
+    /** Reads [callLog] and [bridgeRequestLog]. The fake writes each argument and each request on its own line. */
     private fun herdrReads(): HerdrReads {
-        val lines = if (callLog.exists()) callLog.readLines() else emptyList()
+        val calls = if (callLog.exists()) callLog.readLines() else emptyList()
+        val requests = if (bridgeRequestLog.exists()) bridgeRequestLog.readLines() else emptyList()
         return HerdrReads(
-            snapshots = lines.count { it == "snapshot" },
-            bridgeCalls = lines.count { it == "remote-api-bridge" },
+            snapshots = calls.count { it == "snapshot" },
+            paneReads = requests.count { it.contains("\"pane.read\"") },
         )
     }
 
