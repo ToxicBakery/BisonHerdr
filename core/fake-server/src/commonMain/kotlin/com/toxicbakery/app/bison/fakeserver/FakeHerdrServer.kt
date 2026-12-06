@@ -41,10 +41,14 @@ import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
  * Simulated multi-machine Herdr server for debug / demo builds (`DemoActivity`).
@@ -749,56 +753,71 @@ class FakeHerdrServer(
             }
 
             "agent.focus" -> {
-                val targetName = params["name"]?.jsonPrimitive?.content
-                val targetPaneId = params["pane_id"]?.jsonPrimitive?.content
-                    ?: state.snapshot.agents.firstOrNull {
-                        it.name == targetName
-                    }?.paneId
-                    ?: state.snapshot.agents.firstOrNull()?.paneId
-                if (targetPaneId != null) {
-                    focusPane(state, targetPaneId)
-                    publishMachineState(machineId, markConnected = false)
+                val targetPaneId = when (val resolved = resolveAgentTargetParam(state, params)) {
+                    is TargetResolution.Found -> resolved.paneId
+                    is TargetResolution.Error -> return resolved.response
                 }
-                return """{"result":{"type":"agent_info","pane_id":"${targetPaneId.orEmpty()}"}}"""
+                focusPane(state, targetPaneId)
+                publishMachineState(machineId, markConnected = false)
+                return """{"result":{"type":"agent_info","pane_id":"$targetPaneId"}}"""
             }
 
-            "agent.send_keys", "pane.send_keys" -> {
-                val targetPaneId = params["pane_id"]?.jsonPrimitive?.content
-                    ?: state.snapshot.focusedPaneId
-                    ?: "w1:p1"
-                val keys = (params["keys"] as? JsonArray)
-                    ?.mapNotNull { it.jsonPrimitive.content }
-                    .orEmpty()
-                val joinedKeys = keys.joinToString(" ").lowercase()
-                if (joinedKeys.contains("enter") || joinedKeys.contains("y") || joinedKeys.contains("1")) {
-                    resolveAgentPermissionPrompt(machineId, state, targetPaneId, approved = true)
-                } else if (joinedKeys.contains("esc") || joinedKeys.contains("n") || joinedKeys.contains("3")) {
-                    resolveAgentPermissionPrompt(machineId, state, targetPaneId, approved = false)
+            "agent.send_keys" -> {
+                val targetPaneId = when (val resolved = resolveAgentTargetParam(state, params)) {
+                    is TargetResolution.Found -> resolved.paneId
+                    is TargetResolution.Error -> return resolved.response
                 }
-                publishMachineState(machineId, markConnected = false)
+                applySendKeys(machineId, state, targetPaneId, params)
                 return """{"result":{"type":"ok"}}"""
             }
 
-            "agent.prompt", "pane.send_input" -> {
+            "pane.send_keys" -> {
                 val targetPaneId = params["pane_id"]?.jsonPrimitive?.content
                     ?: state.snapshot.focusedPaneId
                     ?: "w1:p1"
-                val promptText = params["prompt"]?.jsonPrimitive?.content
-                    ?: params["text"]?.jsonPrimitive?.content
+                applySendKeys(machineId, state, targetPaneId, params)
+                return """{"result":{"type":"ok"}}"""
+            }
+
+            "agent.prompt" -> {
+                val targetPaneId = when (val resolved = resolveAgentTargetParam(state, params)) {
+                    is TargetResolution.Found -> resolved.paneId
+                    is TargetResolution.Error -> return resolved.response
+                }
+                val promptText = (params["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `text`")
+                if (promptText.isEmpty()) {
+                    return errorResponse("empty_agent_prompt", "agent prompt must not be empty")
+                }
+                submitPromptToPane(machineId, state, targetPaneId, promptText)
+                publishMachineState(machineId, markConnected = false)
+                return """{"result":{"type":"agent_prompted","pane_id":"$targetPaneId"}}"""
+            }
+
+            "pane.send_input" -> {
+                val targetPaneId = params["pane_id"]?.jsonPrimitive?.content
+                    ?: state.snapshot.focusedPaneId
+                    ?: "w1:p1"
+                val promptText = params["text"]?.jsonPrimitive?.content
                     ?: ""
                 submitPromptToPane(machineId, state, targetPaneId, promptText)
                 publishMachineState(machineId, markConnected = false)
                 return """{"result":{"type":"agent_prompted","pane_id":"$targetPaneId"}}"""
             }
 
-            "agent.read", "pane.read" -> {
+            "agent.read" -> {
+                val targetPaneId = when (val resolved = resolveAgentTargetParam(state, params)) {
+                    is TargetResolution.Found -> resolved.paneId
+                    is TargetResolution.Error -> return resolved.response
+                }
+                return buildPaneReadResponse(machineId, targetPaneId)
+            }
+
+            "pane.read" -> {
                 val targetPaneId = params["pane_id"]?.jsonPrimitive?.content
                     ?: state.snapshot.focusedPaneId
                     ?: "w1:p1"
-                val snippet = semanticNotificationBus.snippetFor(machineId, targetPaneId)
-                    ?: "Pane $targetPaneId ready."
-                val escaped = snippet.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
-                return """{"result":{"type":"pane_read","pane_id":"$targetPaneId","text":"$escaped"}}"""
+                return buildPaneReadResponse(machineId, targetPaneId)
             }
 
             "pane.selection.read" -> {
@@ -873,6 +892,72 @@ class FakeHerdrServer(
         publishMachineState(machineId, markConnected = false)
         return true
     }
+
+    private sealed interface TargetResolution {
+        data class Found(val paneId: String) : TargetResolution
+        data class Error(val response: String) : TargetResolution
+    }
+
+    /**
+     * Resolves an `agent.*` [target] against the snapshot of [state] with the Herdr rules. When a pane of the snapshot
+     * has that pane ID, this function returns it. Else when one agent of the snapshot has that name, this function
+     * returns the `paneId` of that agent. Else it returns null.
+     */
+    private fun resolveAgentTarget(state: SimulatedMachineState, target: String): String? =
+        if (state.snapshot.panes.any { it.paneId == target }) {
+            target
+        } else {
+            state.snapshot.agents.singleOrNull { it.name == target }?.paneId
+        }
+
+    private fun resolveAgentTargetParam(state: SimulatedMachineState, params: JsonObject): TargetResolution {
+        val target = (params["target"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?.takeIf { it.isNotBlank() }
+            ?: return TargetResolution.Error(
+                errorResponse("invalid_request", "invalid request: missing field `target`"),
+            )
+        val resolvedPaneId = resolveAgentTarget(state, target)
+            ?: return TargetResolution.Error(
+                errorResponse("agent_not_found", "agent target $target not found"),
+            )
+        return TargetResolution.Found(resolvedPaneId)
+    }
+
+    private fun applySendKeys(
+        machineId: String,
+        state: SimulatedMachineState,
+        targetPaneId: String,
+        params: JsonObject,
+    ) {
+        val keys = (params["keys"] as? JsonArray)
+            ?.map { it.jsonPrimitive.content }
+            .orEmpty()
+        val joinedKeys = keys.joinToString(" ").lowercase()
+        if (joinedKeys.contains("enter") || joinedKeys.contains("y") || joinedKeys.contains("1")) {
+            resolveAgentPermissionPrompt(machineId, state, targetPaneId, approved = true)
+        } else if (joinedKeys.contains("esc") || joinedKeys.contains("n") || joinedKeys.contains("3")) {
+            resolveAgentPermissionPrompt(machineId, state, targetPaneId, approved = false)
+        }
+        publishMachineState(machineId, markConnected = false)
+    }
+
+    private fun buildPaneReadResponse(machineId: String, targetPaneId: String): String {
+        val snippet = semanticNotificationBus.snippetFor(machineId, targetPaneId)
+            ?: "Pane $targetPaneId ready."
+        val escaped = snippet.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        return """{"result":{"type":"pane_read","pane_id":"$targetPaneId","text":"$escaped"}}"""
+    }
+
+    private fun errorResponse(code: String, message: String): String =
+        json.encodeToString(
+            JsonObject.serializer(),
+            buildJsonObject {
+                putJsonObject("error") {
+                    put("code", code)
+                    put("message", message)
+                }
+            },
+        )
 
     private fun resolveAgentPermissionPrompt(
         machineId: String,
@@ -1178,7 +1263,7 @@ class FakeHerdrServer(
         writeLinesIntoRect(cells, totalCols, totalRows, leftRect, leftLines)
 
         if (!isZoomed) {
-            // Render Top-Right Pane (Pane #2: SSH Endpoint Diagnostics)
+            // Render Top-Right Pane (SSH Session · Pane #2)
             val topRightLines = listOf(
                 StyledLine("╭─ SSH Session · Pane #2 ──────────────────────────╮", mauvePurple, bold = true),
                 StyledLine("$ herdr api snapshot", warmText),

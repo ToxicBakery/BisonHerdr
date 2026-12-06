@@ -16,6 +16,8 @@ import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.protocol.AgentStatus
+import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
+import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.InMemorySecretStore
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
@@ -44,8 +46,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import org.kodein.di.DI
 import org.kodein.di.bindProvider
 import org.kodein.di.bindSingleton
@@ -132,6 +132,7 @@ class KodeinConnectionFlowE2ETest {
             }
 
             val direct = di.direct
+            val json = direct.instance<Json>()
             val sshStateManager = direct.instance<SshStateManager>()
             val sshRequestManager = direct.instance<SshRequestManager>()
             val sshDebugLog = direct.instance<SshDebugLog>()
@@ -244,24 +245,29 @@ class KodeinConnectionFlowE2ETest {
                                 paramsJson = request.request.paramsJson,
                             )
                         is SshRequest.SubmitAgentPrompt -> {
-                            val params = buildJsonObject {
-                                put("pane_id", request.paneId)
-                                put("prompt", request.prompt)
-                                if (!request.agentName.isNullOrBlank()) {
-                                    put("name", request.agentName)
-                                }
-                            }.toString()
+                            val rpc = if (!request.agentName.isNullOrBlank()) {
+                                HerdrRpcBuilder.agentPrompt(
+                                    target = request.paneId,
+                                    text = request.prompt,
+                                )
+                            } else {
+                                HerdrRpcBuilder.paneSendInput(
+                                    paneId = request.paneId,
+                                    text = request.prompt,
+                                    keys = listOf("Enter"),
+                                )
+                            }
                             debugServer.handleEndpointCommand(
                                 machineId = request.machineId,
-                                method = "agent.prompt",
-                                paramsJson = params,
+                                method = rpc.method,
+                                paramsJson = rpc.paramsJson,
                             )
                         }
                         is SshRequest.SendPaneInput ->
                             debugServer.handlePaneInput(
                                 machineId = request.machineId,
                                 paneId = request.paneId,
-                                inputJson = request.event.toString(),
+                                inputJson = json.encodeToString(ClientPaneInputEvent.serializer(), request.event),
                             )
                         is SshRequest.ResizeShell ->
                             debugServer.handleResizeShell(

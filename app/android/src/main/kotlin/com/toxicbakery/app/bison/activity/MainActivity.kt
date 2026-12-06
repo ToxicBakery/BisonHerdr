@@ -26,14 +26,16 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.toxicbakery.app.bison.AppTheme
 import com.toxicbakery.app.bison.common.App
 import com.toxicbakery.app.bison.debug.DebugServer
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.service.BisonSessionService
 import com.toxicbakery.app.bison.ssh.LocalNetworkAccess
 import com.toxicbakery.app.bison.ssh.LocalNetworkOutcome
-import com.toxicbakery.app.bison.ssh.SshRequest
+import com.toxicbakery.app.bison.ssh.SecurityKeyHub
 import com.toxicbakery.app.bison.ssh.SshRequestManager
 import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.ssh.hasLocalNetworkPermission
 import com.toxicbakery.logging.Arbor
+import com.yubico.yubikit.android.YubiKitManager
 import kotlinx.coroutines.launch
 import org.kodein.di.DI
 import org.kodein.di.DIAware
@@ -47,7 +49,9 @@ class MainActivity : FragmentActivity(), DIAware {
     override val di: DI by closestDI()
 
     private val debugServer: DebugServer by instance()
+    private val featureFlags: FeatureFlags by instance()
     private val localNetworkAccess: LocalNetworkAccess by instance()
+    private val securityKeyHub: SecurityKeyHub by instance()
     private val sshRequestManager: SshRequestManager by instance()
     private val sshStateManager: SshStateManager by instance()
     private val startedActivityCounter: StartedActivityCounter by instance()
@@ -115,6 +119,29 @@ class MainActivity : FragmentActivity(), DIAware {
                 localNetworkAccess.hostRequests { request -> askForLocalNetwork(request.hostPort, request.timedOut) }
             }
         }
+
+        // Find FIDO2 security keys only while this activity is visible (issue #23). The hub starts each discovery
+        // only while a security key call runs. The USB permission dialog pauses this activity, so the USB discovery
+        // runs while the activity is started. The NFC reader mode needs a resumed activity.
+        if (featureFlags.hardwareSecurityKeys) {
+            val yubiKitManager = YubiKitManager(applicationContext)
+            val usbDiscovery = YubiKeyUsbDiscovery(yubiKitManager = yubiKitManager, hub = securityKeyHub)
+            val nfcDiscovery = YubiKeyNfcDiscovery(
+                activity = this,
+                yubiKitManager = yubiKitManager,
+                hub = securityKeyHub,
+            )
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    securityKeyHub.hostDiscovery(usbDiscovery)
+                }
+            }
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    securityKeyHub.hostDiscovery(nfcDiscovery)
+                }
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -131,6 +158,8 @@ class MainActivity : FragmentActivity(), DIAware {
 
     override fun onStart() {
         super.onStart()
+        // Change the count before the lease requests. A connect reads the count when it completes
+        // (SshTransportManager.setSurfaceLease gives the order rule).
         startedActivityCounter.onActivityStarted()
         // The service is the only collector of the request queue, so start it before the requests.
         // The service can stop itself while this activity is stopped.
@@ -141,30 +170,19 @@ class MainActivity : FragmentActivity(), DIAware {
         }
         // Turn the surface leases on again, so that the poll reads the snapshot and the panes again.
         lifecycleScope.launch {
-            for (machineId in sshStateManager.connectedMachines.value) {
-                sshRequestManager.emit(
-                    SshRequest.SetSurfaceLease(
-                        machineId = machineId,
-                        active = true,
-                    )
-                )
-            }
+            sendSurfaceLeaseRequests(active = true, startedActivityCounter, sshStateManager, sshRequestManager)
         }
     }
 
     override fun onStop() {
         super.onStop()
+        // Change the count before the lease requests. A connect reads the count when it completes
+        // (SshTransportManager.setSurfaceLease gives the order rule).
         startedActivityCounter.onActivityStopped()
-        // Turn the surface leases off, so that the poll reads no snapshot and no panes. The SSH sessions stay open.
+        // When no activity is started, turn the surface leases off, so that the poll reads no snapshot and no panes.
+        // The SSH sessions stay open.
         lifecycleScope.launch {
-            for (machineId in sshStateManager.connectedMachines.value) {
-                sshRequestManager.emit(
-                    SshRequest.SetSurfaceLease(
-                        machineId = machineId,
-                        active = false,
-                    )
-                )
-            }
+            sendSurfaceLeaseRequests(active = false, startedActivityCounter, sshStateManager, sshRequestManager)
         }
     }
 

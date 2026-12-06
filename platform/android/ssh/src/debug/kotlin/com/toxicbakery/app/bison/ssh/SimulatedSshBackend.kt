@@ -129,7 +129,8 @@ class SimulatedSshBackend(
                 SshAuthResult.Success
             }
 
-            // SshTransportManager refuses this method before it calls a backend (issue #23).
+            // The simulated server has no security key. Without the flag, SshTransportManager refuses this method
+            // before it calls a backend (issue #23).
             is SshAuthMethod.HardwareSecurityKey ->
                 SshAuthResult.Failed(UnsupportedOperationException(HARDWARE_KEY_NOT_SUPPORTED))
         }
@@ -175,7 +176,7 @@ class SimulatedSshBackend(
         recordApiBridgeRpc(
             machineId = machineId,
             request = HerdrRpcBuilder.agentRead(
-                paneId = "w1:p1",
+                target = "w1:p1",
                 agentStatus = AgentStatus.Working,
             ),
         )
@@ -405,11 +406,13 @@ class SimulatedSshBackend(
 
             "agent.focus" -> {
                 val params = parseParamsObject(request.paramsJson)
-                val requestedPaneId = params["pane_id"]?.jsonPrimitive?.content
-                val requestedName = params["name"]?.jsonPrimitive?.content
-                val resolvedPaneId = requestedPaneId
-                    ?: currentSnapshot.agents.firstOrNull { it.name == requestedName }?.paneId
+                val target = params["target"]?.jsonPrimitive?.takeIf { it.isString }?.content
+                    ?.takeIf { it.isNotBlank() }
                     ?: return
+                val resolvedPaneId = when {
+                    currentSnapshot.panes.any { it.paneId == target } -> target
+                    else -> currentSnapshot.agents.singleOrNull { it.name == target }?.paneId
+                } ?: return
                 focusPaneInSnapshotAndSurface(machineId, currentSnapshot, resolvedPaneId)
             }
         }

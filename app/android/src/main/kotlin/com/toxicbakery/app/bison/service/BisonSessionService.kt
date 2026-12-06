@@ -250,9 +250,8 @@ class BisonSessionService : Service(), DIAware {
                 is SshRequest.SubmitAgentPrompt -> {
                     val rpc = if (!request.agentName.isNullOrBlank()) {
                         HerdrRpcBuilder.agentPrompt(
-                            prompt = request.prompt,
-                            paneId = request.paneId,
-                            name = request.agentName,
+                            target = request.paneId,
+                            text = request.prompt,
                         )
                     } else {
                         HerdrRpcBuilder.paneSendInput(

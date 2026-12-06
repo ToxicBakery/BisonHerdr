@@ -6,6 +6,7 @@ import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SocketFactory
 import com.toxicbakery.app.bison.model.ActiveBackbone
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.app.bison.model.SshAuthMethod
@@ -126,6 +127,10 @@ import kotlinx.serialization.json.put
  * [refreshSnapshotAndSurface] measures the poll time with [timeSource]: the time of its first command batch. A
  * [RoundTripMeter] keeps the average for each machine, and gives it to [roundTripListener] at most one time each
  * second. A connect, a disconnect, and a reconnect of the supervisor start a new average.
+ *
+ * A machine with a FIDO2 security key logs in with a [HardwareKeyJschIdentity] over [hardwareKeySigner]. The user
+ * touches the key for each new session. A ProxyJump machine thus needs two touches: one for the bastion and one for
+ * the target. When [hardwareKeySigner] is null, the client refuses such a machine before the network connection.
  */
 internal class RealHerdrSshClient(
     private val sshDebugLog: SshDebugLog,
@@ -163,8 +168,19 @@ internal class RealHerdrSshClient(
      * [frameLocks]). A test gives a function that stops a step at this point.
      */
     private val framePublisher: (machineId: String, frame: PaneSurfaceFrame) -> Unit = paneSurfaceBus::publish,
+    /**
+     * Puts a snapshot of a machine on [endpointSnapshotBus]. The client calls it in the frame lock of the machine. A
+     * test gives a function that stops a step at this point.
+     */
+    private val snapshotPublisher: (machineId: String, snapshot: ClientShellSnapshot) -> Unit =
+        endpointSnapshotBus::publish,
     /** Gives the address of each socket, and finds the connections that the local network protection stops. */
     internal val localNetworkGuard: LocalNetworkGuard,
+    /**
+     * Signs the login of a machine with a FIDO2 security key. It is null when [FeatureFlags.hardwareSecurityKeys] is
+     * false. Then the client refuses such a machine.
+     */
+    private val hardwareKeySigner: HardwareKeySigner? = null,
 ) {
     internal enum class WorkerLane {
         Input,
@@ -173,7 +189,12 @@ internal class RealHerdrSshClient(
 
     internal sealed interface RemoteShellCommand {
         data class Exec(val command: String) : RemoteShellCommand
-        data class ApiBridgeLine(val ndjsonLine: String) : RemoteShellCommand
+
+        /**
+         * One JSON-RPC request for `herdr remote-api-bridge`. A [paneInput] line does not run after an earlier
+         * [paneInput] line of the same batch got an `invalid_key` error. See [appendBatchCommands].
+         */
+        data class ApiBridgeLine(val ndjsonLine: String, val paneInput: Boolean = false) : RemoteShellCommand
     }
 
     internal data class PendingPaneInput(
@@ -207,6 +228,22 @@ internal class RealHerdrSshClient(
         ) : OptimisticEdit
     }
 
+    /** An RPC method that changes the client selection. See [applySelection]. */
+    private enum class FocusMethod(val method: String) {
+        Workspace("workspace.focus"),
+        Tab("tab.focus"),
+        Pane("pane.focus"),
+        Agent("agent.focus"),
+        ;
+
+        companion object {
+            private val byMethod = entries.associateBy { it.method }
+
+            /** Returns the focus method of [method], or null for a method that does not change the client selection. */
+            fun of(method: String): FocusMethod? = byMethod[method]
+        }
+    }
+
     private data class ClientSelectionState(
         @Volatile var focusedWorkspaceId: String? = null,
         @Volatile var focusedTabId: String? = null,
@@ -224,6 +261,13 @@ internal class RealHerdrSshClient(
         val layout: PaneLayoutSnapshot?,
         val ansiByPane: Map<String, String>,
     )
+
+    /** Drops all bytes. `OutputStream.nullOutputStream()` needs API 33, and the minimum SDK of the app is 31. */
+    private object DiscardOutputStream : OutputStream() {
+        override fun write(b: Int) = Unit
+
+        override fun write(b: ByteArray, off: Int, len: Int) = Unit
+    }
 
     private class PersistentShellWorker(
         val channel: ChannelExec,
@@ -361,6 +405,12 @@ internal class RealHerdrSshClient(
     private val selectionState = ConcurrentHashMap<String, ClientSelectionState>()
     private val cachedInputs = ConcurrentHashMap<String, CachedSurfaceInputs>()
     private val viewportSizes = ConcurrentHashMap<String, Pair<Int, Int>>()
+
+    /** The machines whose last poll got no snapshot. See [recordMissingSnapshot]. */
+    private val machinesWithoutSnapshot: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** For each machine and pane, the size of the erase at the end of the pane text. See [recordPaneInput]. */
+    private val paneEraseSizes = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
     private val revisionCounter = AtomicLong(10L)
     private val inputSequence = AtomicLong(0L)
     private val lastInputConfirmedSeq = ConcurrentHashMap<String, Long>()
@@ -384,14 +434,23 @@ internal class RealHerdrSshClient(
      * [MachineFrames.minPollSeq], so that an older poll cannot replace the data of a newer poll or a newer selection.
      * Thus a frame of these steps cannot replace a newer frame of these steps.
      *
-     * The lock does not cover a frame of [MoshUdpEngine]. This version has no Mosh session (issue #22).
+     * These limits stay:
+     * - The lock does not cover a frame of [MoshUdpEngine]. This version has no Mosh session (issue #22).
+     * - The input flush puts its pane text in the cache after it releases the Input lane. Thus a scroll answer can
+     *   publish first, and the frame of the flush then shows older text at the new position until the next frame.
+     * - A poll publishes its snapshot in its first locked step, and it can drop its frame in its second locked step.
+     *   Then the snapshot bus is newer than the frame bus until the next poll.
+     * - A poll can show the older position of its snapshot for one poll. This occurs when Herdr answers a scroll
+     *   request during the poll, and a later request of that pane fails. For example, the snapshot shows 12, Herdr
+     *   answers 30, and a request to 40 fails. Then the poll shows 12, and the next poll shows 30.
      *
      * Each machine has its own lock, so a step does not wait for the frames of a different machine. No step holds the
-     * lock across network I/O. In the app, [sendPaneInput] and [resizeViewport] run on the serial fast-input queue of
-     * the session service, on `Dispatchers.Default`. A Java monitor is not fair, so such a step can wait for more than
-     * one frame build of the same machine. A frame build has no network I/O. [disconnect] clears the data in the lock,
-     * and stops the polls that still run. It keeps the lock, so that a step that still runs and a new step use the
-     * same lock.
+     * lock across network I/O. A frame build has no network I/O. In the app, [sendPaneInput] and [resizeViewport] run
+     * on the serial fast-input queue of the session service, on `Dispatchers.Default`. A Java monitor is not fair, so
+     * such a step can wait for more than one frame build of the same machine.
+     *
+     * [disconnect] clears the data in the lock, and stops the polls that still run. It keeps the lock, so that a step
+     * that still runs and a new step use the same lock.
      */
     private val frameLocks = ConcurrentHashMap<String, MachineFrames>()
 
@@ -403,7 +462,7 @@ internal class RealHerdrSshClient(
         /** The newest request that the scroll worker did not send yet. Older requests of the pane are dropped. */
         var queued: PaneScrollRequest? = null
 
-        /** The newest request that did not fail: not sent yet, in flight, or answered. */
+        /** The newest request that did not fail: not sent yet, sent with no answer yet, or answered. */
         var newest: PaneScrollRequest? = null
 
         /** The newest request that Herdr answered, or that failed. */
@@ -411,6 +470,9 @@ internal class RealHerdrSshClient(
 
         /** True when the answer of [answered] had the pane text, and the client put that text in [cachedInputs]. */
         var answerHasText: Boolean = false
+
+        /** The number of the answered request before [answered], or zero. */
+        var previousAnsweredSeq: Long = 0L
     }
 
     /** The frame lock of one machine and its data. Only the holder of the lock reads or writes the fields. */
@@ -421,8 +483,8 @@ internal class RealHerdrSshClient(
         /**
          * A poll with a lower number publishes nothing, because its data is older than the data on the buses. A poll
          * that publishes sets this value to its own number. A change of the selection and [disconnect] set it to a new
-         * number, because a poll that started before can have read the old selection, or can end after the
-         * disconnect. See [refreshSnapshotAndSurface].
+         * number. A poll that got its number before such a step asked for its snapshot before the step. Thus that poll
+         * publishes nothing. See [refreshSnapshotAndSurface].
          */
         var minPollSeq: Long = 0L
     }
@@ -433,6 +495,10 @@ internal class RealHerdrSshClient(
         return synchronized(frames) { block(frames) }
     }
 
+    /** Returns the panes of [machineId] that have scroll requests. A test uses it for closed panes. */
+    internal fun scrollRequestPaneIds(machineId: String): Set<String> =
+        withFrames(machineId) { frames -> frames.scrollRequests.keys.toSet() }
+
     /**
      * Runs [block] in the frame lock of [machineId], and returns its result. A step of a different class uses it to
      * read the frame of the machine from [paneSurfaceBus] and publish a changed copy. See [frameLocks].
@@ -441,7 +507,7 @@ internal class RealHerdrSshClient(
 
     /**
      * Stops the polls of [machineId] that started before this call: they publish nothing. Call it after a change of
-     * the selection, because these polls can have read the old selection.
+     * the selection. These polls asked for their snapshots before the change.
      */
     private fun discardRunningPolls(machineId: String) {
         withFrames(machineId) { frames -> frames.minPollSeq = pollSequence.incrementAndGet() }
@@ -475,6 +541,8 @@ internal class RealHerdrSshClient(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         supervisors.remove(machine.id)?.stop()
         roundTripMeter.reset(machine.id)
+        // A new connect starts a new series of polls with no snapshot. See recordMissingSnapshot.
+        machinesWithoutSnapshot.remove(machine.id)
         connectSteps += machine.id
         runCatching {
             val out = executeBatchOnLane(
@@ -599,7 +667,15 @@ internal class RealHerdrSshClient(
         inputFlushJobs.remove(machineId)?.cancel()
         inputFlushSignals.remove(machineId)?.close()
         pendingInputQueues.remove(machineId)?.clear()
-        // A poll that still runs, for example the refresh of an RPC, publishes nothing after this step.
+        lastInputConfirmedSeq.remove(machineId)
+        machinesWithoutSnapshot.remove(machineId)
+        paneEraseSizes.remove(machineId)
+        inputWorkers.remove(machineId)?.close()
+        pollWorkers.remove(machineId)?.close()
+        closeSessions(machineId)
+        // A poll that got its number before this step, for example the refresh of an RPC, publishes nothing after this
+        // step. The step comes after the sessions close. A poll that gets the lane after this step gets a higher
+        // number, but its batch fails, because the machine has no session. Thus it also publishes nothing.
         withFrames(machineId) { frames ->
             discardRunningPolls(machineId)
             frames.scrollRequests.clear()
@@ -609,10 +685,6 @@ internal class RealHerdrSshClient(
             cachedInputs.remove(machineId)
             viewportSizes.remove(machineId)
         }
-        lastInputConfirmedSeq.remove(machineId)
-        inputWorkers.remove(machineId)?.close()
-        pollWorkers.remove(machineId)?.close()
-        closeSessions(machineId)
     }
 
     /**
@@ -768,7 +840,7 @@ internal class RealHerdrSshClient(
      *
      * Each poll gets a number when its first batch gets the lock of the Poll lane. Thus the numbers of two polls have
      * the order of their snapshots. The poll publishes its snapshot and its frame only while its number is not lower
-     * than [MachineFrames.minPollSeq]. Thus the data of an older poll cannot replace the data of a newer poll, and a
+     * than [MachineFrames.minPollSeq]. Thus the data of an older poll cannot replace the data of a newer poll. Also, a
      * poll that read the selection before a change publishes nothing.
      */
     suspend fun refreshSnapshotAndSurface(
@@ -791,7 +863,9 @@ internal class RealHerdrSshClient(
         }.orEmpty()
 
         val initialCommands = buildList {
-            add(RemoteShellCommand.Exec("${HerdrCommand.of(machine)} api snapshot"))
+            // Herdr writes an error answer only to standard error. The parse below ignores the lines that are not JSON,
+            // for example a warning with a good answer. See recordMissingSnapshot.
+            add(RemoteShellCommand.Exec("${HerdrCommand.of(machine)} api snapshot 2>&1"))
             predictedVisiblePanes.forEach { paneId ->
                 add(RemoteShellCommand.ApiBridgeLine(buildPaneReadJsonLine(paneId)))
             }
@@ -834,18 +908,22 @@ internal class RealHerdrSshClient(
                 }
             }
 
-        val resolvedSnapshotObj = snapshotObj ?: return@withContext false
+        val resolvedSnapshotObj = snapshotObj ?: run {
+            recordMissingSnapshot(machine, combinedRawOutput)
+            return@withContext false
+        }
+        machinesWithoutSnapshot.remove(machine.id)
         val serverScrolls = parsePaneScrolls(resolvedSnapshotObj)
 
-        val sel = selectionState.computeIfAbsent(machine.id) { ClientSelectionState() }
         // The parse reads and writes the selection. In the lock, a change of the selection cannot occur during the
         // parse.
         val parsed = withFrames(machine.id) { frames ->
             // A newer poll or a change of the selection occurred. This poll has older data, so it publishes nothing.
             if (pollSeq < frames.minPollSeq) return@withFrames null
             frames.minPollSeq = pollSeq
+            val sel = selectionState.computeIfAbsent(machine.id) { ClientSelectionState() }
             parseSnapshotObject(machine.id, resolvedSnapshotObj, sel).also { parsed ->
-                endpointSnapshotBus.publish(machine.id, parsed.snapshot)
+                snapshotPublisher(machine.id, parsed.snapshot)
             }
         } ?: return@withContext true
 
@@ -895,7 +973,7 @@ internal class RealHerdrSshClient(
             pruneScrollRequests(frames, snapshotPaneIds)
             mergePaneScrolls(machine.id, frames, serverScrolls, snapshotPaneIds, answeredBeforeSnapshot)
 
-            // The input lane can update the focused pane while this poll is in flight. Then the cache has newer text
+            // The input lane can update the focused pane while this poll waits for Herdr. Then the cache has newer text
             // of that pane. Keep that text, so that the poll does not remove recent keystrokes.
             val currentConfirmedSeq = lastInputConfirmedSeq[machine.id] ?: 0L
             val currentInputSeq = inputSequence.get()
@@ -963,8 +1041,9 @@ internal class RealHerdrSshClient(
     }
 
     /**
-     * Removes the scroll requests of each pane that is not in [snapshotPaneIds] and has no request in the queue or in
-     * flight. Thus the requests of closed panes do not stay until [disconnect]. The caller holds the frame lock.
+     * Removes the scroll requests of each closed pane, that is, a pane that is not in [snapshotPaneIds]. The client
+     * keeps the requests of a closed pane while it has a request in the queue or a request with no answer. Thus the
+     * requests of closed panes do not stay until [disconnect]. The caller holds the frame lock.
      */
     private fun pruneScrollRequests(frames: MachineFrames, snapshotPaneIds: Set<String>) {
         frames.scrollRequests.entries.removeAll { (paneId, requests) ->
@@ -978,9 +1057,10 @@ internal class RealHerdrSshClient(
      * frame lock of the machine, and gives its [frames].
      *
      * For each pane, Herdr answered the scroll requests up to the number in [answeredBeforeSnapshot] before the
-     * snapshot, so the snapshot shows their positions. A newer request can be newer than the snapshot: it is not sent
-     * yet, it is in flight, or Herdr answered it during the poll. Thus each pane of the snapshot with such a request
-     * keeps the position of its newest request. A pane that is not in [snapshotPaneIds] gets no position.
+     * snapshot, so the snapshot shows their positions. A newer request can be newer than the snapshot. Such a request
+     * is not sent yet, or Herdr did not answer it yet, or Herdr answered it during the poll. Thus each pane of the
+     * snapshot with such a request keeps the position of its newest request. A pane that is not in [snapshotPaneIds]
+     * gets no position.
      */
     private fun mergePaneScrolls(
         machineId: String,
@@ -1009,11 +1089,18 @@ internal class RealHerdrSshClient(
      * when all of these conditions are true:
      * - Herdr answered a scroll request of the pane during the batch that read the pane.
      * - The answer had the pane text, so the cache has text that is newer than the scroll.
-     * - The poll read the pane before the scroll. For a pane of the first batch, the snapshot does not show the
-     *   position of the answer. A pane of the second batch has no position at the time of its read, so the client
-     *   cannot tell the order. Then it keeps the cached text.
+     * - The order of the read and the scroll is not known. This is the case when the snapshot does not show the
+     *   position of that answer. It is also the case when Herdr answered two or more requests of the pane after the
+     *   snapshot. Then the pane can move and come back between the snapshot and the read, for example from 12 to 40
+     *   and back to 12.
      *
-     * Otherwise the poll keeps the text that it read. A failed request gives no text.
+     * The second batch reads after the snapshot. Two conditions show that both batches read the pane after the
+     * scroll. The snapshot shows the position of the answer, and Herdr answered only that request after the snapshot.
+     * Then the poll keeps the text that it read. A failed request gives no text.
+     *
+     * The rule for two answers has a cost in the first batch. A poll that reads the pane after two answers shows the
+     * cached answer text for one poll, not the newer output of the shell. The position is correct. The fake Herdr of
+     * the tests cannot stop between the snapshot and the reads of one batch. Thus no test covers this case.
      */
     private fun keepScrollAnswerText(
         machineId: String,
@@ -1029,7 +1116,8 @@ internal class RealHerdrSshClient(
             val secondBatch = paneId in missingPaneIds
             val answeredBeforeRead = (if (secondBatch) answeredBeforeMissingReads else answeredBeforeSnapshot)[paneId]
             val answeredDuringRead = answered.seq > (answeredBeforeRead ?: 0L)
-            val readBeforeScroll = secondBatch ||
+            val twoAnswersAfterSnapshot = requests.previousAnsweredSeq > (answeredBeforeSnapshot[paneId] ?: 0L)
+            val readBeforeScroll = twoAnswersAfterSnapshot ||
                 serverScrolls[paneId]?.offsetFromBottom != answered.offsetFromBottom.toUInt()
             if (answeredDuringRead && requests.answerHasText && readBeforeScroll && paneId in ansiByPane) {
                 cachedInputs[machineId]?.ansiByPane?.get(paneId)?.let { ansiByPane[paneId] = it }
@@ -1051,11 +1139,45 @@ internal class RealHerdrSshClient(
         route: ResolvedSshRoute,
         request: ClientShellEndpointRequest,
     ): String? = withContext(Dispatchers.IO) {
-        val sel = selectionState.computeIfAbsent(machine.id) { ClientSelectionState() }
+        // Herdr drops a request line over its limit with no answer, so the client does not send it. For example, a very
+        // long prompt of the composer can be over the limit.
+        val requestBytes = HerdrRpcBuilder.toNdjsonLine(request).trim().encodeToByteArray().size
+        if (requestBytes > MAX_HERDR_REQUEST_BYTES) {
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "The ${request.method} request has $requestBytes bytes. Herdr reads at most " +
+                    "$MAX_HERDR_REQUEST_BYTES bytes, so the client did not send it.",
+                isError = true,
+            )
+            return@withContext null
+        }
 
-        // A focus request changes the selection at once. In the frame lock, a poll cannot parse the snapshot during
-        // the change.
-        withFrames(machine.id) { applySelection(machine.id, sel, request) }
+        // For one unknown key name, Herdr does not accept the full key request and writes nothing. For example,
+        // "ctrl+ " has no key after the plus. The client does not send such a request.
+        if (request.method == "pane.send_keys" || request.method == "agent.send_keys") {
+            val keys = (parseParamsObject(request.paramsJson)["keys"] as? JsonArray)
+                ?.map { it.jsonPrimitive.content }
+                .orEmpty()
+            val unknownKeys = keys.filterNot(HerdrKeys::isSupportedName)
+            if (unknownKeys.isNotEmpty()) {
+                sshDebugLog.record(
+                    machineId = machine.id,
+                    tag = "RealSSH",
+                    message = "Herdr has no key named ${unknownKeys.joinToString { "\"$it\"" }}, so the client did " +
+                        "not send the ${request.method} request.",
+                    isError = true,
+                )
+                return@withContext null
+            }
+        }
+
+        // A focus request changes the client selection at once. In the frame lock, a poll cannot parse the snapshot
+        // during the change. Other requests do not change the client selection, so they do not take the lock.
+        val focusMethod = FocusMethod.of(request.method)
+        if (focusMethod != null) {
+            withFrames(machine.id) { applySelection(machine.id, focusMethod, request) }
+        }
 
         // Scroll gestures send one request per line. Keep only the newest request, so that the pane
         // follows the finger, and do not refresh the full snapshot for each line.
@@ -1078,8 +1200,11 @@ internal class RealHerdrSshClient(
             val paramsObj = parseParamsObject(request.paramsJson)
             val targetPaneId = paramsObj["pane_id"]?.jsonPrimitive?.content
                 ?.takeIf { it.isNotBlank() }
-                ?: sel.focusedPaneId
+                ?: selectionState[machine.id]?.focusedPaneId
                 ?: endpointSnapshotBus.snapshotFor(machine.id)?.focusedPaneId
+            if (!targetPaneId.isNullOrBlank()) {
+                recordPaneInput(machine.id, targetPaneId, requestInputs(paramsObj))
+            }
             val ndjsonLine = HerdrRpcBuilder.toNdjsonLine(request).trim()
             return@withContext runCatching {
                 val cmds = buildList {
@@ -1136,13 +1261,94 @@ internal class RealHerdrSshClient(
     }
 
     /**
+     * Sends [text] to [paneId] on [machine] as one paste, and then sends `Enter` in a separate request (issue #68).
+     *
+     * When a client sends the text and `Enter` in one `pane.send_input` request, Herdr writes both together. Claude
+     * Code then keeps the text in its input box and does not start a turn (Herdr issue 1878). Herdr `agent.prompt`
+     * waits 300 ms between the paste and `Enter` for this reason.
+     *
+     * The wait runs on the host with [PromptSubmission.hostSleepCommand], so network delay cannot shorten the gap.
+     * Both batches run in one [WorkerLane.Input] lock, so later input of [machine] waits until `Enter` goes out. When
+     * Herdr refuses the paste, this function sends no `Enter` request. Returns the output of the last batch, or null
+     * on an error or a paste over [MAX_HERDR_REQUEST_BYTES] bytes.
+     */
+    internal suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val pasteRequest = PromptSubmission.pasteRequest(paneId = paneId, text = text)
+        val pasteLine = HerdrRpcBuilder.toNdjsonLine(pasteRequest).trim()
+        val requestBytes = pasteLine.encodeToByteArray().size
+        if (requestBytes > MAX_HERDR_REQUEST_BYTES) {
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "The ${pasteRequest.method} request has $requestBytes bytes. Herdr reads at most " +
+                    "$MAX_HERDR_REQUEST_BYTES bytes, so the client did not send it.",
+                isError = true,
+            )
+            return@withContext null
+        }
+
+        val enterLine = HerdrRpcBuilder.toNdjsonLine(PromptSubmission.enterRequest(paneId = paneId)).trim()
+        runCatching {
+            awaitInputFlush(machine.id)
+            var sentFollowUp = false
+            val out = executeBatchOnLane(
+                machine = machine,
+                route = route,
+                lane = WorkerLane.Input,
+                commands = listOf(RemoteShellCommand.ApiBridgeLine(pasteLine)),
+                nextBatch = { output ->
+                    if (sentFollowUp || !PromptSubmission.accepted(pasteRequest, output)) {
+                        null
+                    } else {
+                        sentFollowUp = true
+                        buildList {
+                            add(RemoteShellCommand.Exec(PromptSubmission.hostSleepCommand()))
+                            add(RemoteShellCommand.ApiBridgeLine(enterLine))
+                            if (paneId.isNotBlank()) {
+                                add(RemoteShellCommand.ApiBridgeLine(buildPaneReadJsonLine(paneId)))
+                            }
+                        }
+                    }
+                },
+            )
+            if (paneId.isNotBlank()) {
+                val updatedAnsi = extractPaneAnsiFromResponse(out, paneId)
+                if (updatedAnsi != null) {
+                    updateFocusedPaneSurfaceFromInput(
+                        machineId = machine.id,
+                        paneId = paneId,
+                        paneAnsi = updatedAnsi,
+                        confirmedSeq = inputSequence.get(),
+                    )
+                }
+            }
+            out
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "Prompt submit error: ${err.message}",
+                isError = true,
+            )
+            null
+        }
+    }
+
+    /**
      * Sets the selection of [machineId] from a focus [request] at once, so that a switch of workspace, tab, or pane
      * shows at once. The caller holds the frame lock of the machine, so that a poll cannot parse the snapshot during
      * the change. After a change, the polls that started before the change publish nothing.
      */
-    private fun applySelection(machineId: String, sel: ClientSelectionState, request: ClientShellEndpointRequest) {
-        when (request.method) {
-            "workspace.focus" -> {
+    private fun applySelection(machineId: String, focusMethod: FocusMethod, request: ClientShellEndpointRequest) {
+        val sel = selectionState.computeIfAbsent(machineId) { ClientSelectionState() }
+        when (focusMethod) {
+            FocusMethod.Workspace -> {
                 val paramsObj = parseParamsObject(request.paramsJson)
                 val wsId = paramsObj["workspace_id"]?.jsonPrimitive?.content
                 if (!wsId.isNullOrBlank()) {
@@ -1163,7 +1369,7 @@ internal class RealHerdrSshClient(
                 }
             }
 
-            "tab.focus" -> {
+            FocusMethod.Tab -> {
                 val paramsObj = parseParamsObject(request.paramsJson)
                 val tabId = paramsObj["tab_id"]?.jsonPrimitive?.content
                 if (!tabId.isNullOrBlank()) {
@@ -1181,30 +1387,65 @@ internal class RealHerdrSshClient(
                 }
             }
 
-            "pane.focus", "agent.focus" -> {
+            FocusMethod.Pane -> {
                 val paramsObj = parseParamsObject(request.paramsJson)
                 val paneId = paramsObj["pane_id"]?.jsonPrimitive?.content
                 if (!paneId.isNullOrBlank()) {
-                    sel.focusedPaneId = paneId
-                    val currentSnap = endpointSnapshotBus.snapshotFor(machineId)
-                    val pane = currentSnap?.panes?.firstOrNull { it.paneId == paneId }
-                    if (pane != null) {
-                        sel.focusedWorkspaceId = pane.workspaceId
-                        sel.focusedTabId = pane.tabId
-                    }
-                    discardRunningPolls(machineId)
-                    applyOptimisticPaneFocus(machineId, paneId)
+                    applyPaneSelection(machineId, sel, paneId, endpointSnapshotBus.snapshotFor(machineId))
+                }
+            }
+
+            FocusMethod.Agent -> {
+                val paramsObj = parseParamsObject(request.paramsJson)
+                val target = (paramsObj["target"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?.takeIf { it.isNotBlank() }
+                val currentSnap = endpointSnapshotBus.snapshotFor(machineId)
+                val paneId = if (target != null && currentSnap != null) {
+                    resolveAgentTargetPaneId(currentSnap, target)
+                } else {
+                    null
+                }
+                if (!paneId.isNullOrBlank()) {
+                    applyPaneSelection(machineId, sel, paneId, currentSnap)
                 }
             }
         }
     }
+
+    private fun applyPaneSelection(
+        machineId: String,
+        sel: ClientSelectionState,
+        paneId: String,
+        currentSnap: ClientShellSnapshot?,
+    ) {
+        sel.focusedPaneId = paneId
+        val pane = currentSnap?.panes?.firstOrNull { it.paneId == paneId }
+        if (pane != null) {
+            sel.focusedWorkspaceId = pane.workspaceId
+            sel.focusedTabId = pane.tabId
+        }
+        discardRunningPolls(machineId)
+        applyOptimisticPaneFocus(machineId, paneId)
+    }
+
+    /**
+     * Resolves an `agent.focus` [target] against [snapshot] with the Herdr rules. When a pane of [snapshot] has that
+     * pane ID, this function returns it. Else when one agent of [snapshot] has that name, this function returns the
+     * `paneId` of that agent. Else it returns null.
+     */
+    private fun resolveAgentTargetPaneId(snapshot: ClientShellSnapshot, target: String): String? =
+        if (snapshot.panes.any { it.paneId == target }) {
+            target
+        } else {
+            snapshot.agents.singleOrNull { it.name == target }?.paneId
+        }
 
     /**
      * Sends a pane input event in these steps:
      * 1. When the pane is not at the bottom, it requests the bottom ([requestPaneScroll]).
      * 2. It publishes an optimistic local echo on [paneSurfaceBus], with no network I/O. The echo uses the frame lock
      *    of the machine, so it can wait for the frame builds of the same machine. See [frameLocks].
-     * 3. It adds the event to the input queue of the machine, and does not wait. Thus fast typing does not wait for
+     * 3. It adds the event to the input queue of the machine, and does not wait. Thus a key press does not wait for
      *    a round trip.
      * 4. The input flush sends the queued events in one batch on the persistent [WorkerLane.Input] channel
      *    (`pane.send_text`, `pane.send_keys`, or `pane.send_input`, and a `pane.read` of the pane). The poll uses the
@@ -1224,6 +1465,16 @@ internal class RealHerdrSshClient(
 
         if (event is ClientPaneInputEvent.Mouse) {
             return true
+        }
+        recordPaneInput(machine.id, targetPaneId, eventInputs(event))
+
+        // A paste over the limit does not go to Herdr, so it gets no optimistic echo. See buildCoalescedInputCommands.
+        if (event is ClientPaneInputEvent.Paste) {
+            val requestBytes = pasteRequestBytes(targetPaneId, event.text)
+            if (requestBytes > MAX_PASTE_REQUEST_BYTES) {
+                recordRefusedPaste(machine.id, requestBytes)
+                return false
+            }
         }
 
         // Herdr keeps the scroll position when input arrives. Go back to the bottom, like a terminal,
@@ -1274,6 +1525,10 @@ internal class RealHerdrSshClient(
 
     /**
      * Suspends until all currently queued input events for [machineId] have been flushed over [WorkerLane.Input].
+     *
+     * [updateFocusedPaneSurfaceFromInput] confirms the input and publishes the frame of the answer in one step in the
+     * frame lock. The confirmation comes first in that step. Thus after the confirmation, this function takes and
+     * releases the frame lock one time. Then the frame of the answer is on [paneSurfaceBus] when the function returns.
      */
     internal suspend fun awaitInputFlush(machineId: String) = withContext(Dispatchers.IO) {
         val targetSeq = inputSequence.get()
@@ -1283,6 +1538,8 @@ internal class RealHerdrSshClient(
             val queueEmpty = inputQueueFor(machineId).isEmpty()
             val mutexUnlocked = !laneMutexFor(machineId, WorkerLane.Input).isLocked
             if (confirmed >= targetSeq && queueEmpty && mutexUnlocked) {
+                // Wait for the end of the step that confirmed the input, so that its frame is on the bus.
+                withFrames(machineId) {}
                 return@withContext
             }
             delay(5L)
@@ -1327,20 +1584,25 @@ internal class RealHerdrSshClient(
 
             val maxSeqInBatch = batch.maxOf { it.seq }
             val targetPaneId = batch.last().paneId
-            val coalescedRpcCommands = buildCoalescedInputCommands(batch)
+            val coalescedRpcCommands = buildCoalescedInputCommands(
+                batch = batch,
+                onUnsupportedKey = { key ->
+                    sshDebugLog.record(
+                        machineId = machine.id,
+                        tag = "RealSSH",
+                        message = "Herdr has no key for $key. The client did not send it.",
+                        isError = true,
+                    )
+                },
+                onRefusedPaste = { requestBytes -> recordRefusedPaste(machine.id, requestBytes) },
+            )
             if (coalescedRpcCommands.isEmpty()) continue
 
             val prevAnsi = cachedInputs[machine.id]?.ansiByPane?.get(targetPaneId)
             val readCommand = RemoteShellCommand.ApiBridgeLine(buildPaneReadJsonLine(targetPaneId))
 
             runCatching {
-                val combinedCommands = coalescedRpcCommands + readCommand
-                val rawResponse = executeBatchOnLane(
-                    machine = machine,
-                    route = route,
-                    lane = WorkerLane.Input,
-                    commands = combinedCommands,
-                )
+                val rawResponse = executePaneInputLines(machine, route, coalescedRpcCommands, readCommand)
 
                 val immediateAnsi = extractPaneAnsiFromResponse(rawResponse, targetPaneId)
 
@@ -1407,121 +1669,326 @@ internal class RealHerdrSshClient(
     }
 
     /**
-     * Coalesces consecutive [PendingPaneInput] events targeting the same pane into minimal JSON-RPC lines:
-     * - Consecutive `TextCommit` / `Paste` events merge into a single `pane.send_text`.
-     * - Consecutive `Key` events merge into a single `pane.send_keys` array.
-     * - Accumulated text immediately followed by `Key` events on the same pane merges into a single `pane.send_input`.
+     * Coalesces consecutive [PendingPaneInput] events of the same pane into few JSON-RPC lines, in the typed order.
+     *
+     * Each kind of input has its own method:
+     * - Typed text (`TextCommit`) goes to `pane.send_text`. Herdr writes this text to the pane with no change, as a
+     *   terminal writes the keys that the user types. The bytes of a key that Herdr cannot name (see [HerdrKeys]) go
+     *   in the same text.
+     * - A key with a Herdr name goes to `pane.send_keys`. Herdr encodes it for the modes of the pane.
+     * - A `Paste` goes to `pane.send_input` with no keys, in a line of its own. Herdr puts this text in a bracketed
+     *   paste when the pane has bracketed paste on, as a terminal does for a paste.
+     *
+     * Consecutive typed text and keys go in one line. Herdr drops a request line over its limit with no answer, so the
+     * JSON text of a typed line stays below [MAX_INPUT_JSON_BYTES]. A longer typed text goes in more `pane.send_text`
+     * lines, in order. The client never splits the bytes of one key. [onUnsupportedKey] gets each key that Herdr does
+     * not accept. The client does not send such a key.
+     *
+     * A paste never splits, so that it stays one paste. When the request line of a paste is over
+     * [MAX_PASTE_REQUEST_BYTES], the client does not send the paste, and [onRefusedPaste] gets the size of the line.
+     * No UI of the app makes a `Paste` event yet.
      */
-    internal fun buildCoalescedInputCommands(batch: List<PendingPaneInput>): List<RemoteShellCommand.ApiBridgeLine> {
-        if (batch.isEmpty()) return emptyList()
-        val result = ArrayList<RemoteShellCommand.ApiBridgeLine>(batch.size)
-
-        var currentPaneId: String? = null
-        val textBuffer = StringBuilder()
-        val keyBuffer = ArrayList<String>(4)
-
-        fun flushCurrent() {
-            val paneId = currentPaneId ?: return
-            val hasText = textBuffer.isNotEmpty()
-            val hasKeys = keyBuffer.isNotEmpty()
-            if (!hasText && !hasKeys) return
-
-            val line = when {
-                hasText && hasKeys -> {
-                    val text = textBuffer.toString()
-                    val keys = keyBuffer.toList()
-                    buildJsonObject {
-                        put("id", "in_${revisionCounter.incrementAndGet()}")
-                        put("method", "pane.send_input")
-                        put(
-                            "params",
-                            buildJsonObject {
-                                put("pane_id", paneId)
-                                put("text", text)
-                                put(
-                                    "keys",
-                                    buildJsonArray {
-                                        keys.forEach { add(JsonPrimitive(it)) }
-                                    },
-                                )
-                            },
-                        )
-                    }.toString()
-                }
-
-                hasText -> {
-                    val text = textBuffer.toString()
-                    buildJsonObject {
-                        put("id", "in_${revisionCounter.incrementAndGet()}")
-                        put("method", "pane.send_text")
-                        put(
-                            "params",
-                            buildJsonObject {
-                                put("pane_id", paneId)
-                                put("text", text)
-                            },
-                        )
-                    }.toString()
-                }
-
-                else -> {
-                    val keys = keyBuffer.toList()
-                    buildJsonObject {
-                        put("id", "key_${revisionCounter.incrementAndGet()}")
-                        put("method", "pane.send_keys")
-                        put(
-                            "params",
-                            buildJsonObject {
-                                put("pane_id", paneId)
-                                put(
-                                    "keys",
-                                    buildJsonArray {
-                                        keys.forEach { add(JsonPrimitive(it)) }
-                                    },
-                                )
-                            },
-                        )
-                    }.toString()
-                }
-            }
-            result.add(RemoteShellCommand.ApiBridgeLine(line))
-            textBuffer.setLength(0)
-            keyBuffer.clear()
-        }
-
+    internal fun buildCoalescedInputCommands(
+        batch: List<PendingPaneInput>,
+        onUnsupportedKey: (ClientKeyEvent) -> Unit = {},
+        onRefusedPaste: (requestBytes: Int) -> Unit = {},
+    ): List<RemoteShellCommand.ApiBridgeLine> {
+        val builder = PaneInputLineBuilder()
         for (item in batch) {
-            if (currentPaneId != null && currentPaneId != item.paneId) {
-                flushCurrent()
-            }
-            currentPaneId = item.paneId
-
             when (val ev = item.event) {
-                is ClientPaneInputEvent.TextCommit -> {
-                    if (keyBuffer.isNotEmpty()) {
-                        flushCurrent()
-                        currentPaneId = item.paneId
-                    }
-                    textBuffer.append(ev.text)
-                }
-
-                is ClientPaneInputEvent.Paste -> {
-                    if (keyBuffer.isNotEmpty()) {
-                        flushCurrent()
-                        currentPaneId = item.paneId
-                    }
-                    textBuffer.append(ev.text)
-                }
-
-                is ClientPaneInputEvent.Key -> {
-                    keyBuffer.add(mapKeyEventToHerdrKeySpec(ev.event))
+                is ClientPaneInputEvent.TextCommit -> builder.addText(item.paneId, ev.text)
+                is ClientPaneInputEvent.Paste -> builder.addPaste(item.paneId, ev.text, onRefusedPaste)
+                is ClientPaneInputEvent.Key -> when (val key = HerdrKeys.encode(ev.event)) {
+                    is HerdrKeyInput.Named -> builder.addKey(item.paneId, key.spec)
+                    is HerdrKeyInput.Raw -> builder.addKeyBytes(item.paneId, key.bytes)
+                    null -> onUnsupportedKey(ev.event)
                 }
 
                 is ClientPaneInputEvent.Mouse -> Unit
             }
         }
-        flushCurrent()
-        return result
+        return builder.build()
     }
+
+    /** The kind of a pane input line, and its method. See [buildCoalescedInputCommands]. */
+    private enum class PaneInputKind(val method: String) {
+        Typed("pane.send_text"),
+        Keys("pane.send_keys"),
+        Paste("pane.send_input"),
+    }
+
+    /** Puts pane input in lines of one pane and one [PaneInputKind], in order. See [buildCoalescedInputCommands]. */
+    private inner class PaneInputLineBuilder {
+        private val lines = ArrayList<RemoteShellCommand.ApiBridgeLine>()
+        private var paneId: String? = null
+        private var kind: PaneInputKind? = null
+        private val text = StringBuilder()
+        private val keys = ArrayList<String>(4)
+        private var jsonBytes = 0
+
+        /** Adds the typed text [value]. A long text goes in more lines, with a split only between code points. */
+        fun addText(paneId: String, value: String) {
+            start(paneId, PaneInputKind.Typed)
+            var index = 0
+            while (index < value.length) {
+                val codePoint = value.codePointAt(index)
+                reserve(jsonBytesOf(codePoint))
+                text.appendCodePoint(codePoint)
+                index += Character.charCount(codePoint)
+            }
+        }
+
+        /** Adds the terminal [bytes] of one key to the typed text. They always stay in one line. */
+        fun addKeyBytes(paneId: String, bytes: String) {
+            start(paneId, PaneInputKind.Typed)
+            reserve(bytes.codePoints().map(::jsonBytesOf).sum())
+            text.append(bytes)
+        }
+
+        /**
+         * Adds [value] as one paste line. When the request line is over [MAX_PASTE_REQUEST_BYTES], [onRefused] gets its
+         * size, and the paste does not go in a line.
+         */
+        fun addPaste(paneId: String, value: String, onRefused: (requestBytes: Int) -> Unit) {
+            flush()
+            this.paneId = null
+            this.kind = null
+            if (value.isEmpty()) return
+            val requestBytes = pasteRequestBytes(paneId, value)
+            if (requestBytes > MAX_PASTE_REQUEST_BYTES) {
+                onRefused(requestBytes)
+            } else {
+                lines += paneInputLine(paneId, PaneInputKind.Paste, text = value)
+            }
+        }
+
+        /** Adds the Herdr key name [spec]. */
+        fun addKey(paneId: String, spec: String) {
+            start(paneId, PaneInputKind.Keys)
+            // The quotes and the comma of the name.
+            reserve(spec.codePoints().map(::jsonBytesOf).sum() + 3)
+            keys.add(spec)
+        }
+
+        fun build(): List<RemoteShellCommand.ApiBridgeLine> {
+            flush()
+            return lines
+        }
+
+        private fun start(paneId: String, kind: PaneInputKind) {
+            if (this.paneId == paneId && this.kind == kind) return
+            flush()
+            this.paneId = paneId
+            this.kind = kind
+        }
+
+        /** Starts a new line when [bytes] more JSON bytes do not fit in the current line. */
+        private fun reserve(bytes: Int) {
+            if (jsonBytes + bytes > MAX_INPUT_JSON_BYTES) flush()
+            jsonBytes += bytes
+        }
+
+        private fun flush() {
+            val paneId = paneId ?: return
+            val kind = kind ?: return
+            if (text.isNotEmpty() || keys.isNotEmpty()) {
+                lines += paneInputLine(paneId, kind, text.toString(), keys.toList())
+            }
+            text.setLength(0)
+            keys.clear()
+            jsonBytes = 0
+        }
+    }
+
+    /**
+     * Returns the bytes of the request line of a paste of [text] to [paneId]. The line has the longest `id`, so that
+     * [sendPaneInput] and [buildCoalescedInputCommands] get the same result for one paste.
+     */
+    private fun pasteRequestBytes(paneId: String, text: String): Int = buildJsonObject {
+        put("id", "in_${Long.MAX_VALUE}")
+        put("method", PaneInputKind.Paste.method)
+        put(
+            "params",
+            buildJsonObject {
+                put("pane_id", paneId)
+                put("text", text)
+            },
+        )
+    }.toString().encodeToByteArray().size
+
+    private fun recordRefusedPaste(machineId: String, requestBytes: Int) {
+        sshDebugLog.record(
+            machineId = machineId,
+            tag = "RealSSH",
+            message = "The paste request has $requestBytes bytes. The app does not send a paste over " +
+                "$MAX_PASTE_REQUEST_BYTES bytes, so the client did not send it.",
+            isError = true,
+        )
+    }
+
+    /** Returns the pane input line of [kind] for [paneId], with [text] and [keys]. */
+    private fun paneInputLine(
+        paneId: String,
+        kind: PaneInputKind,
+        text: String = "",
+        keys: List<String> = emptyList(),
+    ): RemoteShellCommand.ApiBridgeLine {
+        val idPrefix = if (kind == PaneInputKind.Keys) "key" else "in"
+        val line = buildJsonObject {
+            put("id", "${idPrefix}_${revisionCounter.incrementAndGet()}")
+            put("method", kind.method)
+            put(
+                "params",
+                buildJsonObject {
+                    put("pane_id", paneId)
+                    if (text.isNotEmpty()) put("text", text)
+                    if (keys.isNotEmpty()) {
+                        put(
+                            "keys",
+                            buildJsonArray {
+                                keys.forEach { add(JsonPrimitive(it)) }
+                            },
+                        )
+                    }
+                },
+            )
+        }.toString()
+        return RemoteShellCommand.ApiBridgeLine(line, paneInput = true)
+    }
+
+    /**
+     * Runs the pane input [lines] and then [readCommand] on [WorkerLane.Input], and returns the output of the last
+     * batch.
+     *
+     * When Herdr answers `invalid_key` for a line, Herdr writes nothing of that line, and the batch script does not
+     * run the next input lines (see [appendBatchCommands]). The answer names the unknown key. This function then
+     * sends that line and the lines that did not run again, with no key of that name. Thus one more batch is enough
+     * for each unknown name, and the pane gets the other input in the typed order. When the answer does not name a
+     * key of the line, this function sends each key of that line in a separate request. All batches run in one lock
+     * of the lane, so no other request of the lane, for example a key chord, gets to the pane between them.
+     *
+     * A line that ran with no answer is a failure. For example, Herdr drops a request over its size limit with no
+     * answer. This function writes an error to the debug log for such a line, and does not send it again.
+     */
+    private suspend fun executePaneInputLines(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        lines: List<RemoteShellCommand.ApiBridgeLine>,
+        readCommand: RemoteShellCommand.ApiBridgeLine,
+    ): String {
+        var pending = lines
+        return executeBatchOnLane(
+            machine = machine,
+            route = route,
+            lane = WorkerLane.Input,
+            commands = pending + readCommand,
+            nextBatch = { output ->
+                pending = linesToSendAgain(machine, pending, output)
+                if (pending.isEmpty()) null else pending + readCommand
+            },
+        )
+    }
+
+    /**
+     * Reads the answers in [output] to the pane input [lines], and returns the lines to send again. See
+     * [executePaneInputLines].
+     */
+    private fun linesToSendAgain(
+        machine: HostMachine,
+        lines: List<RemoteShellCommand.ApiBridgeLine>,
+        output: String,
+    ): List<RemoteShellCommand.ApiBridgeLine> {
+        val answers = answerLinesById(output)
+        val rejectedIndex = lines.indexOfFirst { line ->
+            answers[requestId(line)]?.contains(INVALID_KEY_ANSWER) == true
+        }
+        val ranLines = if (rejectedIndex < 0) lines else lines.subList(0, rejectedIndex)
+        ranLines.filter { answers[requestId(it)] == null }.forEach { line ->
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "Herdr gave no answer to the pane input ${requestId(line)}. The pane can be without it.",
+                isError = true,
+            )
+        }
+        if (rejectedIndex < 0) return emptyList()
+        val rejected = lines[rejectedIndex]
+        val notRun = lines.drop(rejectedIndex + 1).filter { answers[requestId(it)] == null }
+        val message = runCatching {
+            json.parseToJsonElement(answers.getValue(requestId(rejected))).jsonObject["error"]
+                ?.jsonObject?.get("message")?.jsonPrimitive?.content
+        }.getOrNull()
+        // Herdr names the first unknown key: "unsupported key <name>" (`handle_pane_send_keys` in
+        // `src/app/api/panes.rs` of Herdr 0.9.5).
+        val unknownKey = message?.takeIf { it.startsWith(UNKNOWN_KEY_MESSAGE) }?.removePrefix(UNKNOWN_KEY_MESSAGE)
+        if (unknownKey == null || unknownKey !in keyLineOf(rejected)?.second.orEmpty()) {
+            sshDebugLog.record(
+                machineId = machine.id,
+                tag = "RealSSH",
+                message = "Herdr did not accept a key ($message). The client sends each key of the request again.",
+                isError = true,
+            )
+            return splitRejectedLine(rejected) + notRun
+        }
+        sshDebugLog.record(
+            machineId = machine.id,
+            tag = "RealSSH",
+            message = "Herdr has no key \"$unknownKey\". The client sends the other input again without that key.",
+            isError = true,
+        )
+        return (listOf(rejected) + notRun).mapNotNull { withoutKey(it, unknownKey) }
+    }
+
+    /**
+     * Returns one `pane.send_keys` request for each key of [line]. Herdr did not accept [line]. Only a
+     * `pane.send_keys` line has key names. A line with one key gives no request, because Herdr did not accept that key.
+     * Thus each split removes a key or a line, and [executePaneInputLines] always stops.
+     */
+    private fun splitRejectedLine(line: RemoteShellCommand.ApiBridgeLine): List<RemoteShellCommand.ApiBridgeLine> {
+        val (paneId, keys) = keyLineOf(line) ?: return emptyList()
+        if (keys.size < 2) return emptyList()
+        return keys.map { paneInputLine(paneId, PaneInputKind.Keys, keys = listOf(it)) }
+    }
+
+    /**
+     * Returns [line] with no key named [key]. A `pane.send_keys` line that has no other key gives null. A line of an
+     * other method stays the same.
+     */
+    private fun withoutKey(line: RemoteShellCommand.ApiBridgeLine, key: String): RemoteShellCommand.ApiBridgeLine? {
+        val (paneId, keys) = keyLineOf(line) ?: return line
+        if (key !in keys) return line
+        val otherKeys = keys.filter { it != key }
+        return if (otherKeys.isEmpty()) null else paneInputLine(paneId, PaneInputKind.Keys, keys = otherKeys)
+    }
+
+    /** Returns the pane and the key names of a `pane.send_keys` [line], or null for a line of an other method. */
+    private fun keyLineOf(line: RemoteShellCommand.ApiBridgeLine): Pair<String, List<String>>? {
+        if (!line.ndjsonLine.contains("\"method\":\"${PaneInputKind.Keys.method}\"")) return null
+        val params = runCatching {
+            json.parseToJsonElement(line.ndjsonLine).jsonObject["params"]?.jsonObject
+        }.getOrNull() ?: return null
+        val paneId = params["pane_id"]?.jsonPrimitive?.content ?: return null
+        val keys = (params["keys"] as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty()
+        return paneId to keys
+    }
+
+    /** Returns the `id` of the request of [line], or an empty string. The client puts the `id` first. */
+    private fun requestId(line: RemoteShellCommand.ApiBridgeLine): String =
+        LEADING_ID_REGEX.find(line.ndjsonLine.trimStart())?.groupValues?.get(1).orEmpty()
+
+    /**
+     * Returns the JSON answer lines in [output] by their `id`. Herdr puts the `id` first, so this function reads the
+     * full JSON of a line only when the line does not start with its `id`.
+     */
+    private fun answerLinesById(output: String): Map<String, String> = output.lineSequence()
+        .map { it.trim() }
+        .filter { it.startsWith("{") && it.endsWith("}") }
+        .mapNotNull { line ->
+            val id = LEADING_ID_REGEX.find(line)?.groupValues?.get(1)
+                ?: runCatching { json.parseToJsonElement(line).jsonObject["id"]?.jsonPrimitive?.content }.getOrNull()
+            id?.let { it to line }
+        }
+        .toMap()
 
     private fun toOptimisticEdit(
         seq: Long,
@@ -1556,6 +2023,79 @@ internal class RealHerdrSshClient(
         }
 
         is ClientPaneInputEvent.Mouse -> null
+    }
+
+    /** The kinds of input that change the size of the erase at the end of a pane text. See [recordPaneInput]. */
+    private enum class PaneInput {
+        /** An input that is not an erase, for example a character or Enter. */
+        Other,
+
+        /** An erase of one character, for example Backspace. */
+        EraseChar,
+
+        /** An erase of a word or of a line, for example Ctrl-W or Ctrl-U. */
+        EraseMore,
+    }
+
+    /**
+     * Records the [inputs] to [paneId] of [machineId], and keeps the size of the erase at the end of the pane text.
+     *
+     * A shell in cooked mode erases a character with `\b \b`. Thus the pane text has a written space for each erased
+     * character, and the cursor is before these spaces. The size is the number of characters that the erase inputs
+     * after the last other input erased. After an erase of a word or of a line, the size is [ERASE_SIZE_UNKNOWN].
+     * [renderAnsiIntoRect] uses the size for the cursor. The size stays until the next input to the pane, because each
+     * poll builds the frame again from the same pane text.
+     */
+    private fun recordPaneInput(machineId: String, paneId: String, inputs: List<PaneInput>) {
+        if (inputs.isEmpty()) return
+        val sizes = paneEraseSizes.computeIfAbsent(machineId) { ConcurrentHashMap() }
+        sizes.compute(paneId) { _, oldSize ->
+            inputs.fold(oldSize ?: 0) { size, input ->
+                when (input) {
+                    PaneInput.Other -> 0
+                    PaneInput.EraseChar -> if (size == ERASE_SIZE_UNKNOWN) size else size + 1
+                    PaneInput.EraseMore -> ERASE_SIZE_UNKNOWN
+                }
+            }.takeIf { it != 0 }
+        }
+    }
+
+    /** Returns the inputs of [event]. A mouse event has none. */
+    private fun eventInputs(event: ClientPaneInputEvent): List<PaneInput> =
+        when (event) {
+            is ClientPaneInputEvent.Key -> listOf(
+                when {
+                    event.event.code != ClientKeyCode.Backspace -> PaneInput.Other
+                    event.event.ctrl || event.event.alt -> PaneInput.EraseMore
+                    else -> PaneInput.EraseChar
+                },
+            )
+            is ClientPaneInputEvent.TextCommit -> textInputs(event.text)
+            is ClientPaneInputEvent.Paste -> textInputs(event.text)
+            is ClientPaneInputEvent.Mouse -> emptyList()
+        }
+
+    /** Returns the inputs of the characters of [text]. BS and DEL erase a character. Ctrl-U and Ctrl-W erase more. */
+    private fun textInputs(text: String): List<PaneInput> =
+        text.map { char ->
+            when (char) {
+                '\b', '\u007f' -> PaneInput.EraseChar
+                '\u0015', '\u0017' -> PaneInput.EraseMore
+                else -> PaneInput.Other
+            }
+        }
+
+    /** Returns the inputs of a pane input request with [params]: the characters of `text`, and then the `keys`. */
+    private fun requestInputs(params: JsonObject): List<PaneInput> {
+        val text = (params["text"] as? JsonPrimitive)?.content.orEmpty()
+        val keys = (params["keys"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty()
+        return textInputs(text) + keys.map { key ->
+            when (key.lowercase().replace(" ", "")) {
+                "backspace", "ctrl+h" -> PaneInput.EraseChar
+                "ctrl+backspace", "alt+backspace", "ctrl+u", "ctrl+w" -> PaneInput.EraseMore
+                else -> PaneInput.Other
+            }
+        }
     }
 
     private fun isControlInterruptEvent(event: ClientPaneInputEvent): Boolean =
@@ -1649,6 +2189,7 @@ internal class RealHerdrSshClient(
                 val requests = frames.scrollRequests[scroll.paneId] ?: return@withFrames
                 // A late answer of an older worker must not replace a newer answer.
                 if (scroll.seq > (requests.answered?.seq ?: 0L)) {
+                    requests.previousAnsweredSeq = requests.answered?.seq ?: 0L
                     requests.answered = scroll
                     requests.answerHasText = paneAnsi != null
                 }
@@ -1666,11 +2207,13 @@ internal class RealHerdrSshClient(
                 }
             }
         }.onFailure { err ->
-            // [disconnect] cancels the worker. That is not a failure of the request.
-            if (err is CancellationException) throw err
+            // [disconnect] cancels the worker and closes its channel. In a cancelled worker, the error comes from the
+            // disconnect: a cancellation, or an error of the closed channel. That is not a failure of the request.
+            currentCoroutineContext().ensureActive()
             withFrames(machine.id) { frames ->
                 val requests = frames.scrollRequests[scroll.paneId] ?: return@withFrames
                 if (scroll.seq > (requests.answered?.seq ?: 0L)) {
+                    requests.previousAnsweredSeq = requests.answered?.seq ?: 0L
                     requests.answered = scroll
                     requests.answerHasText = false
                 }
@@ -1728,8 +2271,8 @@ internal class RealHerdrSshClient(
     /**
      * Puts the pane text [paneAnsi] of [paneId] in [cachedInputs], and publishes the new frame of [machineId]. A
      * [confirmedSeq] above zero also confirms the input events up to that number. The input flush, the input RPCs,
-     * and the scroll worker use it. It does all steps in the frame lock of the machine, so that a poll or a scroll
-     * request cannot occur between the build and the publish of the frame.
+     * and the scroll worker use it. It does all steps in the frame lock of the machine. Thus a poll or a scroll request
+     * cannot occur between the build and the publish of the frame.
      */
     private fun updateFocusedPaneSurfaceFromInput(
         machineId: String,
@@ -1771,7 +2314,7 @@ internal class RealHerdrSshClient(
         withFrames(machineId) {
             val currentSnapshot = endpointSnapshotBus.snapshotFor(machineId)
             if (currentSnapshot != null && currentSnapshot.focusedPaneId != paneId) {
-                endpointSnapshotBus.publish(
+                snapshotPublisher(
                     machineId,
                     currentSnapshot.copy(
                         revision = revisionCounter.incrementAndGet().toULong(),
@@ -1934,6 +2477,55 @@ internal class RealHerdrSshClient(
         return found
     }
 
+    /**
+     * Writes an error to the debug log when the snapshot batch of [machine] gave no snapshot in [output].
+     *
+     * The snapshot command sends its standard error to [output] (`2>&1`), because Herdr writes each error answer only
+     * to standard error. The error of the log tells the first cause that applies:
+     * - a session name that Herdr does not accept. Herdr then writes a line of text, not a JSON answer.
+     * - the `error.message` of a JSON answer in [output], for example for `server_not_running`.
+     * - the last line of [output] that is not JSON, for example `sh: 1: herdr: not found`.
+     *
+     * The cause has at most [MAX_LOGGED_CAUSE_LENGTH] characters.
+     *
+     * The client writes only the first error of each series of polls with no snapshot. A poll with a snapshot, a new
+     * [connectAndVerify], or a [disconnect] ends the series. Thus a host that stays in this state does not fill the
+     * debug log.
+     */
+    private fun recordMissingSnapshot(machine: HostMachine, output: String) {
+        if (!machinesWithoutSnapshot.add(machine.id)) return
+        val sessionName = machine.herdrSessionName?.trim()?.takeIf { it.isNotEmpty() }
+        val cause = (sessionName?.takeIf { !HostMachine.isValidHerdrSessionName(it) }
+            ?.let { "Herdr does not accept the session name \"$it\". Change the name in the machine settings." }
+            ?: herdrErrorMessage(output)
+            ?: lastTextLine(output)
+            ?: "Herdr gave no output.").take(MAX_LOGGED_CAUSE_LENGTH)
+        sshDebugLog.record(
+            machineId = machine.id,
+            tag = "RealSSH",
+            message = "No snapshot from `${HerdrCommand.of(machine)} api snapshot`: $cause",
+            isError = true,
+        )
+    }
+
+    /** Returns the `error.message` of the first Herdr answer in [output] that has an error, or null. */
+    private fun herdrErrorMessage(output: String): String? =
+        output.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("{") && it.endsWith("}") }
+            .firstNotNullOfOrNull { line ->
+                runCatching {
+                    val error = json.parseToJsonElement(line).jsonObject["error"]?.jsonObject
+                    error?.get("message")?.jsonPrimitive?.content
+                }.getOrNull()
+            }
+
+    /** Returns the last line of [output] that has text and is not a JSON object, or null. */
+    private fun lastTextLine(output: String): String? =
+        output.lineSequence()
+            .map { it.trim() }
+            .lastOrNull { it.isNotEmpty() && !(it.startsWith("{") && it.endsWith("}")) }
+
     private fun parsePaneReadLinesInto(
         rawResponse: String,
         targetMap: MutableMap<String, String>,
@@ -1952,36 +2544,6 @@ internal class RealHerdrSshClient(
                     }
                 }
             }
-    }
-
-    private fun mapKeyEventToHerdrKeySpec(ev: ClientKeyEvent): String {
-        val base = when (ev.code) {
-            ClientKeyCode.Enter -> "Enter"
-            ClientKeyCode.Escape -> "Esc"
-            ClientKeyCode.Tab -> "Tab"
-            ClientKeyCode.Backspace -> "Backspace"
-            ClientKeyCode.Up -> "Up"
-            ClientKeyCode.Down -> "Down"
-            ClientKeyCode.Left -> "Left"
-            ClientKeyCode.Right -> "Right"
-            ClientKeyCode.Home -> "Home"
-            ClientKeyCode.End -> "End"
-            ClientKeyCode.PageUp -> "PageUp"
-            ClientKeyCode.PageDown -> "PageDown"
-            ClientKeyCode.Delete -> "Delete"
-            ClientKeyCode.CharC -> "c"
-            ClientKeyCode.CharB -> "b"
-            ClientKeyCode.CharD -> "d"
-            ClientKeyCode.CharZ -> "z"
-            ClientKeyCode.CharY -> "y"
-            ClientKeyCode.CharN -> "n"
-        }
-        return buildString {
-            if (ev.ctrl) append("ctrl+")
-            if (ev.alt) append("alt+")
-            if (ev.shift && base.length > 1) append("shift+")
-            append(base)
-        }
     }
 
     /**
@@ -2082,9 +2644,22 @@ internal class RealHerdrSshClient(
                     )
                     "publickey,password,keyboard-interactive"
                 }
-                // This version does not support the method (issue #23). Stop before the network connection.
-                is SshAuthMethod.HardwareSecurityKey ->
-                    throw UnsupportedOperationException(SshTransportManager.HARDWARE_KEY_NOT_SUPPORTED)
+                is SshAuthMethod.HardwareSecurityKey -> {
+                    // Without the signer, this build does not support the method. Stop before the network connection.
+                    val signer = hardwareKeySigner
+                        ?: throw UnsupportedOperationException(SshTransportManager.HARDWARE_KEY_NOT_SUPPORTED)
+                    if (!auth.isEnrolled) throw HardwareKeyException(HardwareKeyException.Reason.NotEnrolled)
+                    jsch.addIdentity(
+                        HardwareKeyJschIdentity(
+                            machineId = machine.id,
+                            key = auth,
+                            signer = signer,
+                            callerJob = currentCoroutineContext()[Job],
+                        ),
+                        null,
+                    )
+                    "publickey,password,keyboard-interactive"
+                }
             }
             val passwordAuth = machine.authMethod as? SshAuthMethod.Password
             val loginPassword = passwordAuth?.let { loginPassword(machine, route, it) }
@@ -2201,6 +2776,9 @@ internal class RealHerdrSshClient(
             session.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
         }
         JschAndroidCrypto.configureSession(session)
+        if (logins.machine.authMethod is SshAuthMethod.HardwareSecurityKey) {
+            JschAndroidCrypto.enableSecurityKeyAlgorithms(session)
+        }
         return session
     }
 
@@ -2418,7 +2996,8 @@ internal class RealHerdrSshClient(
         channel.setCommand(initCmd)
         val rawIn = channel.inputStream
         val rawOut = channel.outputStream
-        channel.setErrStream(ByteArrayOutputStream())
+        // No code reads the standard error of a worker. A buffer would grow with each command that fails.
+        channel.setErrStream(DiscardOutputStream)
         channel.connect(CHANNEL_CONNECT_TIMEOUT_MS)
         val worker = PersistentShellWorker(
             channel = channel,
@@ -2438,8 +3017,13 @@ internal class RealHerdrSshClient(
      * time. See [timeRoundTrip].
      *
      * [onLaneLocked] runs when the batch has the lane lock, before the batch goes to the worker. The lane runs one batch
-     * at a time, so the order of these calls is the order of the batches on the lane. [remoteBatchExecutor] has no lane
-     * lock, so with it [onLaneLocked] runs just before the call.
+     * at a time, so the order of these calls is the order of the batches on the lane.
+     *
+     * [remoteBatchExecutor] runs in the same lane lock, so that a test has the order of production. It does not wait
+     * for a reconnect, because a test with this executor has no session.
+     *
+     * [nextBatch] gets the output of each batch, and returns the next batch or null. The next batch runs in the same
+     * lane lock. This function then returns the output of the last batch.
      */
     private suspend fun executeBatchOnLane(
         machine: HostMachine,
@@ -2448,37 +3032,69 @@ internal class RealHerdrSshClient(
         commands: List<RemoteShellCommand>,
         onRoundTrip: ((Duration) -> Unit)? = null,
         onLaneLocked: (() -> Unit)? = null,
+        nextBatch: ((output: String) -> List<RemoteShellCommand>?)? = null,
     ): String {
         if (commands.isEmpty()) return ""
         val customExecutor = remoteBatchExecutor
         if (customExecutor != null) {
-            onLaneLocked?.invoke()
-            return timeRoundTrip(machine.id, onRoundTrip) { customExecutor(machine, route, lane, commands) }
+            return laneMutexFor(machine.id, lane).withLock {
+                onLaneLocked?.invoke()
+                var output = timeRoundTrip(machine.id, onRoundTrip) { customExecutor(machine, route, lane, commands) }
+                var batch = nextBatch?.invoke(output)
+                while (!batch.isNullOrEmpty()) {
+                    val next = batch
+                    output = timeRoundTrip(machine.id, onRoundTrip) { customExecutor(machine, route, lane, next) }
+                    batch = nextBatch?.invoke(output)
+                }
+                output
+            }
         }
         // Wait for a reconnect outside the lane lock, so that a long reconnect does not block the other users of
         // the lane.
         awaitSession(machine)
+        // The worker, the new worker after a failure, and the one-shot fallback all use this one value.
+        val herdr = HerdrCommand.of(machine)
         return laneMutexFor(machine.id, lane).withLock {
             onLaneLocked?.invoke()
-            val session = getOrOpenSession(machine, route)
-            runCatching {
-                val worker = getOrOpenWorkerLocked(machine.id, lane, session)
-                val timing = onRoundTrip.takeIf { worker.ranBatch }
-                timeRoundTrip(machine.id, timing) { runCommandsOnWorker(worker, commands, machine.herdrSessionName) }
-                    .also { worker.ranBatch = true }
-            }.recoverCatching {
-                // If the persistent shell channel dropped, discard it and fall back / reopen cleanly
-                workerMapFor(lane).remove(machine.id)?.close()
-                val freshSession = getOrOpenSession(machine, route)
-                runCatching {
-                    val freshWorker = getOrOpenWorkerLocked(machine.id, lane, freshSession)
-                    runCommandsOnWorker(freshWorker, commands, machine.herdrSessionName)
-                        .also { freshWorker.ranBatch = true }
-                }.getOrElse {
-                    execBatchOneShot(freshSession, commands, machine.herdrSessionName)
-                }
-            }.getOrThrow()
+            var output = runBatchLocked(machine, route, lane, commands, onRoundTrip, herdr)
+            var batch = nextBatch?.invoke(output)
+            while (!batch.isNullOrEmpty()) {
+                output = runBatchLocked(machine, route, lane, batch, onRoundTrip, herdr)
+                batch = nextBatch?.invoke(output)
+            }
+            output
         }
+    }
+
+    /**
+     * Runs [commands] on the worker of [lane]. The caller holds the lock of [lane]. Each `herdr` call uses [herdr], so
+     * all batches of one [executeBatchOnLane] call use one value. See [HerdrCommand].
+     */
+    private suspend fun runBatchLocked(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        lane: WorkerLane,
+        commands: List<RemoteShellCommand>,
+        onRoundTrip: ((Duration) -> Unit)?,
+        herdr: String,
+    ): String {
+        val session = getOrOpenSession(machine, route)
+        return runCatching {
+            val worker = getOrOpenWorkerLocked(machine.id, lane, session)
+            val timing = onRoundTrip.takeIf { worker.ranBatch }
+            timeRoundTrip(machine.id, timing) { runCommandsOnWorker(worker, commands, herdr) }
+                .also { worker.ranBatch = true }
+        }.recoverCatching {
+            // If the persistent shell channel dropped, discard it and fall back / reopen cleanly
+            workerMapFor(lane).remove(machine.id)?.close()
+            val freshSession = getOrOpenSession(machine, route)
+            runCatching {
+                val freshWorker = getOrOpenWorkerLocked(machine.id, lane, freshSession)
+                runCommandsOnWorker(freshWorker, commands, herdr).also { freshWorker.ranBatch = true }
+            }.getOrElse {
+                execBatchOneShot(freshSession, commands, herdr)
+            }
+        }.getOrThrow()
     }
 
     /**
@@ -2516,10 +3132,10 @@ internal class RealHerdrSshClient(
     private fun runCommandsOnWorker(
         worker: PersistentShellWorker,
         commands: List<RemoteShellCommand>,
-        herdrSessionName: String?,
+        herdr: String,
     ): String {
         val batchId = shellBatchCounter.incrementAndGet()
-        val (script, sentinel) = buildShellBatchScript(batchId, commands, herdrSessionName)
+        val (script, sentinel) = buildShellBatchScript(batchId, commands, herdr)
         worker.stdin.write(script.toByteArray(Charsets.UTF_8))
         worker.stdin.flush()
 
@@ -2546,9 +3162,9 @@ internal class RealHerdrSshClient(
     private fun execBatchOneShot(
         session: Session,
         commands: List<RemoteShellCommand>,
-        herdrSessionName: String?,
+        herdr: String,
     ): String {
-        val body = buildOneShotBatchScript(shellBatchCounter.incrementAndGet(), commands, herdrSessionName)
+        val body = buildOneShotBatchScript(shellBatchCounter.incrementAndGet(), commands, herdr)
         val channel = session.openChannel("exec") as ChannelExec
         channel.setCommand(body)
         val stdout = channel.inputStream
@@ -2562,74 +3178,79 @@ internal class RealHerdrSshClient(
     }
 
     /**
-     * Builds the script of [execBatchOneShot]. Each `herdr` call of a [RemoteShellCommand.ApiBridgeLine] uses the Herdr
-     * session [herdrSessionName]. See [HerdrCommand].
+     * Builds the script of [execBatchOneShot]. Each `herdr` call of a [RemoteShellCommand.ApiBridgeLine] starts with
+     * [herdr], the result of [HerdrCommand.of] for the machine.
      */
     internal fun buildOneShotBatchScript(
         batchId: Long,
         commands: List<RemoteShellCommand>,
-        herdrSessionName: String?,
+        herdr: String,
     ): String {
-        val herdr = HerdrCommand.forSession(herdrSessionName)
         return buildString(commands.size * 160 + 96) {
             append("export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:/usr/local/bin:\$PATH\"\n")
-            commands.forEachIndexed { index, cmd ->
-                when (cmd) {
-                    is RemoteShellCommand.Exec -> {
-                        append(cmd.command.trim()).append('\n')
-                    }
-                    is RemoteShellCommand.ApiBridgeLine -> {
-                        val eofMarker = "__BISON_EOF_${batchId}_${index}__"
-                        append(herdr).append(" remote-api-bridge <<'")
-                            .append(eofMarker)
-                            .append("'\n")
-                            .append(cmd.ndjsonLine.trim())
-                            .append('\n')
-                            .append(eofMarker)
-                            .append('\n')
-                    }
-                }
-            }
+            appendBatchCommands(batchId, commands, herdr)
         }
     }
 
     /**
      * Builds the script of one batch on a persistent worker, and the sentinel line at its end. Each `herdr` call of a
-     * [RemoteShellCommand.ApiBridgeLine] uses the Herdr session [herdrSessionName]. See [HerdrCommand].
+     * [RemoteShellCommand.ApiBridgeLine] starts with [herdr], the result of [HerdrCommand.of] for the machine.
      */
     internal fun buildShellBatchScript(
         batchId: Long,
         commands: List<RemoteShellCommand>,
-        herdrSessionName: String?,
+        herdr: String,
     ): Pair<String, String> {
         val sentinel = "__BISON_DONE_${batchId}__"
-        val herdr = HerdrCommand.forSession(herdrSessionName)
         val script = buildString(commands.size * 160 + 64) {
-            commands.forEachIndexed { index, cmd ->
-                when (cmd) {
-                    is RemoteShellCommand.Exec -> {
-                        append(cmd.command.trim())
-                        append('\n')
-                    }
-
-                    is RemoteShellCommand.ApiBridgeLine -> {
-                        val eofMarker = "__BISON_EOF_${batchId}_${index}__"
-                        append(herdr)
-                        append(" remote-api-bridge <<'")
-                        append(eofMarker)
-                        append("'\n")
-                        append(cmd.ndjsonLine.trim())
-                        append('\n')
-                        append(eofMarker)
-                        append('\n')
-                    }
-                }
-            }
+            appendBatchCommands(batchId, commands, herdr)
             append("printf '\\n")
             append(sentinel)
             append("\\n'\n")
         }
         return script to sentinel
+    }
+
+    /**
+     * Adds the POSIX shell lines of [commands] to this script. Each [RemoteShellCommand.ApiBridgeLine] runs
+     * `<herdr> remote-api-bridge`, so [herdr] is the start of the command, for example `herdr --session 'work'`. See
+     * [HerdrCommand].
+     *
+     * Herdr writes nothing to the pane for a request with a key that it does not know (`invalid_key`). After such
+     * an answer, the script does not run the next [RemoteShellCommand.ApiBridgeLine.paneInput] lines of the batch.
+     * Thus [executePaneInputLines] can send the rest of the input again, in the typed order.
+     */
+    private fun StringBuilder.appendBatchCommands(
+        batchId: Long,
+        commands: List<RemoteShellCommand>,
+        herdr: String,
+    ) {
+        if (commands.any { it is RemoteShellCommand.ApiBridgeLine && it.paneInput }) {
+            append(INPUT_STOP_VARIABLE).append("=\n")
+        }
+        commands.forEachIndexed { index, cmd ->
+            when (cmd) {
+                is RemoteShellCommand.Exec -> {
+                    append(cmd.command.trim())
+                    append('\n')
+                }
+
+                is RemoteShellCommand.ApiBridgeLine -> {
+                    val eofMarker = "__BISON_EOF_${batchId}_${index}__"
+                    if (cmd.paneInput) append("if [ -z \"\$$INPUT_STOP_VARIABLE\" ]; then\n")
+                    append(herdr).append(" remote-api-bridge <<'")
+                    append(eofMarker)
+                    append("'")
+                    if (cmd.paneInput) append(" | ").append(INPUT_ANSWER_FILTER)
+                    append('\n')
+                    append(cmd.ndjsonLine.trim())
+                    append('\n')
+                    append(eofMarker)
+                    append('\n')
+                    if (cmd.paneInput) append("fi\n")
+                }
+            }
+        }
     }
 
     private data class ParsedSnapshotBundle(
@@ -2880,6 +3501,7 @@ internal class RealHerdrSshClient(
         val grid = Array(totalCols * totalRows) { BLANK_CELL }
 
         var focusedCursor: CursorState? = null
+        val eraseSizes = paneEraseSizes[machineId]
         val surfacePanes = layoutPanes.map { lp ->
             val paneMeta = snapshot.panes.firstOrNull { it.paneId == lp.paneId }
             val agentMeta = snapshot.agents.firstOrNull { it.paneId == lp.paneId }
@@ -2892,6 +3514,7 @@ internal class RealHerdrSshClient(
                 grid = grid,
                 gridCols = totalCols,
                 gridRows = totalRows,
+                eraseSize = eraseSizes?.get(lp.paneId) ?: 0,
             )
             if (isFocused) {
                 focusedCursor = CursorState(
@@ -2948,8 +3571,29 @@ internal class RealHerdrSshClient(
 
     /**
      * Parses ANSI SGR and cursor escape sequences in [ansiText], wraps lines cleanly to [rect.width]
-     * (clamping horizontal box-drawing divider lines to 1 row), and populates [grid] inside [rect],
-     * returning the final `(col, row)` cursor coordinates.
+     * (clamping horizontal box-drawing divider lines to 1 row), and populates [grid] inside [rect].
+     *
+     * Returns a guess of the cursor as `(col, row)`. The `pane.read` answer of Herdr has no cursor field
+     * (`PaneReadResult` in `src/api/schema/panes.rs` of Herdr 0.9.5). The guess is the end of the last row with text,
+     * with the blanks after the text: written spaces, for example the space of the prompt `$ `, and blanks with a
+     * style. The erase of a shell in cooked mode also writes a space for each erased character. Thus the guess moves
+     * back by [eraseSize], the number of characters that the last inputs to the pane erased, but not before the last
+     * text. After an erase of a word or of a line, [eraseSize] is [ERASE_SIZE_UNKNOWN], and the guess is just after
+     * the last text. See [recordPaneInput].
+     *
+     * The guess is wrong in these cases:
+     * - A program erases text with spaces by itself, a different client erases text, or an erase has no effect, for
+     *   example Backspace at the start of the input.
+     * - Ctrl-W or Ctrl-U erases text after a space, for example after the prompt `$ `. The guess is then before that
+     *   space.
+     * - The next input to the pane clears the erase size at once. A poll before Herdr applies that input can put the
+     *   guess after the spaces of the erase.
+     * - Blanks with a style come after the text, but the cursor is not after them.
+     * - A full-screen program puts the cursor at a different position.
+     * - The cursor is not at the end of the text, for example after the Left key.
+     * - The cursor is on an empty line below the text.
+     *
+     * The Mosh path (issue #22) gets the true cursor from its terminal emulator.
      */
     private fun renderAnsiIntoRect(
         ansiText: String,
@@ -2957,6 +3601,7 @@ internal class RealHerdrSshClient(
         grid: Array<CellData>,
         gridCols: Int,
         gridRows: Int,
+        eraseSize: Int,
     ): Pair<Int, Int> {
         val startX = rect.x.toInt().coerceIn(0, max(0, gridCols - 1))
         val startY = rect.y.toInt().coerceIn(0, max(0, gridRows - 1))
@@ -2974,6 +3619,11 @@ internal class RealHerdrSshClient(
         var mod: UShort = 0u
 
         val wrappedRows = ArrayList<List<CellData>>(rawLines.size + 16)
+
+        // For each row of wrappedRows, the number of blank cells that the trim below removed from its end. Herdr keeps
+        // the spaces that a program wrote, for example the space at the end of the prompt "$ ". The cursor of such a
+        // prompt is after these spaces. See the cursor at the end of this function.
+        val trimmedBlanks = ArrayList<Int>(rawLines.size + 16)
 
         for (line in rawLines) {
             val lineCells = ArrayList<CellData>(min(line.length.coerceAtLeast(16), 256))
@@ -3106,10 +3756,12 @@ internal class RealHerdrSshClient(
             }
 
             // Trim trailing unstyled spaces so padding doesn't wrap into blank rows
+            var trimmed = 0
             while (lineCells.isNotEmpty()) {
                 val tail = lineCells.last()
                 if ((tail.symbol.isEmpty() || tail.symbol == " ") && tail.bg == 0u && tail.modifier == 0u.toUShort()) {
                     lineCells.removeAt(lineCells.lastIndex)
+                    trimmed++
                 } else {
                     break
                 }
@@ -3117,6 +3769,7 @@ internal class RealHerdrSshClient(
 
             if (lineCells.size <= usableW) {
                 wrappedRows.add(lineCells)
+                trimmedBlanks.add(trimmed)
             } else {
                 // Check if this row is predominantly a horizontal rule (──────)
                 var nonSpaceCount = 0
@@ -3134,11 +3787,14 @@ internal class RealHerdrSshClient(
                 val isHorizontalDivider = nonSpaceCount >= 8 && hLineCount * 4 >= nonSpaceCount * 3
                 if (isHorizontalDivider) {
                     wrappedRows.add(lineCells.subList(0, usableW))
+                    trimmedBlanks.add(0)
                 } else {
                     var offset = 0
                     while (offset < lineCells.size) {
                         val end = min(lineCells.size, offset + usableW)
                         wrappedRows.add(lineCells.subList(offset, end))
+                        // Only the last row of the line has the trimmed blanks at its end.
+                        trimmedBlanks.add(if (end == lineCells.size) trimmed else 0)
                         offset = end
                     }
                 }
@@ -3148,15 +3804,18 @@ internal class RealHerdrSshClient(
         // Trim trailing empty rows at the very bottom if they exceed usableH, then take the last usableH rows
         while (wrappedRows.size > usableH && wrappedRows.last().isEmpty()) {
             wrappedRows.removeAt(wrappedRows.lastIndex)
+            trimmedBlanks.removeAt(trimmedBlanks.lastIndex)
         }
         val visibleRows = if (wrappedRows.size > usableH) {
             wrappedRows.takeLast(usableH)
         } else {
             wrappedRows
         }
+        val visibleTrimmedBlanks = trimmedBlanks.takeLast(visibleRows.size)
 
         var lastCol = startX
         var lastRow = startY
+        var lastRowIndex = -1
 
         for (rowIdx in visibleRows.indices) {
             val row = startY + rowIdx
@@ -3170,10 +3829,21 @@ internal class RealHerdrSshClient(
                 if (cell.symbol.isNotEmpty() && cell.symbol != " ") {
                     lastCol = col
                     lastRow = row
+                    lastRowIndex = rowIdx
                 }
             }
         }
-        return min(endX - 1, lastCol + 1) to lastRow
+        // The cursor is after the last text of the last row with text, and after the blanks at the end of that row:
+        // the blanks with a style in the row, and the written blanks that the trim removed. An erase moves it back.
+        // See the KDoc for the limits of this guess.
+        val afterText = lastCol + 1
+        val afterBlanks = if (lastRowIndex >= 0) {
+            startX + visibleRows[lastRowIndex].size + visibleTrimmedBlanks[lastRowIndex]
+        } else {
+            afterText
+        }
+        val cursorCol = if (eraseSize == ERASE_SIZE_UNKNOWN) afterText else max(afterText, afterBlanks - eraseSize)
+        return min(endX - 1, cursorCol) to lastRow
     }
 
     private fun codepointToSymbol(cp: Int): String =
@@ -3303,6 +3973,12 @@ internal class RealHerdrSshClient(
         private const val SERVER_ALIVE_INTERVAL_MS = 10_000
         private const val SERVER_ALIVE_COUNT_MAX = 3
         private const val CHANNEL_CONNECT_TIMEOUT_MS = 5_000
+
+        /** The erase size after an erase of a word or of a line. See [recordPaneInput]. */
+        private const val ERASE_SIZE_UNKNOWN = -1
+
+        /** The maximum length of a cause from the host in the debug log. See [recordMissingSnapshot]. */
+        private const val MAX_LOGGED_CAUSE_LENGTH = 512
         private const val IPTOS_LOWDELAY = 0x10
         private const val LIVE_POLL_INTERVAL_MS = 400L
 
@@ -3313,6 +3989,60 @@ internal class RealHerdrSshClient(
         private const val OPTIMISTIC_ECHO_TTL_MS = 1_500L
         private const val MAX_OPTIMISTIC_EDITS = 128
         private const val PANE_SCROLL_ACCEPTED_RESPONSE = """{"id":"pane_scroll","result":{"type":"pane_scroll_queued"}}"""
+
+        /** The start of the message of an `invalid_key` answer. The name of the unknown key follows it. */
+        private const val UNKNOWN_KEY_MESSAGE = "unsupported key "
+
+        /** The text of an `invalid_key` answer of Herdr, for a key name that Herdr does not know. */
+        private const val INVALID_KEY_ANSWER = "\"code\":\"invalid_key\""
+
+        /**
+         * The maximum bytes of one request line, with no line end, that Herdr reads (`MAX_INITIAL_REQUEST_BYTES` in
+         * `src/api/server.rs` of Herdr 0.9.5). Herdr drops a longer line with no answer.
+         */
+        internal const val MAX_HERDR_REQUEST_BYTES = 1024 * 1024
+
+        /**
+         * The maximum bytes of the request line of one paste. The app does not send a longer paste, on the Mosh path
+         * and on the SSH path (rule R7 of the Mosh plan), because a paste must arrive whole.
+         */
+        internal const val MAX_PASTE_REQUEST_BYTES = 1_000_000
+
+        /**
+         * The maximum JSON bytes of the text or the keys of one pane input line. The other parts of the line are
+         * small, so the line stays well below [MAX_HERDR_REQUEST_BYTES].
+         */
+        internal const val MAX_INPUT_JSON_BYTES = MAX_HERDR_REQUEST_BYTES / 2
+
+        /** Finds the `id` at the start of a JSON-RPC line. */
+        private val LEADING_ID_REGEX = Regex("""^\{"id":"([^"\\]*)"""")
+
+        /**
+         * Returns the bytes of [codePoint] in a UTF-8 JSON string. A control character gets the longest escape,
+         * `\u00XX`.
+         */
+        private fun jsonBytesOf(codePoint: Int): Int = when {
+            codePoint == '"'.code || codePoint == '\\'.code -> 2
+            codePoint < 0x20 -> 6
+            codePoint < 0x80 -> 1
+            codePoint < 0x800 -> 2
+            codePoint < 0x10000 -> 3
+            else -> 4
+        }
+
+        /** The shell variable that stops the pane input lines of a batch. See [appendBatchCommands]. */
+        private const val INPUT_STOP_VARIABLE = "BISON_INPUT_STOP"
+
+        /**
+         * Writes the answer of a pane input line to the output, and sets [INPUT_STOP_VARIABLE] for an `invalid_key`
+         * answer. It reads a pipe and not a command substitution, because some old shells do not parse a
+         * here-document in a command substitution correctly.
+         */
+        private const val INPUT_ANSWER_FILTER =
+            "( BISON_STATUS=0; while IFS= read -r BISON_ANSWER || [ -n \"\$BISON_ANSWER\" ]; do " +
+                "printf '%s\\n' \"\$BISON_ANSWER\"; " +
+                "case \$BISON_ANSWER in *'$INVALID_KEY_ANSWER'*) BISON_STATUS=1 ;; esac; " +
+                "done; exit \$BISON_STATUS ) || $INPUT_STOP_VARIABLE=1"
 
         private val BLANK_CELL = CellData()
         private val RESET_SGR_STATE = SgrState(0u, 0u, 0u)

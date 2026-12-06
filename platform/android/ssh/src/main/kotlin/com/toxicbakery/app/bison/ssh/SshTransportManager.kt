@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.SshAuthMethod
@@ -37,15 +38,16 @@ import kotlinx.serialization.json.putJsonObject
  * Android SSH transport coordinator for Herdr hosts.
  *
  * Runs the connect steps of a machine (`Part IV.2` of `01-core-app-design.md` gives the target design):
- * 1. `AuthenticatingSsh` (via [AndroidKeystoreKeyManager] or `Password`, optionally via [ProxyJumpTunnel]).
- *    A machine with an [SshAuthMethod] that this version does not support fails before this phase (issue #23).
+ * 1. `AuthenticatingSsh` (via [AndroidKeystoreKeyManager], `Password`, or a FIDO2 security key, optionally via
+ *    [ProxyJumpTunnel]). A machine with an [SshAuthMethod] that [featureFlags] does not support fails before this
+ *    phase (issue #23).
  * 2. `BootstrappingMoshOrBridge`: The backend selects the backbone ([SshBackend.negotiateBackbone]). This version
  *    has no Mosh transport (issue #22), so the backbone is always [ActiveBackbone.SshEndpoint]: the SSH session of
  *    the machine.
  * 3. `VerifyingUdpOrHello`: The backend looks for `mosh-server` on the host, except for an SSH-only machine. When
  *    the host has it, the backbone tells it in [ActiveBackbone.SshEndpoint.fallbackReason]. No Herdr hello occurs.
  * 4. `SyncingHerdrSnapshot`: The backend reads the Herdr snapshot and the visible panes, and starts its poll. The
- *    real backend runs `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `agent.prompt`,
+ *    real backend runs `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `pane.send_input`,
  *    and others) on persistent `sh` channels of the SSH session. This version does not run
  *    `herdr remote-client-bridge`.
  * 5. Background parking ([setSurfaceLease]) and the session checks after a network change ([onNetworkAvailable]
@@ -58,12 +60,17 @@ import kotlinx.serialization.json.putJsonObject
  *
  * After a connect, the backend reconnects on its own when the session closes, and sends the events of its loop to
  * the manager ([SessionEvents]). The manager shows [RoamingStatus.RoamingReconnect] during the loop. After a
- * reconnect, it sets the surface lease again, reads the surface again, and sends the queued prompts. When the loop
- * stops for the user, the manager puts the cause in [SshStateManager.needsUser] and marks the machine disconnected.
+ * reconnect, it sets the surface lease again. While the lease is on, it also reads the surface again. Then it sends
+ * the queued prompts. When the loop stops for the user, the manager puts the cause in [SshStateManager.needsUser]
+ * and marks the machine disconnected.
  *
  * [timeSource] measures the interval between two network checks of a machine. A test gives a source with virtual
  * time. [promptScope] sends the queued prompts after a network check, so that a slow prompt does not stop the next
  * network event. A test gives a scope with virtual time.
+ *
+ * [foregroundState] tells if the app is in the foreground. The surface lease of a machine is on only while the app
+ * is in the foreground. [setSurfaceLease] gives the order rule. A test gives [ForegroundState.ALWAYS] or a state that
+ * it can change.
  */
 class SshTransportManager(
     private val backend: SshBackend,
@@ -71,9 +78,13 @@ class SshTransportManager(
     private val sshStateManager: SshStateManager,
     private val sshDebugLog: SshDebugLog,
     private val paneSurfaceBus: PaneSurfaceBus,
+    /** Has no default, so that a missing binding cannot turn the foreground rule off. A test gives one. */
+    private val foregroundState: ForegroundState,
     var proxyJumpTunnel: ProxyJumpTunnel = ProxyJumpTunnel(sshDebugLog = sshDebugLog),
     private val timeSource: TimeSource = TimeSource.Monotonic,
     private val promptScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    /** Decides which [SshAuthMethod] values the manager connects. See [SshAuthMethod.isSupported]. */
+    private val featureFlags: FeatureFlags = FeatureFlags(),
 ) {
     private val surfaceDeltaAssembler = SurfaceDeltaAssembler()
     private val activeMachines = ConcurrentHashMap<String, HostMachine>()
@@ -168,7 +179,13 @@ class SshTransportManager(
             )
 
             is SshRequest.TriggerNetworkRoam -> onNetworkAvailable(request.machineId)
-            is SshRequest.PromptHardwareKeyTouch -> sshStateManager.setHardwareKeyTouchPrompt(request)
+            // Only a HardwareKeySigner call puts a touch prompt, because only the call can stop when the user closes
+            // the prompt. A prompt from a request has no owner, so the manager ignores it.
+            is SshRequest.PromptHardwareKeyTouch -> sshDebugLog.record(
+                machineId = request.machineId,
+                tag = "FIDO2",
+                message = "Ignored a touch prompt request with no security key call",
+            )
         }
     }
 
@@ -214,7 +231,7 @@ class SshTransportManager(
         // A connect from the user removes the cause of an earlier stop.
         sshStateManager.clearHostKeyPrompt(machineId)
         sshStateManager.clearNeedsUser(machineId)
-        if (!machine.authMethod.isSupported) {
+        if (!machine.authMethod.isSupported(featureFlags)) {
             // The backend does not get the machine, so the app makes no network connection.
             sshDebugLog.record(
                 machineId = machineId,
@@ -226,7 +243,8 @@ class SshTransportManager(
             return false
         }
         activeMachines[machineId] = machine
-        surfaceLeaseActive[machineId] = true
+        // The lease follows the foreground state. runConnectSteps sets it again when the connect completes.
+        surfaceLeaseActive[machineId] = foregroundState.isInForeground()
 
         // Phase 1: AuthenticatingSsh (optionally via ProxyJump / Tailscale)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.AuthenticatingSsh)
@@ -304,6 +322,7 @@ class SshTransportManager(
         startControlSideband(machine, route, backbone)
 
         sshStateManager.markMachineConnected(machineId, backbone)
+        applyLeaseAfterConnect(machineId)
         flushOfflinePrompts(machineId)
         return true
     }
@@ -360,7 +379,33 @@ class SshTransportManager(
     }
 
     /**
-     * Turns the surface lease of [machineId] on or off (`onStart()` -> `active = true`, `onStop()` -> `active = false`).
+     * Turns the surface lease of [machineId] on or off. The lease is on only while the app is in the foreground. Thus
+     * a request for `active = true` turns the lease off when [foregroundState] tells that no activity is started.
+     *
+     * The order rule:
+     * 1. `MainActivity` changes the foreground state first. Then it sends a [SshRequest.SetSurfaceLease] for each
+     *    connected machine: `onStart()` -> `active = true`, `onStop()` -> `active = false`.
+     * 2. A connect marks the machine connected first. Then it reads the foreground state and sets the lease
+     *    ([applyLeaseAfterConnect]).
+     * 3. Thus an `onStart()` or an `onStop()` during a connect finds the machine connected and sends a request for
+     *    it, or it changes the state before the connect reads it. The control queue keeps the order of the
+     *    requests. Thus the last `onStart()` or `onStop()` sets the lease, also when it comes after the connect.
+     * 4. A reconnect and a network check keep the lease that is set ([isLeaseOn]).
+     */
+    suspend fun setSurfaceLease(machineId: String, active: Boolean) {
+        val inForeground = foregroundState.isInForeground()
+        if (active && !inForeground) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "SurfaceLease",
+                message = "The app is in the background, so the surface lease stays off.",
+            )
+        }
+        applySurfaceLease(machineId, active = active && inForeground)
+    }
+
+    /**
+     * Sets the surface lease of [machineId] to [active]. [setSurfaceLease] applies the foreground rule before it.
      *
      * - Sets the parked state of the Mosh session. This version has no Mosh session (issue #22).
      * - While the lease is off, the poll of the backend reads no snapshot and no panes. Thus the SSH session stays
@@ -369,7 +414,7 @@ class SshTransportManager(
      *   new presentation epoch, and the next poll reads the new state. The app does not send
      *   `endpoint.presentation.ready.v1` in this version.
      */
-    suspend fun setSurfaceLease(machineId: String, active: Boolean) {
+    private suspend fun applySurfaceLease(machineId: String, active: Boolean) {
         surfaceLeaseActive[machineId] = active
         moshUdpEngine.setParked(machineId, parked = !active)
         val leaseRequest = HerdrRpcBuilder.clientShellSurfaceSet(active = active)
@@ -483,10 +528,20 @@ class SshTransportManager(
     }
 
     /**
-     * Submits a prompt from the Native Compose Prompt Composer to [paneId] / [agentName].
+     * Sends [prompt] to [paneId] on [machineId] as one paste and then `Enter` after a delay (issue #68).
      *
-     * If [machineId] is currently in [RoamingStatus.RoamingReconnect] or not yet connected, queues
-     * the prompt locally in [SshStateManager] to be flushed automatically on stream resume.
+     * When [machineId] is not connected or is in [RoamingStatus.RoamingReconnect], this function puts the prompt in
+     * the queue of [SshStateManager] and returns false. When the session comes back, [flushOfflinePrompts] calls this
+     * function for each queued prompt.
+     *
+     * This function uses [SshBackend.submitPrompt] for every pane, with or without [agentName]. It does not use
+     * `agent.prompt` for three reasons. First, `agent.prompt` runs on a different lane, so it does not keep the order
+     * with typed keys. Second, Herdr refuses `agent.prompt` for a blocked agent with `agent_blocked`, and the Reply
+     * action of an agent alert targets a blocked agent. Third, Herdr refuses `agent.prompt` for a pane with no known
+     * agent.
+     *
+     * Returns true when the backend gave an answer. Returns false when the prompt went to the queue, the machine has
+     * no profile, or the backend gave no answer.
      */
     suspend fun submitAgentPrompt(
         machineId: String,
@@ -511,21 +566,30 @@ class SshTransportManager(
             return false
         }
 
-        val request = if (!agentName.isNullOrBlank()) {
-            HerdrRpcBuilder.agentPrompt(
-                prompt = prompt,
-                paneId = paneId,
-                name = agentName,
+        val machine = activeMachines[machineId]
+        if (machine == null) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "PromptSubmit",
+                message = "No machine profile for $machineId; did not send prompt to $paneId",
+                isError = true,
             )
-        } else {
-            HerdrRpcBuilder.paneSendInput(
-                paneId = paneId,
-                text = prompt,
-                keys = listOf("Enter"),
-            )
+            return false
         }
-        sendEndpointCommand(machineId, request)
-        return true
+        val isMoshActive = sshStateManager.activeTransportBackbone.value[machineId] is ActiveBackbone.MoshUdp
+        val sent = backend.submitPrompt(
+            machine = machine,
+            route = proxyJumpTunnel.resolveRoute(machine),
+            paneId = paneId,
+            text = prompt,
+            isMoshActive = isMoshActive,
+        ) != null
+        sshDebugLog.record(
+            machineId = machineId,
+            tag = "PromptSubmit",
+            message = "Sent prompt (${prompt.length} chars) to $paneId as a paste and then Enter (ok=$sent)",
+        )
+        return sent
     }
 
     /**
@@ -663,34 +727,57 @@ class SshTransportManager(
 
     /** Returns the status of a session that works: [RoamingStatus.SurfaceParked] while the lease is off. */
     private fun statusAfterRoam(machineId: String): RoamingStatus =
-        if (surfaceLeaseActive[machineId] == false) RoamingStatus.SurfaceParked else RoamingStatus.Healthy
+        if (isLeaseOn(machineId)) RoamingStatus.Healthy else RoamingStatus.SurfaceParked
+
+    /**
+     * Returns true when the surface lease of [machineId] is on and the app is in the foreground. The poll reads the
+     * snapshot and the panes only then. A machine with no lease value counts as on.
+     */
+    private fun isLeaseOn(machineId: String): Boolean =
+        surfaceLeaseActive[machineId] != false && foregroundState.isInForeground()
+
+    /**
+     * Sets the surface lease of [machineId] at the end of a connect, after [SshStateManager.markMachineConnected].
+     * `MainActivity` sends a lease request only for a connected machine. Thus an `onStart()` or an `onStop()` that
+     * occurred during the connect did not set the lease of this machine. When the lease does not agree with the
+     * foreground state, this function sets it. In the background, it also sets [RoamingStatus.SurfaceParked].
+     */
+    private suspend fun applyLeaseAfterConnect(machineId: String) {
+        if (!isLeaseOn(machineId)) setSurfaceLease(machineId, active = true)
+    }
 
     /**
      * Restores [machineId] after the reconnect loop opened a new session. When the surface lease is on, it publishes
-     * the last frame again and sets [RoamingStatus.Healthy]. When the lease is off, it keeps
-     * [RoamingStatus.SurfaceParked]. Then it reads the surface again and sends the queued prompts.
+     * the last frame again, sets [RoamingStatus.Healthy], and reads the surface again. When the lease is off, it
+     * keeps [RoamingStatus.SurfaceParked] and reads no surface: the poll reads the new state when the lease comes on.
+     * Then it sends the queued prompts.
      */
     private suspend fun restoreAfterReconnect(machineId: String) {
         val machine = activeMachines[machineId] ?: return
-        if (surfaceLeaseActive[machineId] == false) {
+        if (!isLeaseOn(machineId)) {
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.SurfaceParked)
         } else {
             // This also sets RoamingStatus.Healthy, so that the queued prompts do not go back into the queue.
             setSurfaceLease(machineId, active = true)
+            refreshSurfaceAfterReconnect(machine)
         }
+        flushOfflinePrompts(machineId)
+    }
+
+    /** Reads the surface of [machine] again after a reconnect. A failure goes to the debug log. */
+    private suspend fun refreshSurfaceAfterReconnect(machine: HostMachine) {
         try {
             backend.refreshSurface(machine, proxyJumpTunnel.resolveRoute(machine))
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             sshDebugLog.record(
-                machineId = machineId,
+                machineId = machine.id,
                 tag = RECONNECT_LOG_TAG,
                 message = "Could not read the surface after the reconnect: ${detailOf(error)}",
                 isError = true,
             )
         }
-        flushOfflinePrompts(machineId)
     }
 
     private suspend fun startControlSideband(
@@ -706,7 +793,7 @@ class SshTransportManager(
                 "surface lease is on. The real backend runs herdr api snapshot and ${buildSshApiBridgeCommand()}.",
         )
         backend.openSurface(machine, route, backbone) {
-            surfaceLeaseActive[machineId] != false
+            isLeaseOn(machineId)
         }
     }
 
@@ -784,9 +871,12 @@ class SshTransportManager(
     private fun causeOf(error: Throwable): NeedsUserCause {
         val chain = generateSequence(error) { it.cause }.take(MAX_CAUSE_DEPTH).toList()
         val userInput = chain.filterIsInstance<UserInputException>().firstOrNull()
+        val hardwareKey = chain.filterIsInstance<HardwareKeyException>().firstOrNull()
         return when {
             userInput != null -> causeOf(userInput.result)
             chain.any { it is MissingSecretException } -> NeedsUserCause.PasswordMissing
+            // A security key error with an IOException cause is not a network error.
+            hardwareKey != null -> NeedsUserCause.Other(detailOf(hardwareKey))
             chain.any { it is IOException } -> NeedsUserCause.Unreachable(detailOf(error))
             else -> NeedsUserCause.Other(detailOf(error))
         }
@@ -858,8 +948,9 @@ class SshTransportManager(
         private const val MAX_CAUSE_DEPTH = 16
 
         /**
-         * The error text for a machine that uses [SshAuthMethod.HardwareSecurityKey]. This version does not
-         * support that method. Issue #23 (https://github.com/ToxicBakery/BisonHerdr/issues/23) adds FIDO2 keys.
+         * The error text for a machine that uses [SshAuthMethod.HardwareSecurityKey] when the build does not support
+         * it: [FeatureFlags.hardwareSecurityKeys] is false, or the key type is not FIDO2. Issue #23
+         * (https://github.com/ToxicBakery/BisonHerdr/issues/23) adds FIDO2 keys.
          */
         internal const val HARDWARE_KEY_NOT_SUPPORTED: String =
             "This version does not support hardware security keys (issue #23)"
@@ -867,15 +958,15 @@ class SshTransportManager(
         /**
          * Builds the SSH bootstrap command that probes `mosh-server`, writes the ephemeral tablet
          * `HERDR_CONFIG_PATH` config, and launches `mosh-server new -s -c 256 -l LANG=en_US.UTF-8 -p <port_range> -- env HERDR_CONFIG_PATH=<tablet_cfg> herdr`.
-         * No code runs this command in this version. Issue #22 adds the Mosh path.
+         * No code runs this command in this version. Issue #22 adds the Mosh path. The `herdr` command selects the
+         * Herdr session of the machine. See [HerdrCommand].
          */
         fun buildMoshServerBootstrapCommand(machine: HostMachine): String {
             val moshBin = machine.moshServerPath?.takeIf { it.isNotBlank() } ?: "mosh-server"
             val portRange = machine.moshUdpPortRange.ifBlank { HostMachine.DEFAULT_MOSH_UDP_PORT_RANGE }
-            val sessionArg = machine.herdrSessionName?.takeIf { it.isNotBlank() }?.let { " --session $it" }.orEmpty()
             return "command -v $moshBin >/dev/null 2>&1 && " +
                 "$moshBin new -s -c 256 -l LANG=en_US.UTF-8 -p $portRange -- " +
-                "env HERDR_CONFIG_PATH=$REMOTE_TABLET_CONFIG_PATH herdr$sessionArg"
+                "env HERDR_CONFIG_PATH=$REMOTE_TABLET_CONFIG_PATH ${HerdrCommand.of(machine)}"
         }
 
         /** Returns the error response line of [request] with the code [NO_RESPONSE_CODE] and [message]. */
