@@ -455,9 +455,12 @@ fun TerminalSurfaceCanvas(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
+                        dragScroll.start()
                         var isPinching = false
                         // One drag scrolls one pane. The offset starts from the pane offset at the
                         // first scroll step and then follows the finger, so that each step adds to it.
+                        // A 120 Hz display sends small pan deltas of 1 to 3 px in each frame during a slow drag.
+                        // PaneDragScroll adds the movement across frames and starts each gesture with no remainder.
                         var dragScrollPaneId: String? = null
                         var dragScrollOffset = 0
                         var dragScrollMax = 0
@@ -474,7 +477,12 @@ fun TerminalSurfaceCanvas(
                                 event.changes.forEach { it.consume() }
                             } else if (!isPinching && pressedCount == 1) {
                                 val pan = event.calculatePan()
-                                val step = dragScroll.onPan(pan.x, pan.y, currentEffectiveCellHeight)
+                                val step = dragScroll.onPan(
+                                    panX = pan.x,
+                                    panY = pan.y,
+                                    cellHeightPx = currentEffectiveCellHeight,
+                                    touchSlopPx = viewConfiguration.touchSlop,
+                                )
                                 if (step.lineDelta != 0) {
                                     val cellH = currentEffectiveCellHeight.coerceAtLeast(8f)
                                     val centroid = event.calculateCentroid(useCurrent = true)
