@@ -1,9 +1,10 @@
 #!/bin/sh
-# A fake Herdr 0.9.5 for PaneKeyInputTest. It answers one request of `herdr remote-api-bridge`.
-# It does not accept a request with a key name in $HOME/unknown-keys, as Herdr does not accept a name that it does
-# not know. Then it writes nothing of the request. It writes each request that it accepts to $HOME/input.log.
-# When a request contains line N of $HOME/hold-patterns, it writes $HOME/held-N and holds the request until the file
-# $HOME/release-N exists.
+# A fake Herdr 0.9.5 for real shell tests. It answers one request of `herdr remote-api-bridge`.
+# It refuses a request whose method matches a line of $HOME/refuse-methods, and it refuses a request with a key name
+# in $HOME/unknown-keys. It writes a refused request to $HOME/not-accepted.log and does not write it to input.log.
+# It writes each accepted request to $HOME/input.log, and it writes the request with a nanosecond timestamp to
+# $HOME/input-times.log. When a request contains line N of $HOME/hold-patterns, it writes $HOME/held-N and holds the
+# request until $HOME/release-N exists.
 if [ "$1" != remote-api-bridge ]; then
     echo "herdr 0.9.5 (fake)"
     exit 0
@@ -32,6 +33,18 @@ if [ -f "$HOME/hold-patterns" ]; then
         esac
     done < "$HOME/hold-patterns"
 fi
+if [ -f "$HOME/refuse-methods" ]; then
+    while IFS= read -r method || [ -n "$method" ]; do
+        [ -z "$method" ] && continue
+        case $request in
+            *"\"method\":\"$method\""*)
+                printf '%s\n' "$request" >> "$HOME/not-accepted.log"
+                printf '{"id":"%s","error":{"code":"pane_send_failed","message":"refused by the test"}}\n' "$id"
+                exit 0
+                ;;
+        esac
+    done < "$HOME/refuse-methods"
+fi
 if [ -f "$HOME/unknown-keys" ]; then
     while IFS= read -r key; do
         case $request in
@@ -44,4 +57,5 @@ if [ -f "$HOME/unknown-keys" ]; then
     done < "$HOME/unknown-keys"
 fi
 printf '%s\n' "$request" >> "$HOME/input.log"
+printf '%s %s\n' "$(date +%s%N)" "$request" >> "$HOME/input-times.log"
 printf '{"id":"%s","result":{"type":"ok"}}\n' "$id"
