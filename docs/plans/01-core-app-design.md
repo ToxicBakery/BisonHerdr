@@ -392,7 +392,7 @@ The app uses the **Design 2 ("Zen Canvas")** architecture: **the full-bleed hard
      - Sits ergonomically between the left and right thumb pads.
      - Shows contextual one-tap **`[ ✓ Approve ]`** / **`[ ✕ Reject ]`** buttons whenever the focused pane's agent is `Blocked`.
      - Tapping the prompt input expands into a multi-line native Compose `OutlinedTextField` card supporting **Gboard swipe typing, Android Voice Dictation, multi-line editing, image clipboard paste (`ClientMessage::ClipboardImage`, planned), and an offline prompt queue during a reconnect**.
-     - Submitting sends the prompt atomically (`agent.prompt` over a `herdr remote-api-bridge` SSH exec channel or `ClientShellPaneInput` `Paste` + `Enter`, tracking subsequent state transitions reactively via `shell.snapshot.v1`).
+     - The app sends the prompt as a paste with `pane.send_input`, and `Enter` 300 ms later with `pane.send_keys`. Both requests hold the input lane.
 
 ---
 

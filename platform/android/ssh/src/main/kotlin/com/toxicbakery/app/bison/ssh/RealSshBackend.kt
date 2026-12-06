@@ -216,6 +216,14 @@ class RealSshBackend internal constructor(
         isMoshActive: Boolean,
     ): String? = client.executeEndpointRpc(machine, route, request)
 
+    override suspend fun submitPrompt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        paneId: String,
+        text: String,
+        isMoshActive: Boolean,
+    ): String? = client.submitPrompt(machine, route, paneId, text)
+
     override suspend fun sendInput(
         machine: HostMachine,
         route: ResolvedSshRoute,

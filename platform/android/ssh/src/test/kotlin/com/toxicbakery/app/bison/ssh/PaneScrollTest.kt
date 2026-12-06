@@ -198,10 +198,13 @@ class PaneScrollTest {
                             offsets[paneId] = offset
                             appendLine("""{"id":"pane_scroll","result":{"type":"pane_info"}}""")
                         }
-                        cmd.ndjsonLine.contains("\"pane.send_text\"") -> {
+                        cmd.ndjsonLine.contains("\"pane.send_text\"") ||
+                            cmd.ndjsonLine.contains("\"pane.send_input\"") -> {
                             val text = Regex("\"text\":\"([^\"]*)\"").find(cmd.ndjsonLine)!!.groupValues[1]
                             if (holdInputs) inputAnswers.receive()
                             typed += text
+                            // Herdr answers each input request with its id. The client logs an error for no answer.
+                            appendLine("""{"id":"${idOf(cmd.ndjsonLine)}","result":{"type":"ok"}}""")
                         }
                         cmd.ndjsonLine.contains("\"pane.read\"") -> {
                             val paneId = paneIdOf(cmd.ndjsonLine)
@@ -221,6 +224,9 @@ class PaneScrollTest {
                 throw cancelled
             }
         }
+
+        private fun idOf(ndjsonLine: String): String =
+            Regex("^\\{\"id\":\"([^\"]*)\"").find(ndjsonLine)!!.groupValues[1]
 
         private fun paneIdOf(ndjsonLine: String): String =
             Regex("\"pane_id\":\"([^\"]+)\"").find(ndjsonLine)!!.groupValues[1]
