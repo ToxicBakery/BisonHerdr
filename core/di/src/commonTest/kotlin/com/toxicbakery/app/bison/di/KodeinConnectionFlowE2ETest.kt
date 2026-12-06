@@ -16,6 +16,7 @@ import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.protocol.AgentStatus
+import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.InMemorySecretStore
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
@@ -132,6 +133,7 @@ class KodeinConnectionFlowE2ETest {
             }
 
             val direct = di.direct
+            val json = direct.instance<Json>()
             val sshStateManager = direct.instance<SshStateManager>()
             val sshRequestManager = direct.instance<SshRequestManager>()
             val sshDebugLog = direct.instance<SshDebugLog>()
@@ -261,7 +263,7 @@ class KodeinConnectionFlowE2ETest {
                             debugServer.handlePaneInput(
                                 machineId = request.machineId,
                                 paneId = request.paneId,
-                                inputJson = request.event.toString(),
+                                inputJson = json.encodeToString(ClientPaneInputEvent.serializer(), request.event),
                             )
                         is SshRequest.ResizeShell ->
                             debugServer.handleResizeShell(
