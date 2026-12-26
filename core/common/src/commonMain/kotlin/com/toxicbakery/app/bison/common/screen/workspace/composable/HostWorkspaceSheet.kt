@@ -12,14 +12,19 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -43,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.toxicbakery.app.bison.common.screen.workspace.HudSelection
+import com.toxicbakery.app.bison.common.screen.workspace.automaticGroupName
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.protocol.AgentStatus
@@ -51,6 +57,7 @@ import com.toxicbakery.app.bison.protocol.ClientShellTab
 import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
 import com.toxicbakery.app.bison.resources.Res
 import com.toxicbakery.app.bison.resources.common_close
+import com.toxicbakery.app.bison.resources.hud_rename_description
 import com.toxicbakery.app.bison.resources.hud_sheet_panes_title
 import com.toxicbakery.app.bison.resources.hud_tab_create
 import com.toxicbakery.app.bison.resources.hud_workspace_create
@@ -62,7 +69,8 @@ private val HostSheetMaxWidth = 560.dp
 
 /**
  * The host sheet of the terminal screen: a dialog that changes the host, the workspace, the tab, and the pane, and
- * that makes a workspace, a Git worktree, or a tab.
+ * that makes or renames a workspace or a tab, and makes a Git worktree. [onNewTab], [onRenameWorkspace], and
+ * [onRenameTab] only ask the caller for the name dialog.
  *
  * The sheet has no fixed width. It uses the width of the screen up to [HostSheetMaxWidth], and its content scrolls.
  * Each section is one composable call in the column, so a new section is one line.
@@ -79,9 +87,11 @@ fun HostWorkspaceSheet(
     onOpenMachineFederation: () -> Unit,
     onFocusWorkspace: (workspaceId: String) -> Unit,
     onCreateWorkspace: (label: String) -> Unit,
+    onRenameWorkspace: (workspace: ClientShellWorkspace) -> Unit,
     onCreateWorktree: (branch: String) -> Unit,
     onFocusTab: (tabId: String) -> Unit,
-    onCreateTab: (label: String?) -> Unit,
+    onNewTab: () -> Unit,
+    onRenameTab: (tab: ClientShellTab) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
     onFocusPane: (paneId: String) -> Unit,
 ) {
@@ -122,6 +132,7 @@ fun HostWorkspaceSheet(
                     activeWorkspaceId = selection.activeWorkspace?.workspaceId,
                     onFocusWorkspace = onFocusWorkspace,
                     onCreateWorkspace = onCreateWorkspace,
+                    onRenameWorkspace = onRenameWorkspace,
                     onCreateWorktree = onCreateWorktree,
                 )
                 SheetDivider()
@@ -129,7 +140,8 @@ fun HostWorkspaceSheet(
                     tabs = selection.workspaceTabs,
                     activeTabId = selection.activeTab?.tabId,
                     onFocusTab = onFocusTab,
-                    onCreateTab = onCreateTab,
+                    onNewTab = onNewTab,
+                    onRenameTab = onRenameTab,
                     onCloseTab = onCloseTab,
                 )
                 if (selection.activeTabPanes.size > 1) {
@@ -211,6 +223,7 @@ private fun WorkspaceSection(
     activeWorkspaceId: String?,
     onFocusWorkspace: (workspaceId: String) -> Unit,
     onCreateWorkspace: (label: String) -> Unit,
+    onRenameWorkspace: (workspace: ClientShellWorkspace) -> Unit,
     onCreateWorktree: (branch: String) -> Unit,
 ) {
     val palette = LocalBisonPalette.current
@@ -270,6 +283,7 @@ private fun WorkspaceSection(
                     softWrap = false,
                 )
             }
+            RenameButton(name = ws.label, onClick = { onRenameWorkspace(ws) })
         }
     }
 
@@ -281,7 +295,7 @@ private fun WorkspaceSection(
         buttonLabel = "+ Space",
         buttonColor = palette.accent,
         onCreate = {
-            onCreateWorkspace(newWorkspaceName.ifBlank { "workspace-${workspaces.size + 1}" })
+            onCreateWorkspace(newWorkspaceName.trim().ifEmpty { automaticGroupName(workspaces) })
             newWorkspaceName = ""
         },
     )
@@ -298,6 +312,19 @@ private fun WorkspaceSection(
             }
         },
     )
+}
+
+/** The pencil button that asks for a new name of the workspace or the tab with the name [name]. */
+@Composable
+private fun RenameButton(name: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.size(32.dp)) {
+        Icon(
+            imageVector = Icons.Default.Edit,
+            contentDescription = stringResource(Res.string.hud_rename_description, name),
+            tint = LocalBisonPalette.current.text.copy(alpha = 0.7f),
+            modifier = Modifier.size(16.dp),
+        )
+    }
 }
 
 /** A text field and a button. The button keeps its width, and the text field has the weight. */
@@ -340,7 +367,8 @@ private fun TabSection(
     tabs: List<ClientShellTab>,
     activeTabId: String?,
     onFocusTab: (tabId: String) -> Unit,
-    onCreateTab: (label: String?) -> Unit,
+    onNewTab: () -> Unit,
+    onRenameTab: (tab: ClientShellTab) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
 ) {
     val palette = LocalBisonPalette.current
@@ -355,7 +383,7 @@ private fun TabSection(
             color = palette.text,
             modifier = Modifier.weight(1f),
         )
-        TextButton(onClick = { onCreateTab(null) }) {
+        TextButton(onClick = onNewTab) {
             Text(
                 text = "+ " + stringResource(Res.string.hud_tab_create),
                 color = palette.accent,
@@ -384,6 +412,7 @@ private fun TabSection(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                RenameButton(name = tab.label, onClick = { onRenameTab(tab) })
                 if (tabs.size > 1) {
                     Spacer(Modifier.width(6.dp))
                     Text(
