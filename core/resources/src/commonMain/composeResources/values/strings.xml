@@ -235,4 +235,14 @@
     <string name="hud_switcher_host_workspace">%1$s &#8226; %2$s</string>
     <string name="hud_switcher_tab_position">(%1$d/%2$d)</string>
     <string name="hud_sheet_panes_title">Panes (%1$d)</string>
+
+    <!-- Names of groups and tabs: the name dialog, and the action that opens it from a pill or from the host sheet -->
+    <string name="name_dialog_new_group_title">New group</string>
+    <string name="name_dialog_new_tab_title">New tab</string>
+    <string name="name_dialog_rename_title">Rename &#8220;%1$s&#8221;</string>
+    <string name="name_dialog_name">Name</string>
+    <string name="name_dialog_name_optional">Name (optional)</string>
+    <string name="name_dialog_create">Create</string>
+    <string name="name_dialog_rename">Rename</string>
+    <string name="hud_rename_description">Rename %1$s</string>
 </resources>
