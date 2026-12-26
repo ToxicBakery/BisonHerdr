@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -16,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
@@ -95,7 +97,10 @@ fun WorkspaceTerminalScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                // The background fills the full window, so the theme color shows behind the system bars.
                 .background(palette.terminalBg)
+                // The only place where this screen applies the window insets. See ScreenInsets.
+                .windowInsetsPadding(ScreenInsets.content)
                 .testTag("workspaceTerminalScreen"),
         ) {
             // 1. Non-Overlapping Top Workspace ("Terminal Group") & Tab Bar

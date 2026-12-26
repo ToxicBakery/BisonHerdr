@@ -1,9 +1,11 @@
 package com.toxicbakery.app.bison.common
 
+import androidx.compose.animation.EnterExitState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -13,6 +15,7 @@ import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDe
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
@@ -29,6 +32,7 @@ import com.toxicbakery.app.bison.common.screen.machine.KeyboardInteractivePrompt
 import com.toxicbakery.app.bison.common.screen.machine.MachineFederationScreen
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalScreen
 import com.toxicbakery.app.bison.common.theme.BisonTheme
+import com.toxicbakery.app.bison.common.theme.LocalSystemBarThemeEnabled
 import com.toxicbakery.app.bison.common.theme.resolveTheme
 import com.toxicbakery.app.bison.common.version.VersionWatcher
 import com.toxicbakery.app.bison.store.AppSettingsStore
@@ -95,10 +99,13 @@ fun App(
                             )
                         }
                         entry<ScreenKeyWorkspaceTerminal> { screenKey ->
-                            WorkspaceTerminalScreen(
-                                navigationController = navigationController,
-                                machineId = screenKey.machineId,
-                            )
+                            // The terminal screen can have the theme of its host.
+                            SystemBarThemeWhileInView {
+                                WorkspaceTerminalScreen(
+                                    navigationController = navigationController,
+                                    machineId = screenKey.machineId,
+                                )
+                            }
                         }
                         entry<ScreenKeyConnectingMachine> { screenKey ->
                             ConnectingMachineScreen(
@@ -127,4 +134,15 @@ fun App(
             }
         }
     }
+}
+
+/**
+ * Shows [content], a screen of the [NavDisplay] that has its own theme. While the screen goes out of view, its
+ * theme does not set the icons of the system bars. The screen goes out of view when a different screen is the
+ * target of the transition, also during a back gesture.
+ */
+@Composable
+private fun SystemBarThemeWhileInView(content: @Composable () -> Unit) {
+    val isTarget = LocalNavAnimatedContentScope.current.transition.targetState == EnterExitState.Visible
+    CompositionLocalProvider(LocalSystemBarThemeEnabled provides isTarget, content = content)
 }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -64,6 +65,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineConfigure
@@ -193,6 +195,7 @@ fun MachineFederationScreen(
     Scaffold(
         containerColor = palette.bgDeep,
         contentColor = palette.fgPrimary,
+        contentWindowInsets = ScreenInsets.content,
         topBar = {
             TopAppBar(
                 title = {
@@ -256,6 +259,7 @@ fun MachineFederationScreen(
                         )
                     }
                 },
+                windowInsets = ScreenInsets.topBar,
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = palette.bgSurface,
                     titleContentColor = palette.fgPrimary,
@@ -280,7 +284,8 @@ fun MachineFederationScreen(
                 onAddMachine = { onConfigureMachine("") },
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding),
             )
         } else {
             LazyVerticalGrid(
@@ -290,7 +295,8 @@ fun MachineFederationScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding),
             ) {
                 if (restoredFromBackup && credentialStates.values.any { it.needsSignIn }) {
                     item(key = RESTORED_FROM_BACKUP_NOTICE, span = { GridItemSpan(maxLineSpan) }) {
