@@ -22,7 +22,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -48,24 +47,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
-import com.toxicbakery.app.bison.common.platform.plainTextClipEntry
 import com.toxicbakery.app.bison.common.screen.machine.ConfigureMachineViewModel.StoredPassword
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
+import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineKeyStep
 import com.toxicbakery.app.bison.common.theme.BisonThemes
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.model.HardwareKeyTransport
@@ -81,15 +76,10 @@ import com.toxicbakery.app.bison.resources.machine_bastion_host_name_hint
 import com.toxicbakery.app.bison.resources.machine_field_herdr_session_invalid
 import com.toxicbakery.app.bison.resources.machine_field_mosh_ports_label
 import com.toxicbakery.app.bison.resources.machine_field_transport_mode_label
-import com.toxicbakery.app.bison.resources.machine_key_error_algorithm_not_supported
-import com.toxicbakery.app.bison.resources.machine_key_error_no_secure_lock_screen
-import com.toxicbakery.app.bison.resources.machine_key_error_other
 import com.toxicbakery.app.bison.resources.machine_transport_auto_prefer_mosh
 import com.toxicbakery.app.bison.resources.machine_transport_mosh_only
 import com.toxicbakery.app.bison.resources.machine_transport_mosh_planned_hint
 import com.toxicbakery.app.bison.resources.machine_transport_ssh_only
-import com.toxicbakery.app.bison.ssh.KeyCreationFailure
-import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import org.kodein.di.compose.viewmodel.rememberViewModel
 
@@ -104,6 +94,9 @@ fun ConfigureMachineScreen(
         onSavedAndConnect = { savedId ->
             navigationController.replaceWith(ScreenKeyConnectingMachine(savedId))
         },
+        onOpenKeyStep = { savedId ->
+            navigationController.replaceWith(ScreenKeyMachineKeyStep(savedId))
+        },
     )
 }
 
@@ -113,6 +106,7 @@ fun ConfigureMachineScreen(
     machineId: String,
     onNavigateBack: () -> Unit,
     onSavedAndConnect: (String) -> Unit,
+    onOpenKeyStep: (String) -> Unit,
 ) {
     val viewModel: ConfigureMachineViewModel by rememberViewModel(arg = machineId)
     val state by viewModel.state.collectAsState()
@@ -128,6 +122,7 @@ fun ConfigureMachineScreen(
                         onNavigateBack()
                     }
                 }
+                is ConfigureMachineViewModel.Action.OpenKeyStep -> onOpenKeyStep(action.machineId)
                 ConfigureMachineViewModel.Action.Deleted -> {
                     onNavigateBack()
                 }
@@ -608,6 +603,20 @@ fun ConfigureMachineScreen(
                     KnownHostsSection(machineId = state.id)
                 }
 
+                // "Save & Connect" stopped, because the device did not give the key of the first connection.
+                if (state.keyErrorAtSave) {
+                    val keyError = state.keyCreationFailure?.let { keyCreationFailureText(it) }
+                        ?: state.publicKeyError
+                    if (keyError != null) {
+                        Text(
+                            text = keyError,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.accentError,
+                            modifier = Modifier.testTag("saveKeyError"),
+                        )
+                    }
+                }
+
                 // Actions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -618,13 +627,13 @@ fun ConfigureMachineScreen(
                     }
                     OutlinedButton(
                         onClick = { viewModel.onEvent(ConfigureMachineViewModel.Event.SaveMachine) },
-                        enabled = state.canSave,
+                        enabled = state.canSave && !state.isSaving,
                     ) {
                         Text("Save Host")
                     }
                     Button(
                         onClick = { viewModel.onEvent(ConfigureMachineViewModel.Event.SaveAndConnect) },
-                        enabled = state.canConnect,
+                        enabled = state.canConnect && !state.isSaving,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = palette.accentPrimary,
                             contentColor = palette.bgDeep,
@@ -638,16 +647,6 @@ fun ConfigureMachineScreen(
         }
     }
 }
-
-/** Returns the text that tells the user why the device key store did not make the key. */
-@Composable
-private fun keyCreationFailureText(failure: KeyCreationFailure): String =
-    when (failure) {
-        KeyCreationFailure.NoSecureLockScreen -> stringResource(Res.string.machine_key_error_no_secure_lock_screen)
-        is KeyCreationFailure.AlgorithmNotSupported ->
-            stringResource(Res.string.machine_key_error_algorithm_not_supported, failure.algorithm.sshKeyType)
-        is KeyCreationFailure.Other -> stringResource(Res.string.machine_key_error_other, failure.detail)
-    }
 
 /**
  * Shows the OpenSSH public key of the key store key, with a button that copies it, so that the
@@ -682,45 +681,6 @@ private fun PublicKeySection(
                 color = MaterialTheme.colorScheme.error,
             )
         }
-    }
-}
-
-/**
- * Shows the `authorized_keys` line [publicKeyLine] with a button that copies it. [lineTag] and [copyTag] are the test
- * tags of the line and of the button.
- */
-@Composable
-private fun AuthorizedKeyLine(
-    publicKeyLine: String,
-    lineTag: String,
-    copyTag: String,
-) {
-    val clipboard = LocalClipboard.current
-    val scope = rememberCoroutineScope()
-    var copied by remember(publicKeyLine) { mutableStateOf(false) }
-
-    Text(
-        text = "Add this line to ~/.ssh/authorized_keys on the host:",
-        style = MaterialTheme.typography.bodySmall,
-    )
-    SelectionContainer {
-        Text(
-            text = publicKeyLine,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.fillMaxWidth().testTag(lineTag),
-        )
-    }
-    Button(
-        onClick = {
-            scope.launch {
-                clipboard.setClipEntry(plainTextClipEntry(label = "SSH public key", text = publicKeyLine))
-                copied = true
-            }
-        },
-        modifier = Modifier.testTag(copyTag),
-    ) {
-        Text(if (copied) "Copied" else "Copy public key")
     }
 }
 

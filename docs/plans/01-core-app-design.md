@@ -344,7 +344,7 @@ All messages on `herdr-client.sock` (and `herdr remote-client-bridge`) use `[u32
 
 ## Part III: Android & Tablet Client UX Design — "Zen Canvas" (Design 2)
 
-> **Status: target design.** Part III describes the target UX. **This version:** the workspace screen is a column. The top HUD has two rows, and the split-thumb bar is at the bottom when the setting "Split-Thumb Left/Right Ergonomic Bottom Bar" (`splitThumbLayoutEnabled`) is on (the default). The panes use all of the area between them, and the HUD and the bar do not cover the panes. The app sets no frame rate.
+> **Status: target design.** Part III describes the target UX. **This version:** the workspace screen is a column. The top HUD has one or two rows, and the split-thumb bar is at the bottom when the setting "Split-Thumb Left/Right Ergonomic Bottom Bar" (`splitThumbLayoutEnabled`) is on (the default). `terminalLayoutSpec(width, height)` selects the form of the HUD, of the bar, and of the prompt composer from the size of the terminal area after the window insets: below 600 dp of width the HUD has buttons with no text and the bar has two rows, and below 240 dp of height the HUD is hidden. The panes use all of the area between the HUD and the bar, and the HUD and the bar do not cover the panes. The open prompt composer and the agent drawer cover a part of the panes, and the panes keep their size. The app sets no frame rate.
 
 ### 1. Edge-to-Edge "Zen Canvas" Layout with Floating HUDs (Jetpack Compose)
 
@@ -963,6 +963,7 @@ Just as `SnapshotPB` isolates BLE behind `BluetoothRequestManager` and `Bluetoot
   - `connectedMachines: StateFlow<Set<String>>`
   - `activeTransportBackbone: StateFlow<Map<String, ActiveBackbone>>` (`SshEndpoint(rttMs, fallbackReason)` for each machine in this version, where `rttMs` is the measured poll time. When the host has `mosh-server`, `fallbackReason` tells that Mosh is not available in this version. `MoshUdp(udpPort, rttMs, localEchoEnabled)` is planned ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22)), and no backend makes it.)
   - `connectionProgress: StateFlow<Map<String, ConnectionProgress>>` (4-step progress: `AuthenticatingSsh` → `BootstrappingMoshOrBridge` → `VerifyingUdpOrHello` → `SyncingHerdrSnapshot`, surfaced in `ConnectingMachineScreen`)
+  - `failedConnectSteps: StateFlow<Map<String, ConnectionProgress>>` (the connect step that failed, for each machine whose progress is `Failed`. `ConnectingMachineScreen` marks this step as failed. A connect that stopped before its first step has no entry.)
   - `roamingState: StateFlow<Map<String, RoamingStatus>>` (`Healthy`, `SurfaceParked`, `RoamingReconnect`)
 
 #### B. Atomic `MachineStore` & `AppSettingsStore` with `Mutex`, `kotlinx-io`, and `awaitLoaded()`
@@ -1004,7 +1005,13 @@ data class ScreenKeyConnectingMachine(
 data class ScreenKeyMachineConfigure(
     val machineId: String,
 ) : ScreenKey()
+
+@Serializable
+data class ScreenKeyMachineKeyStep(
+    val machineId: String,
+) : ScreenKey()
 ```
+- `ScreenKeyMachineKeyStep` is the key step of the first connection (`KeyStepScreen`). It shows the public key of the device key of the machine, with the actions "Copy" and "Connect". "Save & Connect" in the machine editor, the failure state of `ConnectingMachineScreen`, and the card of a machine with an absent key open it. Each exit replaces the key step in the back stack.
 - `App.kt` hosts `NavDisplay` with `rememberNavBackStack`, `rememberSaveableStateHolderNavEntryDecorator()`, and `rememberViewModelStoreNavEntryDecorator()`.
 - Responsive tablet layout uses `fitsTwoPanes(maxWidth, maxHeight)` (`maxWidth > maxHeight && maxWidth >= 600.dp`) to automatically adapt between landscape multi-pane tablet mode and compact single-column mode.
 
@@ -1016,7 +1023,7 @@ data class ScreenKeyMachineConfigure(
    - **Planned, not in this version:** a Rust JNI core with a **clean-room Apache-2.0 Mosh UDP SSP (`AES-128-OCB`, RFC 7253 + Protobuf `mosh.transport` / `mosh.host` / `mosh.user`) client engine**, client-side predictive echo, instant source-IP roaming, and `PaneSurfaceFrame` synthesis from a VT emulator (`libghostty-vt`) + `pane.layout`. It must use only permissive crates (never link or copy GPLv3 `mosh` code). [Issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22) holds the work.
 
 2. **Full v1 SSH Authentication, ProxyJump & Hardware Key Suite (`:core:ssh` + `:platform:android:ssh` + JSch):**
-   - **Android Keystore Private Keys:** The app makes `Ed25519` (Android 13 and later), `RSA` 4096, and `ECDSA` P-256 keys in `AndroidKeyStore`. A custom JSch `Identity` (`AndroidKeystoreJschIdentity`) signs with them. The app shows the OpenSSH public key for `authorized_keys`. An optional biometric unlock shows a `BiometricPrompt` before the login. After a strong biometric or the device screen lock, the key can sign for 30 s. This version cannot import a PEM or OpenSSH private key file, and it makes no RSA 2048 key.
+   - **Android Keystore Private Keys:** The app makes `Ed25519` (Android 13 and later), `RSA` 4096, and `ECDSA` P-256 keys in `AndroidKeyStore`. A custom JSch `Identity` (`AndroidKeystoreJschIdentity`) signs with them. The app shows the OpenSSH public key for `authorized_keys`. "Save & Connect" makes the key of a machine when the device does not have it, and then opens the key step. A login never makes a key. An optional biometric unlock shows a `BiometricPrompt` before the login. After a strong biometric or the device screen lock, the key can sign for 30 s. This version cannot import a PEM or OpenSSH private key file, and it makes no RSA 2048 key.
    - **Password & Keyboard-Interactive Authentication:** The app encrypts each password with an `AndroidKeyStore` AES-GCM key (`AndroidKeystoreSecretStore`), and `machines.json` keeps only a `secret:` reference. A `keyboard-interactive` login shows each prompt of the server to the user. This version has no key passphrase, because it has no key files. No code reads `SshAuthMethod.Password.keyPassphraseRef`.
    - **Known Hosts (Trust on First Use):** The first connection to a `host:port` asks the user to accept its host key. A changed host key stops the connection, and the error names the old and the new fingerprint. The machine settings list the saved host keys, with a delete action.
    - **Tailscale / WireGuard & SSH Jump Hosts (`ProxyJump`):** The app connects directly to Tailscale `100.x.y.z` and MagicDNS host names as real SSH hosts. It also connects through a multi-hop SSH bastion (`ProxyJump` over a JSch `direct-tcpip` channel) for all SSH channels of the machine. The app sends the target host name as the user typed it, and the bastion resolves it. Thus a bastion that uses Tailscale MagicDNS resolves a MagicDNS short name. The bastion login uses the password or key of the machine.

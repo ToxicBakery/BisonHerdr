@@ -40,6 +40,7 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -48,6 +49,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -107,7 +110,12 @@ data class TerminalSelectionRange(
  * Hardware-Accelerated Compose Terminal Renderer ("Zen Canvas"). The app sets no frame rate: Compose draws a new frame
  * when the cells change.
  *
- * Renders [PaneSurfaceFrame] edge-to-edge in the canvas area with:
+ * Renders [PaneSurfaceFrame] in the canvas area. [fitTerminalGrid] gives the position of the frame grid: all cells
+ * have one scale, and the font size of the glyphs is not below [MIN_TERMINAL_FONT_SP]. When the grid does not fit,
+ * the canvas shows the part of the grid that contains the cursor row. The canvas clips its content to its bounds,
+ * and it draws no frame content when it is smaller than one cell.
+ *
+ * The canvas has:
  * - TrueColor (`0x02_RR_GG_BB`), 256-color (`0x01_00_00_XX`), and 16-ANSI color resolution
  * - Bold, italic, dim, reverse, underline, curly underline, strikethrough, and predictive echo
  * - Block, Underline, and Bar cursors
@@ -116,6 +124,9 @@ data class TerminalSelectionRange(
  *   (25% / 33% / 50% / 67% / 75%), live preview line, and double-tap 50% equalize
  * - Touch gestures: tap to focus, double-tap to toggle single-pane zoom, two-finger pinch font size,
  *   vertical inertial scrollback, and long-press text selection overlay.
+ *
+ * The caller holds the text selection. The canvas draws [selection] and reports each change with
+ * [onSelectionChanged]. Thus the caller can remove the selection, for example on system Back.
  */
 @Composable
 fun TerminalSurfaceCanvas(
@@ -123,6 +134,7 @@ fun TerminalSurfaceCanvas(
     fontSizeSp: Float,
     predictiveEchoUnderlines: Boolean = true,
     keyboardTriggerCount: Int = 0,
+    selection: TerminalSelectionRange? = null,
     onPaneFocus: (paneId: String) -> Unit = {},
     onPaneZoomToggle: (paneId: String) -> Unit = {},
     onSplitRatioChanged: (path: List<Boolean>, ratio: Float) -> Unit = { _, _ -> },
@@ -142,14 +154,14 @@ fun TerminalSurfaceCanvas(
     val keyboardController = LocalSoftwareKeyboardController.current
     val imeState = rememberTextFieldState(initialText = " ", initialSelection = TextRange(1))
 
-    var liveFontSizeSp by remember { mutableFloatStateOf(fontSizeSp.coerceIn(7f, 28f)) }
-    var lastDispatchedFontSizeSp by remember { mutableFloatStateOf(fontSizeSp.coerceIn(7f, 28f)) }
+    var liveFontSizeSp by remember { mutableFloatStateOf(coerceTerminalFontSizeSp(fontSizeSp)) }
+    var lastDispatchedFontSizeSp by remember { mutableFloatStateOf(coerceTerminalFontSizeSp(fontSizeSp)) }
     var zoomIndicatorPulse by remember { mutableIntStateOf(0) }
     var showZoomIndicator by remember { mutableStateOf(false) }
 
     LaunchedEffect(fontSizeSp) {
         if (abs(fontSizeSp - lastDispatchedFontSizeSp) > 0.35f) {
-            liveFontSizeSp = fontSizeSp.coerceIn(7f, 28f)
+            liveFontSizeSp = coerceTerminalFontSizeSp(fontSizeSp)
             lastDispatchedFontSizeSp = liveFontSizeSp
         }
     }
@@ -189,7 +201,6 @@ fun TerminalSurfaceCanvas(
 
     var activeDragSplit by remember { mutableStateOf<PaneSurfaceSplit?>(null) }
     var activeDragRatio by remember { mutableFloatStateOf(0.5f) }
-    var activeSelection by remember { mutableStateOf<TerminalSelectionRange?>(null) }
     val dragScroll = remember { PaneDragScroll() }
     val dragTarget = remember { PaneDragTarget() }
     var canvasSizePx by remember { mutableStateOf(IntSize.Zero) }
@@ -199,43 +210,65 @@ fun TerminalSurfaceCanvas(
             .fillMaxSize()
             .background(palette.terminalBg)
             .onSizeChanged { canvasSizePx = it }
+            .clipToBounds()
             .testTag("terminalSurfaceCanvas")
     ) {
-        val canvasWidthPx = (if (canvasSizePx.width > 0) canvasSizePx.width else 1920).toFloat()
-        val canvasHeightPx = (if (canvasSizePx.height > 0) canvasSizePx.height else 1200).toFloat()
+        // A canvas with no width or no height gives no request and an empty fit. The canvas then draws no cell.
+        val gridRequest = remember(canvasSizePx, cellWidthPx, cellHeightPx, liveFontSizeSp) {
+            terminalGridRequest(
+                canvasWidthPx = canvasSizePx.width,
+                canvasHeightPx = canvasSizePx.height,
+                cellWidthPx = cellWidthPx,
+                cellHeightPx = cellHeightPx,
+                fontSizeSp = liveFontSizeSp,
+            )
+        }
 
-        val computedCols = max(20, (canvasWidthPx / cellWidthPx).toInt()).toUShort()
-        val computedRows = max(8, (canvasHeightPx / cellHeightPx).toInt()).toUShort()
-
-        LaunchedEffect(computedCols, computedRows, cellWidthPx, cellHeightPx, canvasSizePx) {
-            if (canvasSizePx.width > 0 && canvasSizePx.height > 0) {
-                onSurfaceResize(computedCols, computedRows, cellWidthPx, cellHeightPx)
+        LaunchedEffect(gridRequest, canvasSizePx) {
+            if (gridRequest != null) {
+                onSurfaceResize(
+                    gridRequest.cols.toUShort(),
+                    gridRequest.rows.toUShort(),
+                    gridRequest.cellWidthPx,
+                    gridRequest.cellHeightPx,
+                )
             }
         }
 
-        val frameCols = (surfaceFrame?.cols?.toInt()?.takeIf { it > 0 } ?: computedCols.toInt())
-        val frameRows = (surfaceFrame?.rows?.toInt()?.takeIf { it > 0 } ?: computedRows.toInt())
-        val effectiveCellWidth = if (frameCols > 0) canvasWidthPx / frameCols else cellWidthPx.toFloat()
-        val effectiveCellHeight = if (frameRows > 0) canvasHeightPx / frameRows else cellHeightPx.toFloat()
-
-        // Scale the monospace font size to fit strictly inside (effectiveCellWidth x effectiveCellHeight)
-        // so rows and columns never overlap regardless of the remote pane's column/row dimensions.
-        val renderTextStyle = remember(
-            liveFontSizeSp,
-            effectiveCellWidth,
-            effectiveCellHeight,
+        // One fit gives the cell size, the origin, and the visible part of the grid. The draw code, the split
+        // handles, and the touch positions all use it.
+        val frameData = surfaceFrame?.frame
+        val frameCursor = frameData?.cursor?.takeIf { it.visible }
+        val gridFit = remember(
+            canvasSizePx,
             cellWidthPx,
             cellHeightPx,
+            liveFontSizeSp,
+            frameData?.width,
+            frameData?.height,
+            frameCursor?.x,
+            frameCursor?.y,
         ) {
-            val widthScale = (effectiveCellWidth * 0.98f) / cellWidthPx.toFloat()
-            val heightScale = (effectiveCellHeight * 1.18f) / cellHeightPx.toFloat()
-            val scale = min(widthScale, heightScale).coerceIn(0.25f, 3.0f)
-            val scaledSp = (liveFontSizeSp * scale).coerceIn(4.5f, 40f)
+            fitTerminalGrid(
+                frame = frameData,
+                canvasWidthPx = canvasSizePx.width.toFloat(),
+                canvasHeightPx = canvasSizePx.height.toFloat(),
+                cellWidthPx = cellWidthPx.toFloat(),
+                cellHeightPx = cellHeightPx.toFloat(),
+                fontSizeSp = liveFontSizeSp,
+            )
+        }
+        val gridCellWidth = gridFit.cellWidthPx
+        val gridCellHeight = gridFit.cellHeightPx
+
+        // The glyphs and the cells have the same scale, so the glyphs keep their shape.
+        val renderFontSizeSp = liveFontSizeSp * gridFit.scale
+        val renderTextStyle = remember(renderFontSizeSp) {
             TextStyle(
                 fontFamily = FontFamily.Monospace,
-                fontSize = scaledSp.sp,
+                fontSize = renderFontSizeSp.sp,
                 color = Color.Unspecified,
-                lineHeight = scaledSp.sp,
+                lineHeight = renderFontSizeSp.sp,
                 textDecoration = TextDecoration.None,
             )
         }
@@ -283,10 +316,7 @@ fun TerminalSurfaceCanvas(
         val scratchPath = remember { Path() }
 
         val currentSurfaceFrame by rememberUpdatedState(surfaceFrame)
-        val currentEffectiveCellWidth by rememberUpdatedState(effectiveCellWidth)
-        val currentEffectiveCellHeight by rememberUpdatedState(effectiveCellHeight)
-        val currentFrameCols by rememberUpdatedState(frameCols)
-        val currentFrameRows by rememberUpdatedState(frameRows)
+        val currentGridFit by rememberUpdatedState(gridFit)
         val currentOnPaneFocus by rememberUpdatedState(onPaneFocus)
         val currentOnPaneZoomToggle by rememberUpdatedState(onPaneZoomToggle)
         val currentOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
@@ -410,12 +440,12 @@ fun TerminalSurfaceCanvas(
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onTap = { offset ->
-                            activeSelection = null
                             currentOnSelectionChanged(null)
-                            val col = (offset.x / currentEffectiveCellWidth).toInt()
-                            val row = (offset.y / currentEffectiveCellHeight).toInt()
-                            val tappedPane = currentSurfaceFrame?.panes?.firstOrNull { pane ->
-                                pane.rect.contains(col, row)
+                            val cell = currentGridFit.nearestCellAt(offset.x, offset.y)
+                            val tappedPane = cell?.let { tapped ->
+                                currentSurfaceFrame?.panes?.firstOrNull { pane ->
+                                    pane.rect.contains(tapped.col, tapped.row)
+                                }
                             }
                             if (tappedPane != null && !tappedPane.focused) {
                                 currentOnPaneFocus(tappedPane.paneId)
@@ -424,35 +454,38 @@ fun TerminalSurfaceCanvas(
                             keyboardController?.show()
                         },
                         onDoubleTap = { offset ->
-                            val col = (offset.x / currentEffectiveCellWidth).toInt()
-                            val row = (offset.y / currentEffectiveCellHeight).toInt()
-                            val tappedPane = currentSurfaceFrame?.panes?.firstOrNull { pane ->
-                                pane.rect.contains(col, row)
+                            val cell = currentGridFit.nearestCellAt(offset.x, offset.y)
+                            val tappedPane = cell?.let { tapped ->
+                                currentSurfaceFrame?.panes?.firstOrNull { pane ->
+                                    pane.rect.contains(tapped.col, tapped.row)
+                                }
                             } ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
                             if (tappedPane != null) {
                                 currentOnPaneZoomToggle(tappedPane.paneId)
                             }
                         },
                         onLongPress = { offset ->
-                            val col = (offset.x / currentEffectiveCellWidth).toInt().coerceIn(0, currentFrameCols - 1)
-                            val row = (offset.y / currentEffectiveCellHeight).toInt().coerceIn(0, currentFrameRows - 1)
-                            val pane = currentSurfaceFrame?.panes?.firstOrNull { it.rect.contains(col, row) }
-                                ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
-                            if (pane != null) {
-                                val startCol = max(pane.innerRect.x.toInt(), col - 4)
+                            // A canvas that shows no cell has no cell to select.
+                            val cell = currentGridFit.nearestCellAt(offset.x, offset.y)
+                            val pane = cell?.let { pressed ->
+                                currentSurfaceFrame?.panes?.firstOrNull { it.rect.contains(pressed.col, pressed.row) }
+                                    ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
+                            }
+                            if (cell != null && pane != null) {
+                                val startCol = max(pane.innerRect.x.toInt(), cell.col - 4)
                                 val endCol = min(
                                     (pane.innerRect.x + pane.innerRect.width).toInt() - 1,
-                                    col + 8,
+                                    cell.col + 8,
                                 )
-                                val selection = TerminalSelectionRange(
-                                    paneId = pane.paneId,
-                                    startCol = startCol,
-                                    startRow = row,
-                                    endCol = max(startCol, endCol),
-                                    endRow = row,
+                                currentOnSelectionChanged(
+                                    TerminalSelectionRange(
+                                        paneId = pane.paneId,
+                                        startCol = startCol,
+                                        startRow = cell.row,
+                                        endCol = max(startCol, endCol),
+                                        endRow = cell.row,
+                                    )
                                 )
-                                activeSelection = selection
-                                currentOnSelectionChanged(selection)
                             }
                         },
                     )
@@ -475,7 +508,7 @@ fun TerminalSurfaceCanvas(
                                 showZoomIndicator = true
                                 val zoomChange = event.calculateZoom()
                                 if (abs(zoomChange - 1f) > 0.002f) {
-                                    liveFontSizeSp = (liveFontSizeSp * zoomChange).coerceIn(7f, 28f)
+                                    liveFontSizeSp = coerceTerminalFontSizeSp(liveFontSizeSp * zoomChange)
                                 }
                                 event.changes.forEach { it.consume() }
                             } else if (!isPinching && pressedCount == 1) {
@@ -483,19 +516,18 @@ fun TerminalSurfaceCanvas(
                                 val step = dragScroll.onPan(
                                     panX = pan.x,
                                     panY = pan.y,
-                                    cellHeightPx = currentEffectiveCellHeight,
+                                    cellHeightPx = currentGridFit.cellHeightPx,
                                     touchSlopPx = viewConfiguration.touchSlop,
                                 )
                                 if (step.lineDelta != 0) {
-                                    val cellH = currentEffectiveCellHeight.coerceAtLeast(8f)
                                     val centroid = event.calculateCentroid(useCurrent = true)
-                                    val col = (centroid.x / currentEffectiveCellWidth).toInt()
-                                    val row = (centroid.y / cellH).toInt()
+                                    // With no cell below the finger, the drag scrolls the focused pane.
+                                    val cell = currentGridFit.nearestCellAt(centroid.x, centroid.y)
                                     dragTarget.step(
                                         lineDelta = step.lineDelta,
                                         panes = currentSurfaceFrame?.panes.orEmpty(),
-                                        col = col,
-                                        row = row,
+                                        col = cell?.col ?: -1,
+                                        row = cell?.row ?: -1,
                                     )?.let { request ->
                                         currentOnPaneScroll(request.paneId, request.offsetFromBottom)
                                     }
@@ -518,86 +550,96 @@ fun TerminalSurfaceCanvas(
         ) {
             drawRect(color = palette.terminalBg, size = size)
 
-            if (surfaceFrame != null) {
-                drawFrameCells(
-                    frame = surfaceFrame.frame,
-                    cellWidth = effectiveCellWidth,
-                    cellHeight = effectiveCellHeight,
-                    normalStyle = normalStyle,
-                    boldStyle = boldStyle,
-                    italicStyle = italicStyle,
-                    boldItalicStyle = boldItalicStyle,
-                    asciiGlyphCache = asciiGlyphCache,
-                    scratchPath = scratchPath,
-                    textMeasurer = textMeasurer,
-                    palette = palette,
-                    predictiveEchoUnderlines = predictiveEchoUnderlines,
-                )
-
-                val selection = activeSelection
-                if (selection != null) {
-                    drawSelectionHighlight(
-                        selection = selection,
-                        cellWidth = effectiveCellWidth,
-                        cellHeight = effectiveCellHeight,
+            // An empty fit has no cell in view: the canvas has no size, or it is smaller than one cell.
+            if (surfaceFrame != null && !gridFit.isEmpty) {
+                drawInGrid(gridFit) {
+                    drawFrameCells(
+                        frame = surfaceFrame.frame,
+                        gridFit = gridFit,
+                        normalStyle = normalStyle,
+                        boldStyle = boldStyle,
+                        italicStyle = italicStyle,
+                        boldItalicStyle = boldItalicStyle,
+                        asciiGlyphCache = asciiGlyphCache,
+                        scratchPath = scratchPath,
+                        textMeasurer = textMeasurer,
                         palette = palette,
+                        predictiveEchoUnderlines = predictiveEchoUnderlines,
                     )
+
+                    if (selection != null) {
+                        drawSelectionHighlight(
+                            selection = selection,
+                            cellWidth = gridCellWidth,
+                            cellHeight = gridCellHeight,
+                            palette = palette,
+                        )
+                    }
+
+                    surfaceFrame.panes.forEach { pane ->
+                        drawPaneChrome(
+                            pane = pane,
+                            cellWidth = gridCellWidth,
+                            cellHeight = gridCellHeight,
+                            scale = gridFit.scale,
+                            palette = palette,
+                        )
+                    }
+
+                    surfaceFrame.frame.cursor?.let { cursor ->
+                        if (cursor.visible) {
+                            drawCursor(
+                                col = cursor.x.toInt(),
+                                row = cursor.y.toInt(),
+                                shape = cursor.shape,
+                                cellWidth = gridCellWidth,
+                                cellHeight = gridCellHeight,
+                                palette = palette,
+                            )
+                        }
+                    }
                 }
 
-                surfaceFrame.panes.forEach { pane ->
-                    drawPaneChrome(
-                        pane = pane,
-                        cellWidth = effectiveCellWidth,
-                        cellHeight = effectiveCellHeight,
-                        palette = palette,
-                    )
-                }
-
-                surfaceFrame.frame.cursor?.let { cursor ->
-                    if (cursor.visible) {
-                        drawCursor(
-                            col = cursor.x.toInt(),
-                            row = cursor.y.toInt(),
-                            shape = cursor.shape,
-                            cellWidth = effectiveCellWidth,
-                            cellHeight = effectiveCellHeight,
+                surfaceFrame.popup?.let { popup ->
+                    // The dim layer covers the full canvas. The popup is in the grid.
+                    drawRect(color = Color.Black.copy(alpha = 0.45f), size = size)
+                    drawInGrid(gridFit) {
+                        drawPopupOverlay(
+                            popup = popup,
+                            cellWidth = gridCellWidth,
+                            cellHeight = gridCellHeight,
+                            baseTextStyle = baseTextStyle,
+                            textMeasurer = textMeasurer,
                             palette = palette,
                         )
                     }
                 }
 
-                surfaceFrame.popup?.let { popup ->
-                    drawPopupOverlay(
-                        popup = popup,
-                        cellWidth = effectiveCellWidth,
-                        cellHeight = effectiveCellHeight,
-                        baseTextStyle = baseTextStyle,
-                        textMeasurer = textMeasurer,
-                        palette = palette,
-                    )
-                }
-
                 val draggingSplit = activeDragSplit
                 if (draggingSplit != null) {
-                    drawSplitDragPreview(
-                        split = draggingSplit,
-                        ratio = activeDragRatio,
-                        cellWidth = effectiveCellWidth,
-                        cellHeight = effectiveCellHeight,
-                        palette = palette,
-                    )
+                    drawInGrid(gridFit) {
+                        drawSplitDragPreview(
+                            split = draggingSplit,
+                            ratio = activeDragRatio,
+                            cellWidth = gridCellWidth,
+                            cellHeight = gridCellHeight,
+                            palette = palette,
+                        )
+                    }
                 }
             }
         }
 
         // Interactive 24.dp BSP Split Handles
-        surfaceFrame?.splits?.forEach { split ->
+        // A canvas that shows no cell has no handle. A handle of a hidden part of the grid is outside the bounds.
+        val visibleSplits = if (gridFit.isEmpty) emptyList() else surfaceFrame?.splits.orEmpty()
+        visibleSplits.forEach { split ->
             key(split.id) {
                 val touchTargetPx = with(density) { 24.dp.toPx() }
-                val hitX = split.hitRect.x.toInt() * effectiveCellWidth
-                val hitY = split.hitRect.y.toInt() * effectiveCellHeight
-                val hitW = max(split.hitRect.width.toInt() * effectiveCellWidth, effectiveCellWidth)
-                val hitH = max(split.hitRect.height.toInt() * effectiveCellHeight, effectiveCellHeight)
+                val hitX = gridFit.columnLeftPx(split.hitRect.x.toInt())
+                val hitY = gridFit.rowTopPx(split.hitRect.y.toInt())
+                val hitW = max(split.hitRect.width.toInt() * gridCellWidth, gridCellWidth)
+                val hitH = max(split.hitRect.height.toInt() * gridCellHeight, gridCellHeight)
 
                 val boxLeftPx = if (split.direction == PaneSurfaceSplitDirection.Vertical) {
                     hitX + (hitW / 2f) - (touchTargetPx / 2f)
@@ -621,14 +663,14 @@ fun TerminalSurfaceCanvas(
                         .offset { IntOffset(boxLeftPx.roundToInt(), boxTopPx.roundToInt()) }
                         .size(width = boxWidthDp, height = boxHeightDp)
                         .testTag("splitHandle_${split.id}")
-                        .pointerInput(split, effectiveCellWidth, effectiveCellHeight) {
+                        .pointerInput(split, gridCellWidth, gridCellHeight) {
                             detectTapGestures(
                                 onDoubleTap = {
                                     onSplitRatioChanged(split.path, 0.5f)
                                 }
                             )
                         }
-                        .pointerInput(split, effectiveCellWidth, effectiveCellHeight) {
+                        .pointerInput(split, gridCellWidth, gridCellHeight) {
                             var currentRatio = split.ratio
                             detectDragGestures(
                                 onDragStart = {
@@ -639,9 +681,9 @@ fun TerminalSurfaceCanvas(
                                 onDrag = { change, dragAmount ->
                                     change.consume()
                                     val workspaceSpanPx = if (split.direction == PaneSurfaceSplitDirection.Vertical) {
-                                        max(1f, split.workspaceRect.width.toInt() * effectiveCellWidth)
+                                        max(1f, split.workspaceRect.width.toInt() * gridCellWidth)
                                     } else {
-                                        max(1f, split.workspaceRect.height.toInt() * effectiveCellHeight)
+                                        max(1f, split.workspaceRect.height.toInt() * gridCellHeight)
                                     }
                                     val deltaRatio = if (split.direction == PaneSurfaceSplitDirection.Vertical) {
                                         dragAmount.x / workspaceSpanPx
@@ -707,7 +749,7 @@ fun TerminalSurfaceCanvas(
                         ),
                         modifier = Modifier
                             .clickable {
-                                val next = (liveFontSizeSp - 1.5f).coerceIn(7f, 28f)
+                                val next = coerceTerminalFontSizeSp(liveFontSizeSp - 1.5f)
                                 liveFontSizeSp = next
                                 lastDispatchedFontSizeSp = next
                                 zoomIndicatorPulse++
@@ -716,8 +758,9 @@ fun TerminalSurfaceCanvas(
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                     Spacer(Modifier.width(8.dp))
+                    val gridSizeText = gridRequest?.let { " · ${it.cols}x${it.rows}" }.orEmpty()
                     Text(
-                        text = "${roundedSp}sp ($zoomPercent% · ${computedCols}x$computedRows)",
+                        text = "${roundedSp}sp ($zoomPercent%$gridSizeText)",
                         style = baseTextStyle.copy(fontSize = 12.sp, color = palette.text),
                     )
                     Spacer(Modifier.width(8.dp))
@@ -730,7 +773,7 @@ fun TerminalSurfaceCanvas(
                         ),
                         modifier = Modifier
                             .clickable {
-                                val next = (liveFontSizeSp + 1.5f).coerceIn(7f, 28f)
+                                val next = coerceTerminalFontSizeSp(liveFontSizeSp + 1.5f)
                                 liveFontSizeSp = next
                                 lastDispatchedFontSizeSp = next
                                 zoomIndicatorPulse++
@@ -762,7 +805,7 @@ fun TerminalSurfaceCanvas(
         }
 
         // Long-press selection action pill ("Copy Selection" / "Clear")
-        val currentSelection = activeSelection
+        val currentSelection = selection
         if (currentSelection != null) {
             Surface(
                 modifier = Modifier
@@ -793,7 +836,6 @@ fun TerminalSurfaceCanvas(
                         modifier = Modifier.pointerInput(currentSelection) {
                             detectTapGestures {
                                 onCopySelectionRequest(currentSelection)
-                                activeSelection = null
                                 onSelectionChanged(null)
                             }
                         }
@@ -804,7 +846,6 @@ fun TerminalSurfaceCanvas(
                         style = baseTextStyle.copy(fontSize = 12.sp, color = palette.red),
                         modifier = Modifier.pointerInput(Unit) {
                             detectTapGestures {
-                                activeSelection = null
                                 onSelectionChanged(null)
                             }
                         }
@@ -866,10 +907,25 @@ private class AsciiGlyphCache(
     }
 }
 
+/**
+ * Runs [block] with the origin at the top left corner of the cell (0, 0) of the grid. The clip is the visible part
+ * of the grid, so a cell or a pane border that is out of view does not show in the margin.
+ */
+private inline fun DrawScope.drawInGrid(gridFit: TerminalGridFit, block: DrawScope.() -> Unit) {
+    clipRect(
+        left = gridFit.visibleLeftPx,
+        top = gridFit.visibleTopPx,
+        right = gridFit.visibleLeftPx + gridFit.visibleWidthPx,
+        bottom = gridFit.visibleTopPx + gridFit.visibleHeightPx,
+    ) {
+        translate(left = gridFit.originXPx, top = gridFit.originYPx, block = block)
+    }
+}
+
+/** Draws the cells of [frame] that [gridFit] has in view. The origin is the top left corner of the cell (0, 0). */
 private fun DrawScope.drawFrameCells(
     frame: FrameData,
-    cellWidth: Float,
-    cellHeight: Float,
+    gridFit: TerminalGridFit,
     normalStyle: TextStyle,
     boldStyle: TextStyle,
     italicStyle: TextStyle,
@@ -880,16 +936,19 @@ private fun DrawScope.drawFrameCells(
     palette: BisonThemePalette,
     predictiveEchoUnderlines: Boolean,
 ) {
-    val cols = frame.width.toInt()
-    val rows = frame.height.toInt()
-    if (cols <= 0 || rows <= 0 || frame.cells.isEmpty()) return
+    val cellWidth = gridFit.cellWidthPx
+    val cellHeight = gridFit.cellHeightPx
+    val firstCol = gridFit.firstVisibleCol
+    val firstRow = gridFit.firstVisibleRow
+    val endCol = min(frame.width.toInt(), firstCol + gridFit.visibleCols)
+    val endRow = min(frame.height.toInt(), firstRow + gridFit.visibleRows)
+    if (endCol <= firstCol || endRow <= firstRow || frame.cells.isEmpty()) return
 
     // Pass 1: Draw contiguous cell backgrounds and line decorations per row
-    for (row in 0 until rows) {
+    for (row in firstRow until endRow) {
         val yPx = row * cellHeight
-        if (yPx > size.height) break
-        var col = 0
-        while (col < cols) {
+        var col = firstCol
+        while (col < endCol) {
             val cell = frame.cellAt(col, row)
             if (cell == null || cell.skip) {
                 col++
@@ -902,7 +961,7 @@ private fun DrawScope.drawFrameCells(
             val bgColor = if (cell.isReverse) rawFg else rawBg
 
             var runEnd = col + 1
-            while (runEnd < cols) {
+            while (runEnd < endCol) {
                 val next = frame.cellAt(runEnd, row) ?: break
                 if (next.skip) break
                 if (next.fg != cell.fg || next.bg != cell.bg || next.modifier != cell.modifier) break
@@ -959,10 +1018,9 @@ private fun DrawScope.drawFrameCells(
 
     // Pass 2: Draw each non-blank cell strictly at its exact (col * cellWidth, row * cellHeight) slot
     // so variable-width fallback glyphs or font rounding can never accumulate drift or overlap across columns.
-    for (row in 0 until rows) {
+    for (row in firstRow until endRow) {
         val yPx = row * cellHeight
-        if (yPx > size.height) break
-        for (col in 0 until cols) {
+        for (col in firstCol until endCol) {
             val cell = frame.cellAt(col, row) ?: continue
             if (cell.skip) continue
             val symbol = cell.symbol
@@ -1178,10 +1236,15 @@ private fun DrawScope.drawCurlyUnderline(
     drawPath(path = scratchPath, color = color, style = Stroke(width = 1.2.dp.toPx()))
 }
 
+/**
+ * Draws the border and the scrollbar of [pane]. [scale] is the scale of the grid. The border and the scrollbar
+ * become thinner with the cells, so they cover the same part of a cell at each scale.
+ */
 private fun DrawScope.drawPaneChrome(
     pane: PaneSurfacePane,
     cellWidth: Float,
     cellHeight: Float,
+    scale: Float,
     palette: BisonThemePalette,
 ) {
     val left = pane.rect.x.toInt() * cellWidth
@@ -1194,11 +1257,12 @@ private fun DrawScope.drawPaneChrome(
         pane.focused -> palette.accent
         else -> palette.text.copy(alpha = 0.18f)
     }
-    val strokeWidth = if (pane.focused || pane.agentStatus == AgentStatus.Blocked) {
+    val fullStrokeWidth = if (pane.focused || pane.agentStatus == AgentStatus.Blocked) {
         2.dp.toPx()
     } else {
         1.dp.toPx()
     }
+    val strokeWidth = max(1f, fullStrokeWidth * scale)
 
     drawRect(
         color = borderColor,
@@ -1217,10 +1281,10 @@ private fun DrawScope.drawPaneChrome(
         val thumbHeight = height * thumbFraction
         val scrollFraction = (offsetFromBottom.toFloat() / max(1, maxScrollback).toFloat()).coerceIn(0f, 1f)
         val thumbTop = top + (height - thumbHeight) * (1f - scrollFraction)
-        val barWidth = 3.dp.toPx()
+        val barWidth = max(1f, 3.dp.toPx() * scale)
         drawRoundRect(
             color = palette.accent.copy(alpha = 0.65f),
-            topLeft = Offset(left + width - barWidth - 2.dp.toPx(), thumbTop),
+            topLeft = Offset(left + width - barWidth - 2.dp.toPx() * scale, thumbTop),
             size = Size(barWidth, thumbHeight),
             cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f),
         )
@@ -1309,11 +1373,6 @@ private fun DrawScope.drawPopupOverlay(
     val width = popup.rect.width.toInt() * cellWidth
     val height = popup.rect.height.toInt() * cellHeight
 
-    drawRect(
-        color = Color.Black.copy(alpha = 0.45f),
-        topLeft = Offset.Zero,
-        size = size,
-    )
     drawRoundRect(
         color = palette.panelBg,
         topLeft = Offset(left, top),

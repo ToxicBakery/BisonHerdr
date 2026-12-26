@@ -23,3 +23,9 @@ data class ScreenKeyConnectingMachine(
 data class ScreenKeyMachineConfigure(
     val machineId: String,
 ) : ScreenKey()
+
+/** The key step of [machineId]: the public key of the device key, a copy action, and the connect action. */
+@Serializable
+data class ScreenKeyMachineKeyStep(
+    val machineId: String,
+) : ScreenKey()

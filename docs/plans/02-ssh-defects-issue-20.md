@@ -342,8 +342,8 @@ when the alias has no usable key (`AndroidKeystoreKeyManager.kt:116-120`).
    `MissingKeyException(alias)` instead.
 2. `getOrCreatePublicKey` stays the only path that makes a key.
 3. `AndroidKeystoreJschIdentity` lets the exception reach `getOrOpenSession`,
-   which records "The key <alias> does not exist. Open the machine settings and
-   copy the public key." in the debug log and in the connect error.
+   which records "This device has no key <alias>. Make the key, and add its
+   public key to the host." in the debug log and in the connect error.
 
 **Tests.** A unit test that a sign with an unknown alias throws and makes no key.
 

@@ -2,26 +2,38 @@ package com.toxicbakery.app.bison.common.screen.workspace
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.dp
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
 import com.toxicbakery.app.bison.common.screen.workspace.composable.AgentCommandCenterDrawer
+import com.toxicbakery.app.bison.common.screen.workspace.composable.HostWorkspaceSheet
+import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptComposer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.SplitThumbBottomBar
 import com.toxicbakery.app.bison.common.screen.workspace.composable.ZenCanvasTopHud
 import com.toxicbakery.app.bison.common.terminal.TerminalSurfaceCanvas
@@ -29,18 +41,30 @@ import com.toxicbakery.app.bison.common.theme.BisonTheme
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.common.version.VersionCheck
 import com.toxicbakery.app.bison.model.HostMachine
+import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.version.AppVersion
 import org.kodein.di.compose.viewmodel.rememberViewModel
+
+/** The space between the composer card and the edges of the terminal area. */
+private val ComposerCardMargin = 8.dp
 
 /**
  * Design 2 ("Zen Canvas") workspace terminal screen.
  *
- * A column holds the top HUD (two rows) and the [TerminalSurfaceCanvas] with the slide-over Federated Agent Command
- * Center drawer. When `AppSettings.splitThumbLayoutEnabled` is true, the column also holds the split-thumb bottom key
+ * A column holds the top HUD and the [TerminalSurfaceCanvas] with the slide-over Federated Agent Command Center
+ * drawer. When `AppSettings.splitThumbLayoutEnabled` is true, the column also holds the split-thumb bottom key
  * clusters with the Native Prompt Composer pill. The Settings label of this setting is "Split-Thumb Left/Right
  * Ergonomic Bottom Bar", and the setting is on by default.
  * The HUD sits above the canvas and the bottom bar sits below it, so they do not cover it. The canvas uses all of
  * the area between them. The design target is 96%+ of the screen for the canvas, and no code measures it.
+ *
+ * The layout follows the size of the terminal area. The root measures the area after the window insets, so the
+ * height decreases when the software keyboard opens. [terminalLayoutSpec] then gives the form of the HUD, of the
+ * bottom bar, and of the prompt composer. On a small height, the HUD and the bar become smaller or go away, so
+ * that the terminal keeps its rows.
+ *
+ * The open prompt composer and the agent drawer are overlays. They cover a part of the canvas, and the canvas keeps
+ * its size. System Back closes the top overlay before it leaves the screen. See [TerminalOverlay] for the order.
  */
 @Composable
 fun WorkspaceTerminalScreen(
@@ -81,6 +105,14 @@ fun WorkspaceTerminalScreen(
         }
     }
 
+    // System Back closes the top overlay first. With no open overlay, this handler is off, and the back handler of
+    // NavDisplay removes the screen. This handler is in the content of NavDisplay, so it gets the event first.
+    NavigationBackHandler(
+        state = rememberNavigationEventState(NavigationEventInfo.None),
+        isBackEnabled = state.topOverlay != null,
+        onBackCompleted = { viewModel.onEvent(WorkspaceTerminalViewModel.Event.DismissTopOverlay) },
+    )
+
     BisonTheme(palette = themePalette) {
         val palette = LocalBisonPalette.current
         val fontSizeSp = activeMachine?.fontSizeSp ?: appSettings.defaultFontSizeSp
@@ -94,7 +126,28 @@ fun WorkspaceTerminalScreen(
             }
         }
 
-        Column(
+        val shellSelection = remember(activeSnapshot) {
+            hudSelection(
+                workspaces = activeSnapshot?.workspaces.orEmpty(),
+                tabs = activeSnapshot?.tabs.orEmpty(),
+                panes = activeSnapshot?.panes.orEmpty(),
+                focusedWorkspaceId = activeSnapshot?.focusedWorkspaceId,
+                focusedTabId = activeSnapshot?.focusedTabId,
+            )
+        }
+        val hudMachine = activeMachine ?: HostMachine(
+            id = state.activeMachineId,
+            name = state.activeMachineId,
+            hostname = "127.0.0.1",
+            username = "user",
+        )
+        // The screen holds this state, and not the HUD: the sheet must stay open while the HUD is hidden. A text
+        // field of the sheet opens the software keyboard, and the keyboard can hide the HUD.
+        var showHostSheet by remember { mutableStateOf(false) }
+        // The height of the bottom bar. The composer card sits above the bar, and the inline composer covers it.
+        var bottomBarHeightPx by remember { mutableIntStateOf(0) }
+
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 // The background fills the full window, so the theme color shows behind the system bars.
@@ -103,188 +156,320 @@ fun WorkspaceTerminalScreen(
                 .windowInsetsPadding(ScreenInsets.content)
                 .testTag("workspaceTerminalScreen"),
         ) {
-            // 1. Non-Overlapping Top Workspace ("Terminal Group") & Tab Bar
-            ZenCanvasTopHud(
-                activeMachine = activeMachine ?: HostMachine(
-                    id = state.activeMachineId,
-                    name = state.activeMachineId,
-                    hostname = "127.0.0.1",
-                    username = "user",
-                ),
+            // The constraints are the terminal area after the insets, with the software keyboard.
+            val layoutSpec = terminalLayoutSpec(width = maxWidth, height = maxHeight)
+            val showBottomBar = appSettings.splitThumbLayoutEnabled
+            val isComposerInline = layoutSpec.composer == TerminalComposerLayout.InlineRow
+            val bottomBarHeight = if (showBottomBar) {
+                with(LocalDensity.current) { bottomBarHeightPx.toDp() }
+            } else {
+                0.dp
+            }
+
+            Column(modifier = Modifier.fillMaxSize()) {
+                // 1. Non-Overlapping Top Workspace ("Terminal Group") & Tab Bar
+                if (layoutSpec.hud != TerminalHudLayout.Hidden) {
+                    ZenCanvasTopHud(
+                        layout = layoutSpec.hud,
+                        showStrip = layoutSpec.showsHudStrip,
+                        activeMachine = hudMachine,
+                        activeBackbone = activeBackbone,
+                        roamingStatus = roamingStatus,
+                        workspaces = activeSnapshot?.workspaces.orEmpty(),
+                        selection = shellSelection,
+                        focusedPaneId = activeSnapshot?.focusedPaneId,
+                        federatedAgents = federatedAgents,
+                        hudOpacity = hudOpacity,
+                        onOpenMachineFederation = {
+                            navigationController.goTo(ScreenKeyMachineFederation)
+                        },
+                        onOpenHostSheet = { showHostSheet = true },
+                        onFocusWorkspace = { id ->
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusWorkspace(id))
+                        },
+                        onCreateWorkspace = { label ->
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateWorkspace(label))
+                        },
+                        onFocusTab = { id ->
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusTab(id))
+                        },
+                        onCreateTab = { label ->
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateTab(label))
+                        },
+                        onCloseTab = { id ->
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.CloseTab(id))
+                        },
+                        onFocusPane = { id ->
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(id))
+                        },
+                        onSplitRight = {
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.SplitPane("right"))
+                        },
+                        onSplitDown = {
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.SplitPane("down"))
+                        },
+                        onTogglePaneZoom = {
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.TogglePaneZoom(null))
+                        },
+                        onClosePane = {
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.CloseFocusedPane)
+                        },
+                        onToggleAgentDrawer = {
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.ToggleAgentDrawer)
+                        },
+                        onRequestKeyboard = {
+                            keyboardTriggerCount++
+                        },
+                        availableUpdateVersion = VersionCheck.unseenReleaseVersion(appSettings, AppVersion.CODE),
+                        onAcknowledgeUpdate = {
+                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.AcknowledgeReleaseUpdate)
+                            navigationController.goTo(ScreenKeyMachineFederation)
+                        },
+                    )
+                }
+
+                // The terminal, the bottom bar, and the composer overlay. The terminal has the weight, so it gets
+                // all of the height that the HUD and the bar do not use.
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        // 2. Unobstructed Hardware-Accelerated Terminal Surface Canvas + Slide-Over Agent Drawer
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) {
+                            TerminalSurfaceCanvas(
+                                surfaceFrame = activeSurfaceFrame,
+                                fontSizeSp = fontSizeSp,
+                                predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
+                                keyboardTriggerCount = keyboardTriggerCount,
+                                selection = state.selectionRange,
+                                onPaneFocus = { paneId ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(paneId))
+                                },
+                                onPaneZoomToggle = { paneId ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.TogglePaneZoom(paneId))
+                                },
+                                onSplitRatioChanged = { path, ratio ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateSplitRatio(path, ratio))
+                                },
+                                onFontSizeChange = { newFontSize ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateFontSize(newFontSize))
+                                },
+                                onSurfaceResize = { cols, rows, cellW, cellH ->
+                                    viewModel.onEvent(
+                                        WorkspaceTerminalViewModel.Event.ResizeViewport(
+                                            cols = cols,
+                                            rows = rows,
+                                            cellWidthPx = cellW,
+                                            cellHeightPx = cellH,
+                                        )
+                                    )
+                                },
+                                onPaneScroll = { paneId, offsetFromBottom ->
+                                    viewModel.onEvent(
+                                        WorkspaceTerminalViewModel.Event.ScrollPane(paneId, offsetFromBottom)
+                                    )
+                                },
+                                onSelectionChanged = { selection ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectionChanged(selection))
+                                },
+                                onCopySelectionRequest = { selection ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.CopySelection(selection))
+                                },
+                                onTextInput = { typedText ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.TypeText(typedText))
+                                },
+                                onSpecialKey = { keyCode ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressSpecialKey(keyCode))
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+
+                            // Slide-Over Floating Agent Command Center Drawer (Right Edge)
+                            if (state.isAgentDrawerOpen) {
+                                Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+                                    AgentCommandCenterDrawer(
+                                        agents = federatedAgents,
+                                        fillsWidth = layoutSpec.isCompactWidth,
+                                        onApproveAgent = { item ->
+                                            viewModel.onEvent(
+                                                WorkspaceTerminalViewModel.Event.ApproveFederatedAgent(item)
+                                            )
+                                        },
+                                        onRejectAgent = { item ->
+                                            viewModel.onEvent(
+                                                WorkspaceTerminalViewModel.Event.RejectFederatedAgent(item)
+                                            )
+                                        },
+                                        onJumpToAgentPane = { item ->
+                                            viewModel.onEvent(
+                                                WorkspaceTerminalViewModel.Event.JumpToFederatedAgent(item)
+                                            )
+                                        },
+                                        onRefreshAgentSnippet = { item ->
+                                            viewModel.onEvent(
+                                                WorkspaceTerminalViewModel.Event.RefreshAgentSnippet(item)
+                                            )
+                                        },
+                                        onCloseDrawer = {
+                                            viewModel.onEvent(
+                                                WorkspaceTerminalViewModel.Event.SetAgentDrawerOpen(false)
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3. Non-Overlapping Ergonomic Split-Thumb Bottom Controls & Prompt Composer Pill
+                        if (showBottomBar) {
+                            SplitThumbBottomBar(
+                                layout = layoutSpec.bar,
+                                isDense = layoutSpec.isBarDense,
+                                modifierKeyState = state.modifierKeyState,
+                                leftThumbKeys = appSettings.leftThumbKeys,
+                                focusedPaneAgent = focusedAgent,
+                                composerExpanded = state.isComposerExpanded,
+                                composerDraft = state.composerDraft,
+                                hudOpacity = hudOpacity,
+                                onSingleTapModifier = { modKey ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
+                                },
+                                onDoubleTapModifier = { modKey ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.DoubleTapModifier(modKey))
+                                },
+                                onQuickKeyPress = { keyLabel ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressQuickKey(keyLabel))
+                                },
+                                onArrowKeyPress = { arrowCode ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressArrowKey(arrowCode))
+                                },
+                                onEnterPress = {
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressEnterKey)
+                                },
+                                onApproveFocusedAgent = {
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFocusedAgent)
+                                },
+                                onRejectFocusedAgent = {
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
+                                },
+                                onComposerExpandedChange = { expanded ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(expanded))
+                                },
+                                modifier = Modifier
+                                    .onSizeChanged { bottomBarHeightPx = it.height }
+                                    // The inline composer covers the bar. Then a screen reader must not find
+                                    // the controls of the bar.
+                                    .then(
+                                        if (state.isComposerExpanded && isComposerInline) {
+                                            Modifier.clearAndSetSemantics { }
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
+                            )
+                        }
+                    }
+
+                    // 4. The open prompt composer. It is an overlay, so the terminal keeps its size. The card sits
+                    // above the bottom bar. The inline row covers the bottom bar and has at least its height.
+                    if (state.isComposerExpanded) {
+                        PromptComposer(
+                            layout = layoutSpec.composer,
+                            isCompactWidth = layoutSpec.isCompactWidth,
+                            draft = state.composerDraft,
+                            target = state.composerTarget,
+                            availableAgents = activeSnapshot?.agents.orEmpty(),
+                            queuedPromptCount = queuedPrompts.size,
+                            isFocusedAgentBlocked = focusedAgent?.agentStatus == AgentStatus.Blocked,
+                            onDraftChange = { text ->
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft(text))
+                            },
+                            onTargetChange = { target ->
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectComposerTarget(target))
+                            },
+                            onSubmit = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
+                            },
+                            onClose = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(false))
+                            },
+                            onApproveFocusedAgent = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFocusedAgent)
+                            },
+                            onRejectFocusedAgent = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .then(
+                                    if (isComposerInline) {
+                                        Modifier.heightIn(min = bottomBarHeight)
+                                    } else {
+                                        Modifier.padding(
+                                            start = ComposerCardMargin,
+                                            top = ComposerCardMargin,
+                                            end = ComposerCardMargin,
+                                            bottom = bottomBarHeight + ComposerCardMargin,
+                                        )
+                                    }
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+
+        // The host sheet is a dialog. It is not in the HUD, so it stays open while the HUD is hidden.
+        if (showHostSheet) {
+            HostWorkspaceSheet(
+                activeMachine = hudMachine,
                 knownMachines = knownMachines,
-                activeBackbone = activeBackbone,
-                roamingStatus = roamingStatus,
                 workspaces = activeSnapshot?.workspaces.orEmpty(),
-                tabs = activeSnapshot?.tabs.orEmpty(),
-                panes = activeSnapshot?.panes.orEmpty(),
-                focusedWorkspaceId = activeSnapshot?.focusedWorkspaceId,
-                focusedTabId = activeSnapshot?.focusedTabId,
+                selection = shellSelection,
                 focusedPaneId = activeSnapshot?.focusedPaneId,
-                federatedAgents = federatedAgents,
-                hudOpacity = hudOpacity,
+                onDismiss = { showHostSheet = false },
                 onSelectMachine = { id ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.SwitchMachine(id))
                 },
                 onOpenMachineFederation = {
+                    showHostSheet = false
                     navigationController.goTo(ScreenKeyMachineFederation)
                 },
                 onFocusWorkspace = { id ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusWorkspace(id))
                 },
                 onCreateWorkspace = { label ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateWorkspace(label))
                 },
                 onCreateWorktree = { branch ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateWorktree(branch))
                 },
                 onFocusTab = { id ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusTab(id))
                 },
                 onCreateTab = { label ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateTab(label))
                 },
                 onCloseTab = { id ->
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CloseTab(id))
                 },
                 onFocusPane = { id ->
+                    showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(id))
                 },
-                onSplitRight = {
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SplitPane("right"))
-                },
-                onSplitDown = {
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SplitPane("down"))
-                },
-                onTogglePaneZoom = {
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.TogglePaneZoom(null))
-                },
-                onClosePane = {
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.CloseFocusedPane)
-                },
-                onToggleAgentDrawer = {
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.ToggleAgentDrawer)
-                },
-                onRequestKeyboard = {
-                    keyboardTriggerCount++
-                },
-                availableUpdateVersion = VersionCheck.unseenReleaseVersion(appSettings, AppVersion.CODE),
-                onAcknowledgeUpdate = {
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.AcknowledgeReleaseUpdate)
-                    navigationController.goTo(ScreenKeyMachineFederation)
-                },
             )
-
-            // 2. Unobstructed Hardware-Accelerated Terminal Surface Canvas + Slide-Over Agent Drawer
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            ) {
-                TerminalSurfaceCanvas(
-                    surfaceFrame = activeSurfaceFrame,
-                    fontSizeSp = fontSizeSp,
-                    predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
-                    keyboardTriggerCount = keyboardTriggerCount,
-                    onPaneFocus = { paneId ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(paneId))
-                    },
-                    onPaneZoomToggle = { paneId ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.TogglePaneZoom(paneId))
-                    },
-                    onSplitRatioChanged = { path, ratio ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateSplitRatio(path, ratio))
-                    },
-                    onFontSizeChange = { newFontSize ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateFontSize(newFontSize))
-                    },
-                    onSurfaceResize = { cols, rows, cellW, cellH ->
-                        viewModel.onEvent(
-                            WorkspaceTerminalViewModel.Event.ResizeViewport(
-                                cols = cols,
-                                rows = rows,
-                                cellWidthPx = cellW,
-                                cellHeightPx = cellH,
-                            )
-                        )
-                    },
-                    onPaneScroll = { paneId, offsetFromBottom ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.ScrollPane(paneId, offsetFromBottom))
-                    },
-                    onSelectionChanged = { selection ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectionChanged(selection))
-                    },
-                    onCopySelectionRequest = { selection ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.CopySelection(selection))
-                    },
-                    onTextInput = { typedText ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.TypeText(typedText))
-                    },
-                    onSpecialKey = { keyCode ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressSpecialKey(keyCode))
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-                // Slide-Over Floating Agent Command Center Drawer (Right Edge)
-                if (state.isAgentDrawerOpen) {
-                    Box(modifier = Modifier.align(Alignment.CenterEnd)) {
-                        AgentCommandCenterDrawer(
-                            agents = federatedAgents,
-                            onApproveAgent = { item ->
-                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFederatedAgent(item))
-                            },
-                            onRejectAgent = { item ->
-                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFederatedAgent(item))
-                            },
-                            onJumpToAgentPane = { item ->
-                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.JumpToFederatedAgent(item))
-                            },
-                            onRefreshAgentSnippet = { item ->
-                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.RefreshAgentSnippet(item))
-                            },
-                            onCloseDrawer = {
-                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetAgentDrawerOpen(false))
-                            },
-                        )
-                    }
-                }
-            }
-
-            // 3. Non-Overlapping Ergonomic Split-Thumb Bottom Controls & Prompt Composer Bar
-            if (appSettings.splitThumbLayoutEnabled) {
-                SplitThumbBottomBar(
-                    modifierKeyState = state.modifierKeyState,
-                    leftThumbKeys = appSettings.leftThumbKeys,
-                    focusedPaneAgent = focusedAgent,
-                    availableAgents = activeSnapshot?.agents.orEmpty(),
-                    queuedPromptCount = queuedPrompts.size,
-                    hudOpacity = hudOpacity,
-                    onSingleTapModifier = { modKey ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
-                    },
-                    onDoubleTapModifier = { modKey ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.DoubleTapModifier(modKey))
-                    },
-                    onQuickKeyPress = { keyLabel ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressQuickKey(keyLabel))
-                    },
-                    onArrowKeyPress = { arrowCode ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressArrowKey(arrowCode))
-                    },
-                    onEnterPress = {
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressEnterKey)
-                    },
-                    onApproveFocusedAgent = {
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFocusedAgent)
-                    },
-                    onRejectFocusedAgent = {
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
-                    },
-                    onSubmitPrompt = { prompt, target ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitPrompt(prompt, target))
-                    },
-                )
-            }
         }
     }
 }

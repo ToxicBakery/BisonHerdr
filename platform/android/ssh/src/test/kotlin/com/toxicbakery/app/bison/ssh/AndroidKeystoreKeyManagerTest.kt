@@ -15,11 +15,13 @@ import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
 
 /**
  * Tests that [AndroidKeystoreKeyManager] makes no software key on a device, and that only
@@ -244,6 +246,29 @@ class AndroidKeystoreKeyManagerTest {
 
         reply = { throw ProviderException("No KeyInfo for this key") }
         assertEquals(KeyUserAuth.Unknown, manager.storedKeyUserAuth(KEY_ALIAS))
+    }
+
+    @Test
+    fun existingAuthorizedKeyLineGivesNullForAnAbsentKeyAndMakesNoKey() = runTest {
+        val keystore = FailingKeystore(ProviderException("No AndroidKeyStore"))
+        val manager = manager(keystore, allowSoftwareKeys = true)
+
+        assertNull(manager.existingAuthorizedKeyLine(KEY_ALIAS, KeyAlgorithm.EcdsaP256))
+        assertEquals(0, keystore.calls)
+        assertFalse(manager.hasKey(KEY_ALIAS))
+
+        val made = manager.authorizedKeyLine(KEY_ALIAS, KeyAlgorithm.EcdsaP256, requireBiometric = false)
+        assertEquals(made, manager.existingAuthorizedKeyLine(KEY_ALIAS, KeyAlgorithm.EcdsaP256))
+    }
+
+    @Test
+    fun thePublicKeyLineEndsWithTheCommentOfTheApp() = runTest {
+        val manager = manager(FailingKeystore(ProviderException("No AndroidKeyStore")), allowSoftwareKeys = true)
+
+        val line = manager.authorizedKeyLine(KEY_ALIAS, KeyAlgorithm.EcdsaP256, requireBiometric = false)
+
+        assertTrue(line.startsWith("ecdsa-sha2-nistp256 "), line)
+        assertTrue(line.endsWith(" bisonherdr"), line)
     }
 
     @Test

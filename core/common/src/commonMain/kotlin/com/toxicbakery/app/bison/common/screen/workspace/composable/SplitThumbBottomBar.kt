@@ -5,28 +5,22 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,53 +30,70 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.toxicbakery.app.bison.common.screen.workspace.TerminalBarLayout
 import com.toxicbakery.app.bison.common.terminal.ModifierKeyState
 import com.toxicbakery.app.bison.common.terminal.ModifierMode
 import com.toxicbakery.app.bison.common.terminal.TerminalModifierKey
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
+import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.resources.Res
 import com.toxicbakery.app.bison.resources.agent_action_approve
 import com.toxicbakery.app.bison.resources.agent_action_reject
-import com.toxicbakery.app.bison.resources.common_close
-import com.toxicbakery.app.bison.resources.composer_expanded_title
 import com.toxicbakery.app.bison.resources.composer_placeholder
-import com.toxicbakery.app.bison.resources.composer_queued_offline
-import com.toxicbakery.app.bison.resources.composer_send_button
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.abs
 
-/**
- * Target destination for prompts composed in the expandable Native Prompt Composer card.
- */
-sealed interface PromptTarget {
-    data object FocusedPane : PromptTarget
-    data class SpecificAgent(val paneId: String, val agentName: String?) : PromptTarget
-    data object BroadcastAllPanes : PromptTarget
-}
+/** The maximum width of the placeholder of the prompt pill in the one-row forms of the bar. */
+private val PillPlaceholderMaxWidth = 220.dp
 
 /**
- * Ergonomic Split-Thumb Floating Bottom Controls & Center Native Prompt Composer Pill.
+ * The maximum share of the width of the split row that the left key cluster can use. The eight default keys use
+ * less. A longer list of keys scrolls, so that the prompt pill and the arrow cluster keep their width.
+ */
+private const val SPLIT_ROW_KEYS_MAX_FRACTION = 0.55f
+
+/** The vertical padding of the bar. The dense value gives one more terminal row on a phone in landscape. */
+private val BarVerticalPadding = 8.dp
+private val DenseBarVerticalPadding = 2.dp
+
+/** The maximum width of the prompt pill in the row that scrolls. */
+private val ScrollRowPillMaxWidth = 260.dp
+
+/**
+ * Ergonomic Split-Thumb Bottom Controls & Native Prompt Composer Pill.
  *
  * - **Left Thumb Cluster**: `[Esc]`, `[Tab]`, sticky/chorded `[Ctrl]` and `[Alt]`
  *   (single-tap arms sticky one-shot, double-tap locks, tap again releases), `[^C]`, `[^B]`, `[/]`, `[|]`.
- * - **Center Floating Prompt Composer Pill**:
- *   - Displays inline `[ ✓ Approve ]` and `[ ✕ Reject ]` buttons whenever the focused pane's agent is `Blocked`.
- *   - Expands on tap into a multi-line native Compose `OutlinedTextField` supporting Android voice
- *     dictation, swipe typing, target selector (Focused Pane, Specific Agent, or Broadcast), and
- *     offline roaming queue badge.
+ * - **Prompt Composer Pill**: a tap opens or closes the [PromptComposer]. The pill shows the draft text.
+ * - **`[ ✓ Approve ]` and `[ ✕ Reject ]`**: they show whenever the agent of the focused pane is `Blocked`.
  * - **Right Thumb Cluster**: Swipeable directional arrow cluster (`[←]`, `[↓]`, `[↑]`, `[→]`) + `[⏎ Enter]`.
+ *
+ * [layout] selects the arrangement, and [com.toxicbakery.app.bison.common.screen.workspace.terminalLayoutSpec]
+ * gives it:
+ *
+ * - [TerminalBarLayout.SplitRow]: left cluster, pill with the approval buttons, right cluster. The two clusters
+ *   keep their width, and the pill has the weight. The left cluster has a maximum share of the row, and it scrolls
+ *   when its keys need more.
+ * - [TerminalBarLayout.TwoRows]: row 1 has the left cluster (it has the weight and it scrolls) and the approval
+ *   buttons. Row 2 has the pill (it has the weight) and the right cluster. The bar has the same height with and
+ *   without the approval buttons, so the terminal keeps its size when an agent becomes Blocked.
+ * - [TerminalBarLayout.ScrollRow]: one row that scrolls, with all the controls.
+ *
+ * No label of the bar wraps. With [isDense], the bar has a small vertical padding.
  */
 @Composable
 fun SplitThumbBottomBar(
+    layout: TerminalBarLayout,
+    isDense: Boolean,
     modifierKeyState: ModifierKeyState,
     leftThumbKeys: List<String>,
     focusedPaneAgent: ClientShellAgent?,
-    availableAgents: List<ClientShellAgent>,
-    queuedPromptCount: Int,
+    composerExpanded: Boolean,
+    composerDraft: String,
     hudOpacity: Float = 1f,
     onSingleTapModifier: (TerminalModifierKey) -> Unit,
     onDoubleTapModifier: (TerminalModifierKey) -> Unit,
@@ -91,268 +102,295 @@ fun SplitThumbBottomBar(
     onEnterPress: () -> Unit,
     onApproveFocusedAgent: () -> Unit,
     onRejectFocusedAgent: () -> Unit,
-    onSubmitPrompt: (prompt: String, target: PromptTarget) -> Unit,
+    onComposerExpandedChange: (expanded: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isFocusedAgentBlocked = focusedPaneAgent?.agentStatus == AgentStatus.Blocked
+    val onPillClick = { onComposerExpandedChange(!composerExpanded) }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = if (isDense) DenseBarVerticalPadding else BarVerticalPadding)
+            .alpha(hudOpacity),
+    ) {
+        when (layout) {
+            TerminalBarLayout.SplitRow -> Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LeftThumbCluster(
+                    modifierKeyState = modifierKeyState,
+                    leftThumbKeys = leftThumbKeys,
+                    scrolls = true,
+                    onSingleTapModifier = onSingleTapModifier,
+                    onDoubleTapModifier = onDoubleTapModifier,
+                    onQuickKeyPress = onQuickKeyPress,
+                    modifier = Modifier.widthAtMostFraction(SPLIT_ROW_KEYS_MAX_FRACTION),
+                )
+                PromptComposerPill(
+                    composerDraft = composerDraft,
+                    isFocusedAgentBlocked = isFocusedAgentBlocked,
+                    showApprovalButtons = isFocusedAgentBlocked,
+                    fillsWidth = false,
+                    onClick = onPillClick,
+                    onApproveFocusedAgent = onApproveFocusedAgent,
+                    onRejectFocusedAgent = onRejectFocusedAgent,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(horizontal = 8.dp),
+                )
+                RightArrowThumbCluster(
+                    onArrowKeyPress = onArrowKeyPress,
+                    onEnterPress = onEnterPress,
+                )
+            }
+
+            TerminalBarLayout.TwoRows -> Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LeftThumbCluster(
+                        modifierKeyState = modifierKeyState,
+                        leftThumbKeys = leftThumbKeys,
+                        scrolls = true,
+                        onSingleTapModifier = onSingleTapModifier,
+                        onDoubleTapModifier = onDoubleTapModifier,
+                        onQuickKeyPress = onQuickKeyPress,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isFocusedAgentBlocked) {
+                        ApprovalButtons(
+                            onApproveFocusedAgent = onApproveFocusedAgent,
+                            onRejectFocusedAgent = onRejectFocusedAgent,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PromptComposerPill(
+                        composerDraft = composerDraft,
+                        isFocusedAgentBlocked = isFocusedAgentBlocked,
+                        showApprovalButtons = false,
+                        fillsWidth = true,
+                        onClick = onPillClick,
+                        onApproveFocusedAgent = onApproveFocusedAgent,
+                        onRejectFocusedAgent = onRejectFocusedAgent,
+                        modifier = Modifier.weight(1f),
+                    )
+                    RightArrowThumbCluster(
+                        onArrowKeyPress = onArrowKeyPress,
+                        onEnterPress = onEnterPress,
+                    )
+                }
+            }
+
+            TerminalBarLayout.ScrollRow -> Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // The row scrolls, so the cluster does not scroll: a scroll area cannot contain a second one
+                // in the same direction.
+                LeftThumbCluster(
+                    modifierKeyState = modifierKeyState,
+                    leftThumbKeys = leftThumbKeys,
+                    scrolls = false,
+                    onSingleTapModifier = onSingleTapModifier,
+                    onDoubleTapModifier = onDoubleTapModifier,
+                    onQuickKeyPress = onQuickKeyPress,
+                )
+                PromptComposerPill(
+                    composerDraft = composerDraft,
+                    isFocusedAgentBlocked = isFocusedAgentBlocked,
+                    showApprovalButtons = isFocusedAgentBlocked,
+                    fillsWidth = false,
+                    onClick = onPillClick,
+                    onApproveFocusedAgent = onApproveFocusedAgent,
+                    onRejectFocusedAgent = onRejectFocusedAgent,
+                    modifier = Modifier.widthIn(max = ScrollRowPillMaxWidth),
+                )
+                RightArrowThumbCluster(
+                    onArrowKeyPress = onArrowKeyPress,
+                    onEnterPress = onEnterPress,
+                )
+            }
+        }
+    }
+}
+
+/** The left key cluster. With [scrolls], the keys scroll when the cluster gets less than its width. */
+@Composable
+private fun LeftThumbCluster(
+    modifierKeyState: ModifierKeyState,
+    leftThumbKeys: List<String>,
+    scrolls: Boolean,
+    onSingleTapModifier: (TerminalModifierKey) -> Unit,
+    onDoubleTapModifier: (TerminalModifierKey) -> Unit,
+    onQuickKeyPress: (keyLabel: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
-    var composerExpanded by remember { mutableStateOf(false) }
-    var promptDraft by remember { mutableStateOf("") }
-    var selectedTarget by remember { mutableStateOf<PromptTarget>(PromptTarget.FocusedPane) }
-
-    val isFocusedAgentBlocked = focusedPaneAgent?.agentStatus == com.toxicbakery.app.bison.protocol.AgentStatus.Blocked
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-            .alpha(hudOpacity),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = palette.panelBg.copy(alpha = 0.90f),
+        tonalElevation = 4.dp,
+        modifier = modifier.testTag("leftThumbCluster"),
     ) {
-        // Expanded Native Compose Prompt Composer Card
-        if (composerExpanded) {
-            Surface(
-                modifier = Modifier
-                    .widthIn(min = 360.dp, max = 680.dp)
-                    .fillMaxWidth(0.92f)
-                    .border(1.5.dp, palette.accent, RoundedCornerShape(18.dp))
-                    .testTag("expandedPromptComposerCard"),
-                shape = RoundedCornerShape(18.dp),
-                color = palette.panelBg.copy(alpha = 0.96f),
-                tonalElevation = 8.dp,
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(Res.string.composer_expanded_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = palette.text,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TargetChip(
-                                label = "Focused Pane",
-                                selected = selectedTarget is PromptTarget.FocusedPane,
-                                onClick = { selectedTarget = PromptTarget.FocusedPane },
-                            )
-                            availableAgents.firstOrNull()?.let { agent ->
-                                TargetChip(
-                                    label = agent.displayAgent.ifBlank { agent.name ?: "Agent" },
-                                    selected = selectedTarget is PromptTarget.SpecificAgent,
-                                    onClick = {
-                                        selectedTarget = PromptTarget.SpecificAgent(
-                                            paneId = agent.paneId,
-                                            agentName = agent.name,
-                                        )
-                                    },
-                                )
-                            }
-                            TargetChip(
-                                label = "Broadcast",
-                                selected = selectedTarget is PromptTarget.BroadcastAllPanes,
-                                onClick = { selectedTarget = PromptTarget.BroadcastAllPanes },
-                            )
-                            TextButton(onClick = { composerExpanded = false }) {
-                                Text("✕ " + stringResource(Res.string.common_close), color = palette.text)
-                            }
-                        }
-                    }
-
-                    if (queuedPromptCount > 0) {
-                        Text(
-                            text = "⏳ " + stringResource(Res.string.composer_queued_offline, queuedPromptCount),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.accent,
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = promptDraft,
-                        onValueChange = { promptDraft = it },
-                        placeholder = { Text(stringResource(Res.string.composer_placeholder)) },
-                        minLines = 2,
-                        maxLines = 6,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("promptComposerTextField"),
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (isFocusedAgentBlocked) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = onApproveFocusedAgent,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.green,
-                                        contentColor = palette.terminalBg,
-                                    ),
-                                ) {
-                                    Text("✓ " + stringResource(Res.string.agent_action_approve))
-                                }
-                                OutlinedButton(onClick = onRejectFocusedAgent) {
-                                    Text("✕ " + stringResource(Res.string.agent_action_reject), color = palette.red)
-                                }
-                            }
-                        } else {
-                            Spacer(Modifier.width(4.dp))
-                        }
-
-                        Button(
-                            onClick = {
-                                if (promptDraft.isNotBlank()) {
-                                    onSubmitPrompt(promptDraft.trim(), selectedTarget)
-                                    promptDraft = ""
-                                    composerExpanded = false
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.accent,
-                                contentColor = palette.terminalBg,
-                            ),
-                            modifier = Modifier.testTag("promptComposerSendButton"),
-                        ) {
-                            Text(
-                                text = stringResource(Res.string.composer_send_button) + " ⏎",
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom Split-Thumb Row: Left Cluster | Center Prompt Pill | Right Cluster
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .border(1.dp, palette.text.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
+                .then(if (scrolls) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Left Split-Thumb Cluster
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = palette.panelBg.copy(alpha = 0.90f),
-                tonalElevation = 4.dp,
-                modifier = Modifier.testTag("leftThumbCluster"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .border(1.dp, palette.text.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    leftThumbKeys.forEach { keyLabel ->
-                        when (keyLabel.lowercase()) {
-                            "ctrl" -> ModifierThumbButton(
-                                label = "Ctrl",
-                                mode = modifierKeyState.ctrl,
-                                onSingleTap = { onSingleTapModifier(TerminalModifierKey.Ctrl) },
-                                onDoubleTap = { onDoubleTapModifier(TerminalModifierKey.Ctrl) },
-                            )
-                            "alt" -> ModifierThumbButton(
-                                label = "Alt",
-                                mode = modifierKeyState.alt,
-                                onSingleTap = { onSingleTapModifier(TerminalModifierKey.Alt) },
-                                onDoubleTap = { onDoubleTapModifier(TerminalModifierKey.Alt) },
-                            )
-                            "shift" -> ModifierThumbButton(
-                                label = "Shift",
-                                mode = modifierKeyState.shift,
-                                onSingleTap = { onSingleTapModifier(TerminalModifierKey.Shift) },
-                                onDoubleTap = { onDoubleTapModifier(TerminalModifierKey.Shift) },
-                            )
-                            else -> QuickKeyButton(
-                                label = keyLabel,
-                                onClick = { onQuickKeyPress(keyLabel) },
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Center Floating Prompt Composer Pill
-            Surface(
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .padding(horizontal = 8.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable { composerExpanded = !composerExpanded }
-                    .testTag("centerPromptComposerPill"),
-                shape = RoundedCornerShape(22.dp),
-                color = palette.panelBg.copy(alpha = 0.90f),
-                tonalElevation = 4.dp,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .border(
-                            width = if (isFocusedAgentBlocked) 1.5.dp else 1.dp,
-                            color = if (isFocusedAgentBlocked) palette.red else palette.accent.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(22.dp),
-                        )
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = if (promptDraft.isNotBlank()) "❯ $promptDraft" else "❯ " + stringResource(Res.string.composer_placeholder),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (promptDraft.isNotBlank()) palette.text else palette.text.copy(alpha = 0.65f),
-                        maxLines = 1,
-                        modifier = Modifier.widthIn(max = 220.dp),
+            leftThumbKeys.forEach { keyLabel ->
+                when (keyLabel.lowercase()) {
+                    "ctrl" -> ModifierThumbButton(
+                        label = "Ctrl",
+                        mode = modifierKeyState.ctrl,
+                        onSingleTap = { onSingleTapModifier(TerminalModifierKey.Ctrl) },
+                        onDoubleTap = { onDoubleTapModifier(TerminalModifierKey.Ctrl) },
                     )
-
-                    if (isFocusedAgentBlocked) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.green)
-                                .clickable { onApproveFocusedAgent() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                .testTag("pillQuickApproveButton"),
-                        ) {
-                            Text(
-                                text = "✓ " + stringResource(Res.string.agent_action_approve),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.terminalBg,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.red.copy(alpha = 0.22f))
-                                .clickable { onRejectFocusedAgent() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                .testTag("pillQuickRejectButton"),
-                        ) {
-                            Text(
-                                text = "✕ " + stringResource(Res.string.agent_action_reject),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.red,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
+                    "alt" -> ModifierThumbButton(
+                        label = "Alt",
+                        mode = modifierKeyState.alt,
+                        onSingleTap = { onSingleTapModifier(TerminalModifierKey.Alt) },
+                        onDoubleTap = { onDoubleTapModifier(TerminalModifierKey.Alt) },
+                    )
+                    "shift" -> ModifierThumbButton(
+                        label = "Shift",
+                        mode = modifierKeyState.shift,
+                        onSingleTap = { onSingleTapModifier(TerminalModifierKey.Shift) },
+                        onDoubleTap = { onDoubleTapModifier(TerminalModifierKey.Shift) },
+                    )
+                    else -> QuickKeyButton(
+                        label = keyLabel,
+                        onClick = { onQuickKeyPress(keyLabel) },
+                    )
                 }
             }
-
-            // Right Split-Thumb Cluster (Swipeable Arrow Trackpad + Enter)
-            RightArrowThumbCluster(
-                onArrowKeyPress = onArrowKeyPress,
-                onEnterPress = onEnterPress,
-            )
         }
+    }
+}
+
+/**
+ * The prompt pill. The approval buttons keep their width, and the text has the weight and gets an ellipsis. With
+ * [fillsWidth], the text uses all of the width of the pill.
+ */
+@Composable
+private fun PromptComposerPill(
+    composerDraft: String,
+    isFocusedAgentBlocked: Boolean,
+    showApprovalButtons: Boolean,
+    fillsWidth: Boolean,
+    onClick: () -> Unit,
+    onApproveFocusedAgent: () -> Unit,
+    onRejectFocusedAgent: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalBisonPalette.current
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick)
+            .testTag("centerPromptComposerPill"),
+        shape = RoundedCornerShape(22.dp),
+        color = palette.panelBg.copy(alpha = 0.90f),
+        tonalElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .border(
+                    width = if (isFocusedAgentBlocked) 1.5.dp else 1.dp,
+                    color = if (isFocusedAgentBlocked) palette.red else palette.accent.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(22.dp),
+                )
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = if (composerDraft.isNotBlank()) {
+                    "❯ $composerDraft"
+                } else {
+                    "❯ " + stringResource(Res.string.composer_placeholder)
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (composerDraft.isNotBlank()) palette.text else palette.text.copy(alpha = 0.65f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (fillsWidth) {
+                    Modifier.weight(1f)
+                } else {
+                    Modifier
+                        .weight(1f, fill = false)
+                        .widthIn(max = PillPlaceholderMaxWidth)
+                },
+            )
+
+            if (showApprovalButtons) {
+                ApprovalButtons(
+                    onApproveFocusedAgent = onApproveFocusedAgent,
+                    onRejectFocusedAgent = onRejectFocusedAgent,
+                )
+            }
+        }
+    }
+}
+
+/** The Approve and Reject buttons for the agent of the focused pane. The caller supplies the row. */
+@Composable
+private fun ApprovalButtons(
+    onApproveFocusedAgent: () -> Unit,
+    onRejectFocusedAgent: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.green)
+            .clickable { onApproveFocusedAgent() }
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .testTag("pillQuickApproveButton"),
+    ) {
+        Text(
+            text = "✓ " + stringResource(Res.string.agent_action_approve),
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.terminalBg,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.red.copy(alpha = 0.22f))
+            .clickable { onRejectFocusedAgent() }
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .testTag("pillQuickRejectButton"),
+    ) {
+        Text(
+            text = "✕ " + stringResource(Res.string.agent_action_reject),
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.red,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -404,6 +442,8 @@ private fun ModifierThumbButton(
             style = MaterialTheme.typography.labelLarge,
             color = textColor,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -428,6 +468,8 @@ private fun QuickKeyButton(
             text = label,
             style = MaterialTheme.typography.labelLarge,
             color = palette.text,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -505,36 +547,10 @@ private fun RightArrowThumbCluster(
                     style = MaterialTheme.typography.labelLarge,
                     color = palette.terminalBg,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun TargetChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val palette = LocalBisonPalette.current
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) palette.accent.copy(alpha = 0.22f) else palette.terminalBg)
-            .border(
-                width = 1.dp,
-                color = if (selected) palette.accent else palette.text.copy(alpha = 0.2f),
-                shape = RoundedCornerShape(10.dp),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) palette.accent else palette.text,
-            fontSize = 11.sp,
-        )
     }
 }

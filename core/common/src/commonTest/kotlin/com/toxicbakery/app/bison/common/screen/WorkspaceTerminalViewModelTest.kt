@@ -1,0 +1,403 @@
+package com.toxicbakery.app.bison.common.screen
+
+import com.toxicbakery.app.bison.common.screen.delegate.AgentActionDelegateImpl
+import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
+import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegateImpl
+import com.toxicbakery.app.bison.common.screen.workspace.TerminalOverlay
+import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel
+import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel.Event
+import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptTarget
+import com.toxicbakery.app.bison.common.terminal.TerminalSelectionRange
+import com.toxicbakery.app.bison.model.ActiveBackbone
+import com.toxicbakery.app.bison.protocol.ClientShellAgent
+import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
+import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
+import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
+import com.toxicbakery.app.bison.ssh.SshRequest
+import com.toxicbakery.app.bison.ssh.SshRequestManager
+import com.toxicbakery.app.bison.ssh.SshStateManager
+import com.toxicbakery.app.bison.store.AppSettingsStore
+import com.toxicbakery.app.bison.store.InMemoryStoreIOProvider
+import com.toxicbakery.app.bison.store.MachineStore
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Tests the composer state of [WorkspaceTerminalViewModel], and the overlay that system Back closes. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class WorkspaceTerminalViewModelTest {
+
+    private val testScope = TestScope(UnconfinedTestDispatcher())
+    private val dispatcher = UnconfinedTestDispatcher(testScope.testScheduler)
+    private val machineStore = MachineStore(InMemoryStoreIOProvider(), dispatcher = dispatcher)
+    private val requestManager = SshRequestManager()
+    private val stateManager = SshStateManager()
+    private val snapshotBus = EndpointSnapshotBus()
+
+    @BeforeTest
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+    }
+
+    @AfterTest
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun viewModel(
+        appSettingsStore: AppSettingsStore? = null,
+    ): WorkspaceTerminalViewModel = WorkspaceTerminalViewModel(
+        machineId = WORKBOX,
+        machineStore = machineStore,
+        sshStateManager = stateManager,
+        paneSurfaceBus = PaneSurfaceBus(),
+        machineViewModelDelegate = MachineViewModelDelegateImpl(machineStore, requestManager, snapshotBus),
+        agentActionDelegate = AgentActionDelegateImpl(requestManager, SemanticNotificationBus(), snapshotBus),
+        appSettingsStore = appSettingsStore,
+    )
+
+    /** Returns a settings store in memory with the split-thumb bottom bar on or off. */
+    private suspend fun settingsStore(splitThumbLayoutEnabled: Boolean): AppSettingsStore {
+        val store = AppSettingsStore(InMemoryStoreIOProvider(), dispatcher = dispatcher)
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = splitThumbLayoutEnabled) }
+        return store
+    }
+
+    /** Returns the next request, or null when no request comes in 1 s of test time. */
+    private suspend fun nextRequest(): SshRequest? = withTimeoutOrNull(1_000) { requestManager.bus.first() }
+
+    @Test
+    fun theComposerStartsClosedWithNoTextAndTheFocusedPaneTarget() = testScope.runTest {
+        val state = viewModel().state.value
+
+        assertFalse(state.isComposerExpanded)
+        assertEquals("", state.composerDraft)
+        assertEquals(PromptTarget.FocusedPane, state.composerTarget)
+    }
+
+    @Test
+    fun theComposerEventsChangeTheComposerState() = testScope.runTest {
+        val viewModel = viewModel()
+        val agent = PromptTarget.SpecificAgent(paneId = "w1:p2", agentName = "claude")
+
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("Run the tests"))
+        viewModel.onEvent(Event.SelectComposerTarget(agent))
+
+        val state = viewModel.state.value
+        assertTrue(state.isComposerExpanded)
+        assertEquals("Run the tests", state.composerDraft)
+        assertEquals(agent, state.composerTarget)
+    }
+
+    @Test
+    fun aClosedComposerKeepsItsTextAndItsTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        viewModel.onEvent(Event.SelectComposerTarget(PromptTarget.BroadcastAllPanes))
+
+        viewModel.onEvent(Event.SetComposerExpanded(false))
+
+        val state = viewModel.state.value
+        assertFalse(state.isComposerExpanded)
+        assertEquals("Not sent", state.composerDraft)
+        assertEquals(PromptTarget.BroadcastAllPanes, state.composerTarget)
+    }
+
+    @Test
+    fun aSubmitSendsTheTextWithNoSpaceAtTheEndsToTheTargetAndClosesTheComposer() = testScope.runTest {
+        stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
+        val viewModel = viewModel()
+        val agent = PromptTarget.SpecificAgent(paneId = "w1:p2", agentName = "claude")
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("  Run the tests \n"))
+        viewModel.onEvent(Event.SelectComposerTarget(agent))
+
+        viewModel.onEvent(Event.SubmitComposerDraft)
+
+        assertEquals(
+            SshRequest.SubmitAgentPrompt(
+                machineId = WORKBOX,
+                paneId = "w1:p2",
+                agentName = "claude",
+                prompt = "Run the tests",
+            ),
+            nextRequest(),
+        )
+        val state = viewModel.state.value
+        assertFalse(state.isComposerExpanded)
+        assertEquals("", state.composerDraft)
+        // The target stays for the next prompt.
+        assertEquals(agent, state.composerTarget)
+    }
+
+    @Test
+    fun aSubmitOfABlankTextSendsNothingAndKeepsTheComposerOpen() = testScope.runTest {
+        stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("  \n"))
+
+        viewModel.onEvent(Event.SubmitComposerDraft)
+
+        assertNull(nextRequest())
+        val state = viewModel.state.value
+        assertTrue(state.isComposerExpanded)
+        assertEquals("  \n", state.composerDraft)
+    }
+
+    /** Opens the given overlays of [viewModel] and closes the others. */
+    private fun setOverlays(
+        viewModel: WorkspaceTerminalViewModel,
+        selection: Boolean,
+        composer: Boolean,
+        drawer: Boolean,
+    ) {
+        viewModel.onEvent(Event.SelectionChanged(SELECTION.takeIf { selection }))
+        viewModel.onEvent(Event.SetComposerExpanded(composer))
+        viewModel.onEvent(Event.SetAgentDrawerOpen(drawer))
+    }
+
+    /** Returns the overlays that are open in the state of [viewModel]. */
+    private fun openOverlays(viewModel: WorkspaceTerminalViewModel): Set<TerminalOverlay> {
+        val state = viewModel.state.value
+        return buildSet {
+            if (state.selectionRange != null) add(TerminalOverlay.Selection)
+            if (state.isComposerExpanded) add(TerminalOverlay.Composer)
+            if (state.isAgentDrawerOpen) add(TerminalOverlay.AgentDrawer)
+        }
+    }
+
+    @Test
+    fun backClosesTheSelectionThenTheComposerThenTheDrawer() = testScope.runTest {
+        val viewModel = viewModel()
+        setOverlays(viewModel, selection = true, composer = true, drawer = true)
+        assertEquals(TerminalOverlay.Selection, viewModel.state.value.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+        assertEquals(setOf(TerminalOverlay.Composer, TerminalOverlay.AgentDrawer), openOverlays(viewModel))
+        assertEquals(TerminalOverlay.Composer, viewModel.state.value.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+        assertEquals(setOf(TerminalOverlay.AgentDrawer), openOverlays(viewModel))
+        assertEquals(TerminalOverlay.AgentDrawer, viewModel.state.value.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+        assertEquals(emptySet<TerminalOverlay>(), openOverlays(viewModel))
+        // No overlay is open. The back handler of the screen is off, and Back leaves the screen.
+        assertNull(viewModel.state.value.topOverlay)
+    }
+
+    @Test
+    fun backClosesOnlyTheTopOverlayForEachCombinationOfOpenOverlays() = testScope.runTest {
+        val viewModel = viewModel()
+        for (selection in listOf(false, true)) {
+            for (composer in listOf(false, true)) {
+                for (drawer in listOf(false, true)) {
+                    setOverlays(viewModel, selection = selection, composer = composer, drawer = drawer)
+                    val before = openOverlays(viewModel)
+                    val expectedTop = when {
+                        selection -> TerminalOverlay.Selection
+                        composer -> TerminalOverlay.Composer
+                        drawer -> TerminalOverlay.AgentDrawer
+                        else -> null
+                    }
+                    assertEquals(expectedTop, viewModel.state.value.topOverlay, "top overlay of $before")
+
+                    viewModel.onEvent(Event.DismissTopOverlay)
+
+                    assertEquals(before - setOfNotNull(expectedTop), openOverlays(viewModel), "after Back from $before")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun backWithNoOpenOverlayDoesNotChangeTheState() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        val before = viewModel.state.value
+        assertNull(before.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+
+        assertEquals(before, viewModel.state.value)
+    }
+
+    @Test
+    fun backFromTheComposerKeepsItsTextAndItsTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        viewModel.onEvent(Event.SelectComposerTarget(PromptTarget.BroadcastAllPanes))
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+
+        val state = viewModel.state.value
+        assertFalse(state.isComposerExpanded)
+        assertEquals("Not sent", state.composerDraft)
+        assertEquals(PromptTarget.BroadcastAllPanes, state.composerTarget)
+    }
+
+    /** Gives [viewModel] a selection, the composer text "Not sent", and one agent of the first machine as target. */
+    private fun setMachineState(viewModel: WorkspaceTerminalViewModel) {
+        viewModel.onEvent(Event.SelectionChanged(SELECTION))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        viewModel.onEvent(Event.SelectComposerTarget(WORKBOX_AGENT))
+    }
+
+    /** Returns the next prompt request, or null when no prompt request comes in 1 s of test time. */
+    private suspend fun nextPromptRequest(): SshRequest.SubmitAgentPrompt? {
+        while (true) {
+            val request = nextRequest() ?: return null
+            if (request is SshRequest.SubmitAgentPrompt) return request
+        }
+    }
+
+    @Test
+    fun aSwitchToADifferentMachineRemovesTheSelectionAndTheComposerTargetAndKeepsTheText() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+
+        viewModel.onEvent(Event.SwitchMachine(GPU_RIG))
+
+        val state = viewModel.state.value
+        assertEquals(GPU_RIG, state.activeMachineId)
+        assertNull(state.selectionRange)
+        assertEquals(PromptTarget.FocusedPane, state.composerTarget)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun aSwitchToTheActiveMachineKeepsTheSelectionAndTheComposerTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+
+        viewModel.onEvent(Event.SwitchMachine(WORKBOX))
+
+        val state = viewModel.state.value
+        assertEquals(SELECTION, state.selectionRange)
+        assertEquals(WORKBOX_AGENT, state.composerTarget)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun aJumpToAnAgentOfADifferentMachineRemovesTheSelectionAndTheComposerTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+        viewModel.onEvent(Event.SetAgentDrawerOpen(true))
+
+        viewModel.onEvent(Event.JumpToFederatedAgent(agentItem(GPU_RIG)))
+
+        val state = viewModel.state.value
+        assertEquals(GPU_RIG, state.activeMachineId)
+        assertFalse(state.isAgentDrawerOpen)
+        assertNull(state.selectionRange)
+        assertEquals(PromptTarget.FocusedPane, state.composerTarget)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun aJumpToAnAgentOfTheActiveMachineKeepsTheSelectionAndTheComposerTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+        viewModel.onEvent(Event.SetAgentDrawerOpen(true))
+
+        viewModel.onEvent(Event.JumpToFederatedAgent(agentItem(WORKBOX)))
+
+        val state = viewModel.state.value
+        assertFalse(state.isAgentDrawerOpen)
+        assertEquals(SELECTION, state.selectionRange)
+        assertEquals(WORKBOX_AGENT, state.composerTarget)
+    }
+
+    @Test
+    fun aPromptAfterAMachineChangeDoesNotGoToThePaneOfTheFirstMachine() = testScope.runTest {
+        stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
+        stateManager.markMachineConnected(GPU_RIG, ActiveBackbone.SshEndpoint(rttMs = 10))
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SelectComposerTarget(WORKBOX_AGENT))
+        viewModel.onEvent(Event.SwitchMachine(GPU_RIG))
+        viewModel.onEvent(Event.UpdateComposerDraft("Run the tests"))
+
+        viewModel.onEvent(Event.SubmitComposerDraft)
+
+        val request = assertNotNull(nextPromptRequest())
+        assertEquals(GPU_RIG, request.machineId)
+        assertEquals(viewModel.focusedPaneId(), request.paneId)
+        assertNotEquals(WORKBOX_AGENT.paneId, request.paneId)
+        assertNull(request.agentName)
+        assertEquals("Run the tests", request.prompt)
+    }
+
+    @Test
+    fun theComposerClosesWhenTheBottomBarGoesOffAndBackThenLeavesTheScreen() = testScope.runTest {
+        val store = settingsStore(splitThumbLayoutEnabled = true)
+        val viewModel = viewModel(store)
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        assertEquals(TerminalOverlay.Composer, viewModel.state.value.topOverlay)
+
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = false) }
+
+        val state = viewModel.state.value
+        assertFalse(state.isComposerExpanded)
+        // No overlay is open. The back handler of the screen is off, and Back leaves the screen.
+        assertNull(state.topOverlay)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun theComposerDoesNotOpenWhileTheBottomBarIsOff() = testScope.runTest {
+        val viewModel = viewModel(settingsStore(splitThumbLayoutEnabled = false))
+
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+
+        assertFalse(viewModel.state.value.isComposerExpanded)
+        assertNull(viewModel.state.value.topOverlay)
+    }
+
+    @Test
+    fun theComposerStaysClosedWhenTheBottomBarGoesOnAgain() = testScope.runTest {
+        val store = settingsStore(splitThumbLayoutEnabled = true)
+        val viewModel = viewModel(store)
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = false) }
+
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = true) }
+
+        assertFalse(viewModel.state.value.isComposerExpanded)
+        // The bar shows again, so the card can open.
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        assertTrue(viewModel.state.value.isComposerExpanded)
+    }
+
+    private fun agentItem(machineId: String) = FederatedAgentItem(
+        machineId = machineId,
+        machineName = machineId,
+        agent = ClientShellAgent(paneId = "w2:p1", name = "gemini"),
+    )
+
+    private companion object {
+        const val WORKBOX = "workbox"
+        const val GPU_RIG = "gpu-rig"
+        val WORKBOX_AGENT = PromptTarget.SpecificAgent(paneId = "w7:p3", agentName = "claude")
+        val SELECTION = TerminalSelectionRange(paneId = "w1:p1", startCol = 2, startRow = 3, endCol = 9, endRow = 3)
+    }
+}

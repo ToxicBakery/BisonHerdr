@@ -209,7 +209,7 @@ class RealSshClientTest {
 
         assertEquals(MISSING_ALIAS, result.keyAlias)
         assertEquals(
-            "The key $MISSING_ALIAS does not exist. Open the machine settings and copy the public key.",
+            "This device has no key $MISSING_ALIAS. Make the key, and add its public key to the host.",
             result.message,
         )
         assertTrue(debugLog.entries.value.any { it.isError && it.message.contains(result.message) }, debugLogDump())

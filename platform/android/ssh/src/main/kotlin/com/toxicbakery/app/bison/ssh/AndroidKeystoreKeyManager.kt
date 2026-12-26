@@ -171,6 +171,17 @@ class AndroidKeystoreKeyManager internal constructor(
         }
     }
 
+    override suspend fun existingAuthorizedKeyLine(
+        keyAlias: String,
+        algorithm: KeyAlgorithm,
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            getExistingPublicKey(keyAlias = keyAlias, algorithm = algorithm).openSshAuthorizedKeyLine
+        } catch (_: MissingKeyException) {
+            null
+        }
+    }
+
     override suspend fun authorizedKeyLine(
         keyAlias: String,
         algorithm: KeyAlgorithm,
@@ -628,7 +639,9 @@ class AndroidKeystoreKeyManager internal constructor(
         private const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val ED25519_CURVE = "ed25519"
         private const val ED25519_OID = "1.3.101.112"
-        private const val DEFAULT_KEY_COMMENT = "bison-tablet"
+
+        /** The comment at the end of an `authorized_keys` line. It has no effect on the login. */
+        private const val DEFAULT_KEY_COMMENT = "bisonherdr"
 
         /**
          * The time in seconds that a key with `requireBiometric = true` can sign after the user unlocks it with

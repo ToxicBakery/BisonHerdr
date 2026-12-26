@@ -8,6 +8,16 @@ import com.toxicbakery.app.bison.model.KeyAlgorithm
  */
 interface SshPublicKeyProvider {
     /**
+     * Returns the `authorized_keys` line of the stored key for [keyAlias], or null when the device has no key for
+     * [keyAlias]. It never makes a key. Throws an exception when the stored key is not an [algorithm] key, or when
+     * the device cannot load it.
+     */
+    suspend fun existingAuthorizedKeyLine(
+        keyAlias: String,
+        algorithm: KeyAlgorithm,
+    ): String?
+
+    /**
      * Returns the `authorized_keys` line for [keyAlias]. Creates the key if it does not exist.
      * Throws a [KeyCreationException] when the device key store does not make the key. Throws a
      * different exception when the key cannot be loaded.
