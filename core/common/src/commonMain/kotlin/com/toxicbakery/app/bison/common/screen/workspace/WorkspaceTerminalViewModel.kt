@@ -62,7 +62,26 @@ class WorkspaceTerminalViewModel(
         val composerDraft: String = "",
         /** The destination of the next prompt from the composer. */
         val composerTarget: PromptTarget = PromptTarget.FocusedPane,
-    )
+    ) {
+        /** The overlay that system Back closes, or null when no overlay is open. */
+        val topOverlay: TerminalOverlay?
+            get() = topTerminalOverlay(
+                hasSelection = selectionRange != null,
+                isComposerExpanded = isComposerExpanded,
+                isAgentDrawerOpen = isAgentDrawerOpen,
+            )
+
+        /**
+         * Returns this state with [topOverlay] closed. The composer keeps its text. With no open overlay, the state
+         * does not change.
+         */
+        fun dismissTopOverlay(): State = when (topOverlay) {
+            TerminalOverlay.Selection -> copy(selectionRange = null)
+            TerminalOverlay.Composer -> copy(isComposerExpanded = false)
+            TerminalOverlay.AgentDrawer -> copy(isAgentDrawerOpen = false)
+            null -> this
+        }
+    }
 
     sealed interface Event {
         data class SwitchMachine(val targetMachineId: String) : Event
@@ -77,6 +96,12 @@ class WorkspaceTerminalViewModel(
          * sends nothing and changes nothing.
          */
         data object SubmitComposerDraft : Event
+
+        /**
+         * System Back. Closes the top overlay only: a text selection, then the composer card, then the agent drawer.
+         * See [TerminalOverlay].
+         */
+        data object DismissTopOverlay : Event
         data class SingleTapModifier(val key: TerminalModifierKey) : Event
         data class DoubleTapModifier(val key: TerminalModifierKey) : Event
         data class TapModifierWithTimestamp(val key: TerminalModifierKey, val timestampMs: Long) : Event
@@ -278,6 +303,10 @@ class WorkspaceTerminalViewModel(
                     updateState { it.copy(composerDraft = "", isComposerExpanded = false) }
                     handleSubmitPrompt(current.composerDraft.trim(), current.composerTarget)
                 }
+            }
+
+            Event.DismissTopOverlay -> {
+                updateState { it.dismissTopOverlay() }
             }
 
             is Event.SingleTapModifier -> {

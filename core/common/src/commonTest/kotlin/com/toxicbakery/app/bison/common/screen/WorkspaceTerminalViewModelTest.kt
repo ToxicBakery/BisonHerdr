@@ -2,9 +2,11 @@ package com.toxicbakery.app.bison.common.screen
 
 import com.toxicbakery.app.bison.common.screen.delegate.AgentActionDelegateImpl
 import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegateImpl
+import com.toxicbakery.app.bison.common.screen.workspace.TerminalOverlay
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel.Event
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptTarget
+import com.toxicbakery.app.bison.common.terminal.TerminalSelectionRange
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
@@ -31,7 +33,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Tests the composer state of [WorkspaceTerminalViewModel]. */
+/** Tests the composer state of [WorkspaceTerminalViewModel], and the overlay that system Back closes. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkspaceTerminalViewModelTest {
 
@@ -145,7 +147,101 @@ class WorkspaceTerminalViewModelTest {
         assertEquals("  \n", state.composerDraft)
     }
 
+    /** Opens the given overlays of [viewModel] and closes the others. */
+    private fun setOverlays(
+        viewModel: WorkspaceTerminalViewModel,
+        selection: Boolean,
+        composer: Boolean,
+        drawer: Boolean,
+    ) {
+        viewModel.onEvent(Event.SelectionChanged(SELECTION.takeIf { selection }))
+        viewModel.onEvent(Event.SetComposerExpanded(composer))
+        viewModel.onEvent(Event.SetAgentDrawerOpen(drawer))
+    }
+
+    /** Returns the overlays that are open in the state of [viewModel]. */
+    private fun openOverlays(viewModel: WorkspaceTerminalViewModel): Set<TerminalOverlay> {
+        val state = viewModel.state.value
+        return buildSet {
+            if (state.selectionRange != null) add(TerminalOverlay.Selection)
+            if (state.isComposerExpanded) add(TerminalOverlay.Composer)
+            if (state.isAgentDrawerOpen) add(TerminalOverlay.AgentDrawer)
+        }
+    }
+
+    @Test
+    fun backClosesTheSelectionThenTheComposerThenTheDrawer() = testScope.runTest {
+        val viewModel = viewModel()
+        setOverlays(viewModel, selection = true, composer = true, drawer = true)
+        assertEquals(TerminalOverlay.Selection, viewModel.state.value.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+        assertEquals(setOf(TerminalOverlay.Composer, TerminalOverlay.AgentDrawer), openOverlays(viewModel))
+        assertEquals(TerminalOverlay.Composer, viewModel.state.value.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+        assertEquals(setOf(TerminalOverlay.AgentDrawer), openOverlays(viewModel))
+        assertEquals(TerminalOverlay.AgentDrawer, viewModel.state.value.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+        assertEquals(emptySet<TerminalOverlay>(), openOverlays(viewModel))
+        // No overlay is open. The back handler of the screen is off, and Back leaves the screen.
+        assertNull(viewModel.state.value.topOverlay)
+    }
+
+    @Test
+    fun backClosesOnlyTheTopOverlayForEachCombinationOfOpenOverlays() = testScope.runTest {
+        val viewModel = viewModel()
+        for (selection in listOf(false, true)) {
+            for (composer in listOf(false, true)) {
+                for (drawer in listOf(false, true)) {
+                    setOverlays(viewModel, selection = selection, composer = composer, drawer = drawer)
+                    val before = openOverlays(viewModel)
+                    val expectedTop = when {
+                        selection -> TerminalOverlay.Selection
+                        composer -> TerminalOverlay.Composer
+                        drawer -> TerminalOverlay.AgentDrawer
+                        else -> null
+                    }
+                    assertEquals(expectedTop, viewModel.state.value.topOverlay, "top overlay of $before")
+
+                    viewModel.onEvent(Event.DismissTopOverlay)
+
+                    assertEquals(before - setOfNotNull(expectedTop), openOverlays(viewModel), "after Back from $before")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun backWithNoOpenOverlayDoesNotChangeTheState() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        val before = viewModel.state.value
+        assertNull(before.topOverlay)
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+
+        assertEquals(before, viewModel.state.value)
+    }
+
+    @Test
+    fun backFromTheComposerKeepsItsTextAndItsTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        viewModel.onEvent(Event.SelectComposerTarget(PromptTarget.BroadcastAllPanes))
+
+        viewModel.onEvent(Event.DismissTopOverlay)
+
+        val state = viewModel.state.value
+        assertFalse(state.isComposerExpanded)
+        assertEquals("Not sent", state.composerDraft)
+        assertEquals(PromptTarget.BroadcastAllPanes, state.composerTarget)
+    }
+
     private companion object {
         const val WORKBOX = "workbox"
+        val SELECTION = TerminalSelectionRange(paneId = "w1:p1", startCol = 2, startRow = 3, endCol = 9, endRow = 3)
     }
 }
