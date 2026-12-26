@@ -344,7 +344,7 @@ All messages on `herdr-client.sock` (and `herdr remote-client-bridge`) use `[u32
 
 ## Part III: Android & Tablet Client UX Design — "Zen Canvas" (Design 2)
 
-> **Status: target design.** Part III describes the target UX. **This version:** the workspace screen is a column. The top HUD has two rows, and the split-thumb bar is at the bottom when the setting "Split-Thumb Left/Right Ergonomic Bottom Bar" (`splitThumbLayoutEnabled`) is on (the default). The panes use all of the area between them, and the HUD and the bar do not cover the panes. The app sets no frame rate.
+> **Status: target design.** Part III describes the target UX. **This version:** the workspace screen is a column. The top HUD has one or two rows, and the split-thumb bar is at the bottom when the setting "Split-Thumb Left/Right Ergonomic Bottom Bar" (`splitThumbLayoutEnabled`) is on (the default). `terminalLayoutSpec(width, height)` selects the form of the HUD, of the bar, and of the prompt composer from the size of the terminal area after the window insets: below 600 dp of width the HUD has buttons with no text and the bar has two rows, and below 240 dp of height the HUD is hidden. The panes use all of the area between the HUD and the bar, and the HUD and the bar do not cover the panes. The open prompt composer and the agent drawer cover a part of the panes, and the panes keep their size. The app sets no frame rate.
 
 ### 1. Edge-to-Edge "Zen Canvas" Layout with Floating HUDs (Jetpack Compose)
 
