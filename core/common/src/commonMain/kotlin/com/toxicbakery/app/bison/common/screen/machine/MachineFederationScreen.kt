@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineConfigure
+import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineKeyStep
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyWorkspaceTerminal
 import com.toxicbakery.app.bison.common.theme.BisonThemePalette
 import com.toxicbakery.app.bison.common.theme.BisonThemes
@@ -83,6 +84,7 @@ import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
 import com.toxicbakery.app.bison.resources.Res
 import com.toxicbakery.app.bison.resources.app_version_label
 import com.toxicbakery.app.bison.resources.frame_update_available
+import com.toxicbakery.app.bison.resources.key_step_set_up_key
 import com.toxicbakery.app.bison.resources.machine_federation_welcome_body
 import com.toxicbakery.app.bison.resources.settings_about_new
 import com.toxicbakery.app.bison.resources.settings_about_open_release
@@ -129,9 +131,6 @@ const val NEEDS_SIGN_IN_LABEL: String = "Needs sign-in"
  */
 const val TYPE_PASSWORD_ACTION: String = "Type Password"
 
-/** The action of a machine that needs a new key. It opens the machine editor, which makes the key. */
-const val MAKE_NEW_KEY_ACTION: String = "Make a New Key"
-
 /** The notice after a restore from a backup, when a machine needs a password or a key again. */
 const val RESTORED_FROM_BACKUP_NOTICE: String =
     "A backup does not keep passwords or device keys. Each machine that shows \"$NEEDS_SIGN_IN_LABEL\" " +
@@ -151,6 +150,9 @@ fun MachineFederationScreen(
         onConfigureMachine = { machineId ->
             navigationController.goTo(ScreenKeyMachineConfigure(machineId))
         },
+        onSetUpKey = { machineId ->
+            navigationController.goTo(ScreenKeyMachineKeyStep(machineId))
+        },
     )
 }
 
@@ -160,6 +162,7 @@ fun MachineFederationScreen(
     onOpenWorkspaceTerminal: (String) -> Unit,
     onConnectMachine: (String) -> Unit,
     onConfigureMachine: (String) -> Unit,
+    onSetUpKey: (String) -> Unit,
 ) {
     val di = localDI()
     val machineStore: MachineStore by di.instance()
@@ -311,6 +314,7 @@ fun MachineFederationScreen(
                             when (machineCardAction(machine, isConnected, credentialState, featureFlags)) {
                                 MachineCardAction.OpenWorkspace -> onOpenWorkspaceTerminal(machine.id)
                                 MachineCardAction.Configure -> onConfigureMachine(machine.id)
+                                MachineCardAction.SetUpKey -> onSetUpKey(machine.id)
                                 MachineCardAction.Connect -> {
                                     // A tap is a new connect from the user, so the connecting screen connects at
                                     // once. An open host key decision stays, and that screen shows it first.
@@ -350,13 +354,16 @@ internal enum class MachineCardAction {
 
     /** Open the machine editor. */
     Configure,
+
+    /** Open the key step, which makes the device key and shows its public key. */
+    SetUpKey,
 }
 
 /**
  * Returns the action of the main button of the card of [machine].
  *
  * - A connected machine opens its terminal.
- * - A machine with a missing key opens the editor, which makes the key.
+ * - A machine with a missing key opens the key step, which makes the key and shows its public key.
  * - A machine with a missing password connects. The connect asks for the password and offers to save it. The edit
  *   button of the card still opens the editor.
  * - A machine with an authentication method that [featureFlags] does not support opens the editor, which tells why
@@ -372,7 +379,7 @@ internal fun machineCardAction(
     val auth = machine.authMethod
     return when {
         isConnected -> MachineCardAction.OpenWorkspace
-        credentialState is CredentialState.KeyMissing -> MachineCardAction.Configure
+        credentialState is CredentialState.KeyMissing -> MachineCardAction.SetUpKey
         !auth.isSupported(featureFlags) -> MachineCardAction.Configure
         auth is SshAuthMethod.HardwareSecurityKey && !auth.isEnrolled -> MachineCardAction.Configure
         else -> MachineCardAction.Connect
@@ -580,7 +587,8 @@ private fun HostMachineCard(
                         text = when {
                             isConnected -> " Open Zen Canvas"
                             !needsSignIn -> " Connect Host"
-                            credentialState is CredentialState.KeyMissing -> " $MAKE_NEW_KEY_ACTION"
+                            credentialState is CredentialState.KeyMissing ->
+                                " ${stringResource(Res.string.key_step_set_up_key)}"
                             else -> " $TYPE_PASSWORD_ACTION"
                         },
                         fontWeight = FontWeight.SemiBold,

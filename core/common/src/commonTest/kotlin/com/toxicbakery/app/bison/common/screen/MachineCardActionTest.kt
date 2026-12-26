@@ -30,13 +30,28 @@ class MachineCardActionTest {
     }
 
     @Test
-    fun aMissingKeyOpensTheEditorThatMakesTheKey() {
+    fun aMissingKeyOpensTheKeyStepThatMakesTheKey() {
         val keyMachine = passwordMachine.copy(authMethod = SshAuthMethod.KeystoreKey(keyAlias = KEY_ALIAS))
         val keyMissing = CredentialState.KeyMissing(KEY_ALIAS)
 
         assertEquals(
-            MachineCardAction.Configure,
+            MachineCardAction.SetUpKey,
             machineCardAction(keyMachine, isConnected = false, credentialState = keyMissing),
+        )
+        // A connected machine opens its terminal, also when the key is absent now.
+        assertEquals(
+            MachineCardAction.OpenWorkspace,
+            machineCardAction(keyMachine, isConnected = true, credentialState = keyMissing),
+        )
+    }
+
+    @Test
+    fun aKeyMachineWithItsKeyConnects() {
+        val keyMachine = passwordMachine.copy(authMethod = SshAuthMethod.KeystoreKey(keyAlias = KEY_ALIAS))
+
+        assertEquals(
+            MachineCardAction.Connect,
+            machineCardAction(keyMachine, isConnected = false, credentialState = CredentialState.Ready),
         )
     }
 
