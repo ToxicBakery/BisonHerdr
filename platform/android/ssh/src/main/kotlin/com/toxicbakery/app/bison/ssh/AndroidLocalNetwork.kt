@@ -62,7 +62,7 @@ private class AndroidLocalNetworks(private val connectivity: ConnectivityManager
     init {
         // A request with no capability also gets the VPN networks and the networks with no internet.
         val request = NetworkRequest.Builder().clearCapabilities().build()
-        connectivity?.let { manager -> runCatching { manager.registerNetworkCallback(request, callback) } }
+        connectivity?.let { manager -> val _ = runCatching { manager.registerNetworkCallback(request, callback) } }
     }
 
     /** Returns the view of all networks, or of the default network before the first callback. */

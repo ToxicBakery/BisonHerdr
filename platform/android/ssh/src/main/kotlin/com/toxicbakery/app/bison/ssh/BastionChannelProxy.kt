@@ -89,7 +89,7 @@ internal class BastionChannelProxy(
 
     /** Closes the channel and the pipe. The bastion session stays open. */
     override fun close() {
-        channel?.let { runCatching { it.disconnect() } }
+        channel?.let { val _ = runCatching { it.disconnect() } }
         channel = null
         pipe.close()
     }

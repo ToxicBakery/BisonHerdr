@@ -166,13 +166,13 @@ internal class IsolatedHerdr private constructor(
         serverProcess = null
         try {
             if (process != null && process.isAlive) {
-                runCatching { runHerdr("server", "stop") }
+                val _ = runCatching { runHerdr("server", "stop") }
                 val stopped = runCatching {
                     process.waitFor(SERVER_STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 }.getOrDefault(false)
                 if (!stopped && process.isAlive) {
                     process.destroyForcibly()
-                    runCatching { process.waitFor(2, TimeUnit.SECONDS) }
+                    val _ = runCatching { process.waitFor(2, TimeUnit.SECONDS) }
                 }
             }
         } finally {

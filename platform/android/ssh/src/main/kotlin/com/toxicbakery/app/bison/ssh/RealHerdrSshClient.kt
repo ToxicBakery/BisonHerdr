@@ -304,9 +304,9 @@ internal class RealHerdrSshClient(
         var ranBatch: Boolean = false
 
         fun close() {
-            runCatching { stdin.close() }
-            runCatching { stdout.close() }
-            runCatching { channel.disconnect() }
+            val _ = runCatching { stdin.close() }
+            val _ = runCatching { stdout.close() }
+            val _ = runCatching { channel.disconnect() }
         }
     }
 
@@ -321,10 +321,10 @@ internal class RealHerdrSshClient(
             try {
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
-                runCatching { socket.trafficClass = IPTOS_LOWDELAY }
+                val _ = runCatching { socket.trafficClass = IPTOS_LOWDELAY }
                 socket.connect(address, SOCKET_CONNECT_TIMEOUT_MS)
             } catch (error: IOException) {
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 throw localNetworkGuard.connectFailure(address, KnownHost.formatHostPort(host, port), error)
             }
             return socket
@@ -407,7 +407,7 @@ internal class RealHerdrSshClient(
             // The poll time of the old session does not apply to the new session. The UI shows no value until the
             // first sample of the new session.
             roundTripMeter.reset(machineId)
-            roundTripListener?.invoke(machineId, ActiveBackbone.UNMEASURED_RTT_MS)
+            val _ = roundTripListener?.invoke(machineId, ActiveBackbone.UNMEASURED_RTT_MS)
             sessionEvents?.onReconnected(machineId)
         }
 
@@ -978,7 +978,7 @@ internal class RealHerdrSshClient(
             .map { it.trim() }
             .filter { it.startsWith("{") && it.endsWith("}") }
             .forEach { line ->
-                runCatching {
+                val _ = runCatching {
                     val obj = json.parseToJsonElement(line).jsonObject
                     val resultObj = obj["result"]?.jsonObject ?: return@forEach
                     val snapCandidate = resultObj["snapshot"]?.jsonObject
@@ -1371,7 +1371,7 @@ internal class RealHerdrSshClient(
             errors.text().lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }?.take(MAX_LOGGED_CAUSE_LENGTH)
 
         override fun close() {
-            runCatching { channel.disconnect() }
+            val _ = runCatching { channel.disconnect() }
         }
     }
 
@@ -1526,7 +1526,7 @@ internal class RealHerdrSshClient(
         }
 
         // Refresh snapshot and visible pane ANSI buffer after structural/focus RPCs
-        runCatching { refreshSnapshotAndSurface(machine, route) }
+        val _ = runCatching { refreshSnapshotAndSurface(machine, route) }
         response
     }
 
@@ -1924,7 +1924,7 @@ internal class RealHerdrSshClient(
                 // Trigger an asynchronous non-blocking snapshot refresh only on Enter or Ctrl chords
                 if (batch.any { shouldTriggerTopologyRefresh(it.event) }) {
                     scope.launch {
-                        runCatching { refreshSnapshotAndSurface(machine, route) }
+                        val _ = runCatching { refreshSnapshotAndSurface(machine, route) }
                     }
                 }
             }.onFailure { err ->
@@ -2734,7 +2734,7 @@ internal class RealHerdrSshClient(
             .map { it.trim() }
             .filter { it.startsWith("{") && it.endsWith("}") }
             .forEach { line ->
-                runCatching {
+                val _ = runCatching {
                     val obj = json.parseToJsonElement(line).jsonObject
                     val readObj = obj["result"]?.jsonObject?.get("read")?.jsonObject ?: return@forEach
                     val pId = readObj["pane_id"]?.jsonPrimitive?.content
@@ -2804,7 +2804,7 @@ internal class RealHerdrSshClient(
             .map { it.trim() }
             .filter { it.startsWith("{") && it.endsWith("}") }
             .forEach { line ->
-                runCatching {
+                val _ = runCatching {
                     val obj = json.parseToJsonElement(line).jsonObject
                     val readObj = obj["result"]?.jsonObject?.get("read")?.jsonObject
                     val pId = readObj?.get("pane_id")?.jsonPrimitive?.content
@@ -2953,7 +2953,7 @@ internal class RealHerdrSshClient(
                 val session = try {
                     connectTarget(logins, route, bastion)
                 } catch (error: Throwable) {
-                    bastion?.let { runCatching { it.disconnect() } }
+                    bastion?.let { val _ = runCatching { it.disconnect() } }
                     throw error
                 }
                 bastion?.let { bastionSessions[machine.id] = it }
@@ -2994,9 +2994,9 @@ internal class RealHerdrSshClient(
     private fun closeSessions(machineId: String) {
         sessions.remove(machineId)?.let { session ->
             sessionIds.remove(session)
-            runCatching { session.disconnect() }
+            val _ = runCatching { session.disconnect() }
         }
-        bastionSessions.remove(machineId)?.let { runCatching { it.disconnect() } }
+        bastionSessions.remove(machineId)?.let { val _ = runCatching { it.disconnect() } }
     }
 
     /**
@@ -3052,7 +3052,7 @@ internal class RealHerdrSshClient(
             put("Compression", "none")
         }
         session.setConfig(props)
-        runCatching {
+        val _ = runCatching {
             session.setServerAliveInterval(SERVER_ALIVE_INTERVAL_MS)
             session.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
         }
@@ -3457,7 +3457,7 @@ internal class RealHerdrSshClient(
         return try {
             stdout.readBytes().toString(Charsets.UTF_8)
         } finally {
-            runCatching { channel.disconnect() }
+            val _ = runCatching { channel.disconnect() }
         }
     }
 

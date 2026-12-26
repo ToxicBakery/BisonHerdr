@@ -273,7 +273,7 @@ class MainActivity : FragmentActivity(), DIAware {
             ContextCompat.startForegroundService(this, serviceIntent)
         }.onFailure { error ->
             log.w(error) { "Could not start BisonSessionService in foreground; starting standard service" }
-            runCatching {
+            val _ = runCatching {
                 startService(Intent(this, BisonSessionService::class.java))
             }
         }

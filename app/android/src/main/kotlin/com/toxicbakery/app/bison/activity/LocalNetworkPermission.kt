@@ -202,7 +202,7 @@ internal class LocalNetworkPermissionRequester(
 
     private fun openAppSettings() {
         val packageUri = Uri.fromParts("package", activity.packageName, null)
-        runCatching { activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)) }
+        val _ = runCatching { activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)) }
     }
 }
 

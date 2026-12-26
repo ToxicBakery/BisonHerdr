@@ -495,7 +495,7 @@ class BisonSessionService : Service(), DIAware {
         val replacesAlert = !agentAlerts.has(alertId) || agentAlerts.isCurrent(alertId, work.sequence)
         if (replacesAlert) agentAlerts.remove(alertId)
         val id = if (replacesAlert) alertId else alertId xor FAILURE_NOTIFICATION_ID_BIT
-        runCatching {
+        val _ = runCatching {
             manager.notify(id, builder.build())
         }
     }
@@ -567,7 +567,7 @@ class BisonSessionService : Service(), DIAware {
     ) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val notification = buildForegroundNotification(connectedCount, transportSummary, activeAgentCount)
-        runCatching {
+        val _ = runCatching {
             manager.notify(FOREGROUND_NOTIFICATION_ID, notification)
         }
     }
@@ -692,7 +692,7 @@ class BisonSessionService : Service(), DIAware {
 
         // No suspension occurs from this check to the record, so the collector of old alerts sees the alert.
         if (semanticNotificationBus.statusNeedingUser(machineId, paneId) == null) return
-        runCatching {
+        val _ = runCatching {
             manager.notify(notificationId, builder.build())
         }
         agentAlerts.posted(notificationId, AgentAlertBook.Alert(machineId, paneId, sequence))
@@ -733,7 +733,7 @@ class BisonSessionService : Service(), DIAware {
         if (!networkCallbackRegistered) return
         val connectivityManager =
             getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        runCatching {
+        val _ = runCatching {
             connectivityManager.unregisterNetworkCallback(networkCallback)
             networkCallbackRegistered = false
         }
