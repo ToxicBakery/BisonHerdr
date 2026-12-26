@@ -4,12 +4,21 @@ import com.toxicbakery.app.bison.protocol.FrameData
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** The smallest font size of the terminal glyphs, in sp. */
 internal const val MIN_TERMINAL_FONT_SP: Float = 7f
 
 /** The largest font size of the terminal glyphs, in sp. */
 internal const val MAX_TERMINAL_FONT_SP: Float = 28f
+
+/** The smallest frame grid that the Herdr clients make (`RealHerdrSshClient` and the fake server). */
+internal const val MIN_TERMINAL_GRID_COLS: Int = 20
+internal const val MIN_TERMINAL_GRID_ROWS: Int = 8
+
+/** The largest frame grid that the Herdr clients make. */
+internal const val MAX_TERMINAL_GRID_COLS: Int = 300
+internal const val MAX_TERMINAL_GRID_ROWS: Int = 150
 
 /** Returns [fontSizeSp] in the range of the font sizes that the user can select. */
 internal fun coerceTerminalFontSizeSp(fontSizeSp: Float): Float =
@@ -112,6 +121,17 @@ internal data class TerminalGridFit(
 }
 
 /**
+ * The frame size that the canvas requests from the Herdr client. [terminalGridRequest] makes it.
+ * [cellWidthPx] and [cellHeightPx] are the size of one cell at the scale of the request.
+ */
+internal data class TerminalGridRequest(
+    val cols: Int,
+    val rows: Int,
+    val cellWidthPx: Int,
+    val cellHeightPx: Int,
+)
+
+/**
  * Returns the smallest scale of the glyphs for the selected font size [fontSizeSp]. At this scale, the font size is
  * [minFontSizeSp]. The result is a ratio of two sp values. Thus the font scale of the system does not change it.
  */
@@ -211,6 +231,49 @@ internal fun fitTerminalGrid(
         cursorCol = cursor?.x?.toInt(),
         cursorRow = cursor?.y?.toInt(),
         minFontSizeSp = minFontSizeSp,
+    )
+}
+
+/**
+ * Returns the frame size to request for a canvas of [canvasWidthPx] by [canvasHeightPx]. [cellWidthPx] and
+ * [cellHeightPx] are the size of one cell at the selected font size [fontSizeSp].
+ *
+ * The Herdr clients make a frame of [MIN_TERMINAL_GRID_COLS] by [MIN_TERMINAL_GRID_ROWS] cells or more. When the
+ * canvas is too small for that grid at the selected font size, the request uses the scale at which that grid fits,
+ * but not below the scale of [minFontSizeSp]. The request then fills the canvas with cells of that scale, and
+ * [fitTerminalGrid] gives the same scale for the frame of the request.
+ *
+ * Returns null when the canvas or the cell has no size, or when the canvas is smaller than one cell at the smallest
+ * scale. The canvas then sends no request.
+ */
+internal fun terminalGridRequest(
+    canvasWidthPx: Int,
+    canvasHeightPx: Int,
+    cellWidthPx: Int,
+    cellHeightPx: Int,
+    fontSizeSp: Float,
+    minFontSizeSp: Float = MIN_TERMINAL_FONT_SP,
+): TerminalGridRequest? {
+    if (canvasWidthPx <= 0 || canvasHeightPx <= 0 || cellWidthPx <= 0 || cellHeightPx <= 0) return null
+
+    val minScale = minTerminalScale(fontSizeSp, minFontSizeSp)
+    val minGridScale = min(
+        canvasWidthPx.toFloat() / (MIN_TERMINAL_GRID_COLS * cellWidthPx),
+        canvasHeightPx.toFloat() / (MIN_TERMINAL_GRID_ROWS * cellHeightPx),
+    )
+    val scale = minGridScale.coerceIn(minScale, 1f)
+    val scaledCellWidth = cellWidthPx * scale
+    val scaledCellHeight = cellHeightPx * scale
+
+    val cols = cellsThatFit(canvasWidthPx.toFloat(), scaledCellWidth)
+    val rows = cellsThatFit(canvasHeightPx.toFloat(), scaledCellHeight)
+    if (cols <= 0 || rows <= 0) return null
+
+    return TerminalGridRequest(
+        cols = cols.coerceIn(MIN_TERMINAL_GRID_COLS, MAX_TERMINAL_GRID_COLS),
+        rows = rows.coerceIn(MIN_TERMINAL_GRID_ROWS, MAX_TERMINAL_GRID_ROWS),
+        cellWidthPx = max(1, scaledCellWidth.roundToInt()),
+        cellHeightPx = max(1, scaledCellHeight.roundToInt()),
     )
 }
 
