@@ -3,19 +3,21 @@ package com.toxicbakery.app.bison.activity
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.ReportDrawn
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -25,6 +27,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.toxicbakery.app.bison.AppTheme
 import com.toxicbakery.app.bison.common.App
+import com.toxicbakery.app.bison.common.theme.LocalSystemBarThemeStack
+import com.toxicbakery.app.bison.common.theme.SystemBarThemeStack
 import com.toxicbakery.app.bison.debug.DebugServer
 import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.service.BisonSessionService
@@ -65,9 +69,25 @@ class MainActivity : FragmentActivity(), DIAware {
         lifecycleScope.launch { reconnectAfterLocalNetworkGrant(sshStateManager, sshRequestManager) }
     }
 
+    /** The themes in the composition. The default value is dark, because the window background is dark. */
+    private val systemBarThemeStack = SystemBarThemeStack(defaultIsDark = true)
+
+    /**
+     * Transparent system bars with icons for the visible theme. A dark theme gets light icons, and a light theme
+     * gets dark icons. The mode of the device has no effect, because the app draws its own theme behind the bars.
+     *
+     * `enableEdgeToEdge` keeps the styles of its first call and applies them again after each configuration
+     * change. Thus this one style reads the stack each time, and the activity has no style with a fixed value.
+     * Only an `auto` style can read a value, and `enableEdgeToEdge` turns on the contrast scrim of the navigation
+     * bar for an `auto` style. [applySystemBarStyle] turns the scrim off again.
+     */
+    private val systemBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) {
+        systemBarThemeStack.isDark
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
-        enableEdgeToEdge()
+        applySystemBarStyle()
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
@@ -77,24 +97,33 @@ class MainActivity : FragmentActivity(), DIAware {
         showNotificationRationale = savedInstanceState?.getBoolean(STATE_SHOW_NOTIFICATION_RATIONALE) ?: false
 
         setContent {
-            withDI(di) {
-                AppTheme {
-                    Box(Modifier.safeDrawingPadding()) {
+            // The icons of the system bars follow the theme of the visible screen. The configuration is a key,
+            // because `enableEdgeToEdge` applies its first styles again after each configuration change, and
+            // that turns on the contrast scrim of the navigation bar again.
+            val isDarkTheme = systemBarThemeStack.isDark
+            val configuration = LocalConfiguration.current
+            LaunchedEffect(isDarkTheme, configuration) { applySystemBarStyle() }
+
+            CompositionLocalProvider(LocalSystemBarThemeStack provides systemBarThemeStack) {
+                withDI(di) {
+                    AppTheme {
+                        // No insets padding here. Each screen draws its background on the full window and then
+                        // applies the window insets one time (ScreenInsets).
                         App(
                             onExitRequested = { finish() }
                         )
                         ReportDrawn()
+                        if (showNotificationRationale) {
+                            NotificationPermissionRationale(
+                                onContinue = {
+                                    showNotificationRationale = false
+                                    launchNotificationPermissionRequest()
+                                },
+                                onDismiss = { showNotificationRationale = false },
+                            )
+                        }
+                        localNetworkRequester.openDialog?.let { LocalNetworkPermissionDialog(it) }
                     }
-                    if (showNotificationRationale) {
-                        NotificationPermissionRationale(
-                            onContinue = {
-                                showNotificationRationale = false
-                                launchNotificationPermissionRequest()
-                            },
-                            onDismiss = { showNotificationRationale = false },
-                        )
-                    }
-                    localNetworkRequester.openDialog?.let { LocalNetworkPermissionDialog(it) }
                 }
             }
         }
@@ -184,6 +213,19 @@ class MainActivity : FragmentActivity(), DIAware {
         lifecycleScope.launch {
             sendSurfaceLeaseRequests(active = false, startedActivityCounter, sshStateManager, sshRequestManager)
         }
+    }
+
+    /**
+     * Draws the app from edge to edge, and gives the icons of the system bars the color for the visible theme
+     * ([systemBarStyle]). Call this function again after the visible theme changes and after a configuration
+     * change.
+     */
+    private fun applySystemBarStyle() {
+        enableEdgeToEdge(statusBarStyle = systemBarStyle, navigationBarStyle = systemBarStyle)
+        // With 3-button navigation, the system draws a scrim behind a transparent navigation bar when the
+        // contrast is enforced. The band then has a color that is different from the theme. The app draws its
+        // own theme behind the bar and sets the icon color for it, so the scrim is not necessary.
+        window.isNavigationBarContrastEnforced = false
     }
 
     private fun applyFakeServerIntent(intent: Intent?) {
