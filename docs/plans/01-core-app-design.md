@@ -913,16 +913,16 @@ class Application : android.app.Application(), DIAware {
 }
 ```
 
-In `MainActivity.kt`, `closestDI()` resolves the `Application`'s Kodein container, and `withDI(di)` exposes it to the Compose tree so any `@Composable` can use `rememberInstance()` and `rememberViewModel(arg = ...)`:
+In `MainActivity.kt`, `closestDI()` resolves the `Application`'s Kodein container, and `withDI(di)` exposes it to the Compose tree so any `@Composable` can use `rememberInstance()` and `rememberViewModel(arg = ...)`.
+
+The activity draws from edge to edge and applies no window insets. The root of each screen draws its background on the full window and then applies `ScreenInsets` (`WindowInsets.safeDrawing`) one time. A child adds no `imePadding()`:
 
 ```kotlin
 // Inside MainActivity.onCreate:
 setContent {
     withDI(di) {
         AppTheme {
-            Box(Modifier.safeDrawingPadding()) {
-                App(onExitRequested = { finish() })
-            }
+            App(onExitRequested = { finish() })
         }
     }
 }
