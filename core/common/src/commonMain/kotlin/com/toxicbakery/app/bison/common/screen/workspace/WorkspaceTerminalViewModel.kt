@@ -81,6 +81,21 @@ class WorkspaceTerminalViewModel(
             TerminalOverlay.AgentDrawer -> copy(isAgentDrawerOpen = false)
             null -> this
         }
+
+        /**
+         * Returns this state with [machineId] as the active machine. The selection and a composer target of one
+         * agent hold pane IDs of the machine that was active. Thus a change of the machine removes the selection
+         * and sets the composer target to its default. The composer text stays, so that the user does not lose it.
+         */
+        fun withActiveMachine(machineId: String): State = if (machineId == activeMachineId) {
+            this
+        } else {
+            copy(
+                activeMachineId = machineId,
+                selectionRange = null,
+                composerTarget = PromptTarget.FocusedPane,
+            )
+        }
     }
 
     sealed interface Event {
@@ -262,7 +277,7 @@ class WorkspaceTerminalViewModel(
         when (event) {
             is Event.SwitchMachine -> {
                 val targetId = event.targetMachineId
-                updateState { it.copy(activeMachineId = targetId, isTypingHudFaded = false) }
+                updateState { it.withActiveMachine(targetId).copy(isTypingHudFaded = false) }
                 // A machine that needs the user does not connect again on its own. The init block opens its
                 // connecting screen, and the user decides there.
                 val needsUser = targetId in sshStateManager.hostKeyPrompts.value ||
@@ -392,12 +407,7 @@ class WorkspaceTerminalViewModel(
 
             is Event.JumpToFederatedAgent -> {
                 val item = event.item
-                updateState {
-                    it.copy(
-                        activeMachineId = item.machineId,
-                        isAgentDrawerOpen = false,
-                    )
-                }
+                updateState { it.withActiveMachine(item.machineId).copy(isAgentDrawerOpen = false) }
                 viewModelScope.launch {
                     focusAgentPane(
                         machineId = item.machineId,

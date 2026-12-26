@@ -1,6 +1,7 @@
 package com.toxicbakery.app.bison.common.screen
 
 import com.toxicbakery.app.bison.common.screen.delegate.AgentActionDelegateImpl
+import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
 import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegateImpl
 import com.toxicbakery.app.bison.common.screen.workspace.TerminalOverlay
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel
@@ -8,6 +9,7 @@ import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewMo
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptTarget
 import com.toxicbakery.app.bison.common.terminal.TerminalSelectionRange
 import com.toxicbakery.app.bison.model.ActiveBackbone
+import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
@@ -21,6 +23,8 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
@@ -240,8 +244,107 @@ class WorkspaceTerminalViewModelTest {
         assertEquals(PromptTarget.BroadcastAllPanes, state.composerTarget)
     }
 
+    /** Gives [viewModel] a selection, the composer text "Not sent", and one agent of the first machine as target. */
+    private fun setMachineState(viewModel: WorkspaceTerminalViewModel) {
+        viewModel.onEvent(Event.SelectionChanged(SELECTION))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        viewModel.onEvent(Event.SelectComposerTarget(WORKBOX_AGENT))
+    }
+
+    /** Returns the next prompt request, or null when no prompt request comes in 1 s of test time. */
+    private suspend fun nextPromptRequest(): SshRequest.SubmitAgentPrompt? {
+        while (true) {
+            val request = nextRequest() ?: return null
+            if (request is SshRequest.SubmitAgentPrompt) return request
+        }
+    }
+
+    @Test
+    fun aSwitchToADifferentMachineRemovesTheSelectionAndTheComposerTargetAndKeepsTheText() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+
+        viewModel.onEvent(Event.SwitchMachine(GPU_RIG))
+
+        val state = viewModel.state.value
+        assertEquals(GPU_RIG, state.activeMachineId)
+        assertNull(state.selectionRange)
+        assertEquals(PromptTarget.FocusedPane, state.composerTarget)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun aSwitchToTheActiveMachineKeepsTheSelectionAndTheComposerTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+
+        viewModel.onEvent(Event.SwitchMachine(WORKBOX))
+
+        val state = viewModel.state.value
+        assertEquals(SELECTION, state.selectionRange)
+        assertEquals(WORKBOX_AGENT, state.composerTarget)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun aJumpToAnAgentOfADifferentMachineRemovesTheSelectionAndTheComposerTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+        viewModel.onEvent(Event.SetAgentDrawerOpen(true))
+
+        viewModel.onEvent(Event.JumpToFederatedAgent(agentItem(GPU_RIG)))
+
+        val state = viewModel.state.value
+        assertEquals(GPU_RIG, state.activeMachineId)
+        assertFalse(state.isAgentDrawerOpen)
+        assertNull(state.selectionRange)
+        assertEquals(PromptTarget.FocusedPane, state.composerTarget)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun aJumpToAnAgentOfTheActiveMachineKeepsTheSelectionAndTheComposerTarget() = testScope.runTest {
+        val viewModel = viewModel()
+        setMachineState(viewModel)
+        viewModel.onEvent(Event.SetAgentDrawerOpen(true))
+
+        viewModel.onEvent(Event.JumpToFederatedAgent(agentItem(WORKBOX)))
+
+        val state = viewModel.state.value
+        assertFalse(state.isAgentDrawerOpen)
+        assertEquals(SELECTION, state.selectionRange)
+        assertEquals(WORKBOX_AGENT, state.composerTarget)
+    }
+
+    @Test
+    fun aPromptAfterAMachineChangeDoesNotGoToThePaneOfTheFirstMachine() = testScope.runTest {
+        stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
+        stateManager.markMachineConnected(GPU_RIG, ActiveBackbone.SshEndpoint(rttMs = 10))
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SelectComposerTarget(WORKBOX_AGENT))
+        viewModel.onEvent(Event.SwitchMachine(GPU_RIG))
+        viewModel.onEvent(Event.UpdateComposerDraft("Run the tests"))
+
+        viewModel.onEvent(Event.SubmitComposerDraft)
+
+        val request = assertNotNull(nextPromptRequest())
+        assertEquals(GPU_RIG, request.machineId)
+        assertEquals(viewModel.focusedPaneId(), request.paneId)
+        assertNotEquals(WORKBOX_AGENT.paneId, request.paneId)
+        assertNull(request.agentName)
+        assertEquals("Run the tests", request.prompt)
+    }
+
+    private fun agentItem(machineId: String) = FederatedAgentItem(
+        machineId = machineId,
+        machineName = machineId,
+        agent = ClientShellAgent(paneId = "w2:p1", name = "gemini"),
+    )
+
     private companion object {
         const val WORKBOX = "workbox"
+        const val GPU_RIG = "gpu-rig"
+        val WORKBOX_AGENT = PromptTarget.SpecificAgent(paneId = "w7:p3", agentName = "claude")
         val SELECTION = TerminalSelectionRange(paneId = "w1:p1", startCol = 2, startRow = 3, endCol = 9, endRow = 3)
     }
 }
