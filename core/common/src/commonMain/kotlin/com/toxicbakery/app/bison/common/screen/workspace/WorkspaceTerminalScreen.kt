@@ -17,6 +17,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
@@ -41,6 +44,8 @@ import org.kodein.di.compose.viewmodel.rememberViewModel
  * Ergonomic Bottom Bar", and the setting is on by default.
  * The HUD sits above the canvas and the bottom bar sits below it, so they do not cover it. The canvas uses all of
  * the area between them. The design target is 96%+ of the screen for the canvas, and no code measures it.
+ *
+ * System Back closes the top overlay before it leaves the screen. See [TerminalOverlay] for the order.
  */
 @Composable
 fun WorkspaceTerminalScreen(
@@ -80,6 +85,14 @@ fun WorkspaceTerminalScreen(
             }
         }
     }
+
+    // System Back closes the top overlay first. With no open overlay, this handler is off, and the back handler of
+    // NavDisplay removes the screen. This handler is in the content of NavDisplay, so it gets the event first.
+    NavigationBackHandler(
+        state = rememberNavigationEventState(NavigationEventInfo.None),
+        isBackEnabled = state.topOverlay != null,
+        onBackCompleted = { viewModel.onEvent(WorkspaceTerminalViewModel.Event.DismissTopOverlay) },
+    )
 
     BisonTheme(palette = themePalette) {
         val palette = LocalBisonPalette.current
@@ -185,6 +198,7 @@ fun WorkspaceTerminalScreen(
                     fontSizeSp = fontSizeSp,
                     predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
                     keyboardTriggerCount = keyboardTriggerCount,
+                    selection = state.selectionRange,
                     onPaneFocus = { paneId ->
                         viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(paneId))
                     },
@@ -258,6 +272,9 @@ fun WorkspaceTerminalScreen(
                     focusedPaneAgent = focusedAgent,
                     availableAgents = activeSnapshot?.agents.orEmpty(),
                     queuedPromptCount = queuedPrompts.size,
+                    composerExpanded = state.isComposerExpanded,
+                    composerDraft = state.composerDraft,
+                    composerTarget = state.composerTarget,
                     hudOpacity = hudOpacity,
                     onSingleTapModifier = { modKey ->
                         viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
@@ -280,8 +297,17 @@ fun WorkspaceTerminalScreen(
                     onRejectFocusedAgent = {
                         viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
                     },
-                    onSubmitPrompt = { prompt, target ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitPrompt(prompt, target))
+                    onComposerExpandedChange = { expanded ->
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(expanded))
+                    },
+                    onComposerDraftChange = { text ->
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft(text))
+                    },
+                    onComposerTargetChange = { target ->
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectComposerTarget(target))
+                    },
+                    onSubmitComposerDraft = {
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
                     },
                 )
             }
