@@ -38,6 +38,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -115,6 +117,7 @@ fun PromptComposer(
     onClose: () -> Unit,
     onApproveFocusedAgent: () -> Unit,
     onRejectFocusedAgent: () -> Unit,
+    takesFocus: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
@@ -188,6 +191,7 @@ fun PromptComposer(
                     value = draft,
                     onValueChange = onDraftChange,
                     isDense = isInline,
+                    takesFocus = takesFocus,
                     modifier = Modifier.weight(1f),
                 )
                 if (isInline) {
@@ -358,15 +362,22 @@ private fun TargetChip(
  *
  * The view model holds the text ([value]). The text field has its own state, and this function keeps the two the
  * same: each change of the field goes to [onValueChange], and a change that the view model makes goes to the field.
+ *
+ * With [takesFocus], the field gets the focus when it opens.
  */
 @Composable
 private fun ComposerTextField(
     value: String,
     onValueChange: (String) -> Unit,
     isDense: Boolean,
+    takesFocus: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(takesFocus) {
+        if (takesFocus) focusRequester.requestFocus()
+    }
     val fieldState = rememberTextFieldState(initialText = value)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     // The last text that the field and the view model agreed on. A value that is different from it is a change
@@ -395,6 +406,7 @@ private fun ComposerTextField(
     BasicTextField(
         state = fieldState,
         modifier = modifier
+            .focusRequester(focusRequester)
             .onFocusChanged { isFocused = it.isFocused }
             .testTag("promptComposerTextField"),
         textStyle = textStyle,

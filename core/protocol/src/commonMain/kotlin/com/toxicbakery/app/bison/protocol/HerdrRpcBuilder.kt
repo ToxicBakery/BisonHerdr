@@ -52,6 +52,20 @@ object HerdrRpcBuilder {
         },
     )
 
+    /** Gives the workspace [workspaceId] the name [label]. Herdr also accepts a blank name, so check it first. */
+    fun workspaceRename(
+        workspaceId: String,
+        label: String,
+        requestId: String = "workspace_rename",
+    ): ClientShellEndpointRequest = buildRequest(
+        id = requestId,
+        method = "workspace.rename",
+        params = buildJsonObject {
+            put("workspace_id", workspaceId)
+            put("label", label)
+        },
+    )
+
     fun worktreeCreate(
         branch: String,
         workspaceId: String? = null,
@@ -95,6 +109,20 @@ object HerdrRpcBuilder {
         },
     )
 
+    /** Gives the tab [tabId] the name [label]. Herdr also accepts a blank name, so check it first. */
+    fun tabRename(
+        tabId: String,
+        label: String,
+        requestId: String = "tab_rename",
+    ): ClientShellEndpointRequest = buildRequest(
+        id = requestId,
+        method = "tab.rename",
+        params = buildJsonObject {
+            put("tab_id", tabId)
+            put("label", label)
+        },
+    )
+
     fun paneFocus(
         paneId: String,
         requestId: String = "pane_focus",
@@ -106,6 +134,10 @@ object HerdrRpcBuilder {
         },
     )
 
+    /**
+     * Splits [paneId], or the pane with the focus of the server when [paneId] is null. The parameter of Herdr is
+     * `target_pane_id`. Herdr ignores `pane_id` here, and then splits the pane with its own focus.
+     */
     fun paneSplit(
         paneId: String? = null,
         direction: String = "right",
@@ -116,7 +148,7 @@ object HerdrRpcBuilder {
         id = requestId,
         method = "pane.split",
         params = buildJsonObject {
-            paneId?.let { put("pane_id", it) }
+            paneId?.let { put("target_pane_id", it) }
             put("direction", direction)
             put("ratio", ratio)
             put("focus", focus)

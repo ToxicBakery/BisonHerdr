@@ -3,6 +3,7 @@ package com.toxicbakery.app.bison.common.screen
 import com.toxicbakery.app.bison.common.screen.delegate.AgentActionDelegateImpl
 import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
 import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegateImpl
+import com.toxicbakery.app.bison.common.screen.workspace.NameTarget
 import com.toxicbakery.app.bison.common.screen.workspace.TerminalOverlay
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel.Event
@@ -12,6 +13,8 @@ import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
+import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
+import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
@@ -435,6 +438,75 @@ class WorkspaceTerminalViewModelTest {
         // The bar shows again, so the card can open.
         viewModel.onEvent(Event.SetComposerExpanded(true))
         assertTrue(viewModel.state.value.isComposerExpanded)
+    }
+
+    /** Submits [name] in the name dialog of [target], and returns the request that the view model sends. */
+    private suspend fun submitName(target: NameTarget, name: String): ClientShellEndpointRequest? {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.OpenNameDialog(target))
+        assertEquals(target, viewModel.state.value.nameTarget)
+
+        viewModel.onEvent(Event.SubmitName(name))
+
+        assertNull(viewModel.state.value.nameTarget, "The dialog must close")
+        return (nextRequest() as? SshRequest.SendEndpointCommand)?.request
+    }
+
+    @Test
+    fun aNewGroupGetsTheNameOfTheUserOrTheAutomaticName() = testScope.runTest {
+        val target = NameTarget.NewGroup(automaticName = "space-3")
+
+        assertEquals(HerdrRpcBuilder.workspaceCreate(label = "build"), submitName(target, " build "))
+        assertEquals(HerdrRpcBuilder.workspaceCreate(label = "space-3"), submitName(target, "  "))
+    }
+
+    @Test
+    fun aNewTabGetsTheNameOfTheUserOrNoName() = testScope.runTest {
+        assertEquals(HerdrRpcBuilder.tabCreate(label = "logs"), submitName(NameTarget.NewTab, "logs"))
+        // Herdr then uses the number of the tab.
+        assertEquals(HerdrRpcBuilder.tabCreate(label = null), submitName(NameTarget.NewTab, ""))
+    }
+
+    @Test
+    fun aRenameSendsTheNewNameOfTheGroupOrTheTab() = testScope.runTest {
+        assertEquals(
+            HerdrRpcBuilder.workspaceRename(workspaceId = "w2", label = "build"),
+            submitName(NameTarget.Group(workspaceId = "w2", currentName = "space-2"), "build"),
+        )
+        assertEquals(
+            HerdrRpcBuilder.tabRename(tabId = "w2:t1", label = "logs"),
+            submitName(NameTarget.Tab(tabId = "w2:t1", currentName = "1"), "logs"),
+        )
+    }
+
+    @Test
+    fun aRenameWithTheSameNameSendsNothing() = testScope.runTest {
+        assertNull(submitName(NameTarget.Tab(tabId = "w2:t1", currentName = "logs"), " logs "))
+    }
+
+    @Test
+    fun aRenameWithABlankNameKeepsTheDialogOpenAndSendsNothing() = testScope.runTest {
+        val viewModel = viewModel()
+        val target = NameTarget.Group(workspaceId = "w2", currentName = "build")
+        viewModel.onEvent(Event.OpenNameDialog(target))
+
+        viewModel.onEvent(Event.SubmitName("  "))
+
+        assertEquals(target, viewModel.state.value.nameTarget)
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun aCancelOrADifferentMachineClosesTheNameDialogAndSendsNoName() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.OpenNameDialog(NameTarget.NewTab))
+        viewModel.onEvent(Event.DismissNameDialog)
+        assertNull(viewModel.state.value.nameTarget)
+        assertNull(nextRequest())
+
+        // The IDs in the target are of the old machine.
+        val state = viewModel.state.value.copy(nameTarget = NameTarget.Tab(tabId = "w2:t1", currentName = "1"))
+        assertNull(state.withActiveMachine(GPU_RIG).nameTarget)
     }
 
     private fun agentItem(machineId: String) = FederatedAgentItem(

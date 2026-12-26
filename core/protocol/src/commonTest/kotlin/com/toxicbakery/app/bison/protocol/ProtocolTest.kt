@@ -119,6 +119,58 @@ class ProtocolTest {
     }
 
     @Test
+    fun theVisibleLayoutOfAZoomedTabIsOnePaneWithTheAreaOfTheTab() {
+        // Herdr 0.9.5 keeps the split sizes of all panes in the layout of a zoomed tab.
+        val layout = PaneLayoutSnapshot(
+            workspaceId = "w1",
+            tabId = "w1:t1",
+            zoomed = true,
+            panes = listOf(
+                PaneLayoutPane("w1:p1", SurfaceRect(0u, 0u, 120u, 20u), focused = true),
+                PaneLayoutPane("w1:p5", SurfaceRect(0u, 20u, 120u, 20u), focused = false),
+            ),
+            splits = listOf(
+                PaneLayoutSplit(
+                    id = "split_0_root",
+                    direction = PaneSurfaceSplitDirection.Horizontal,
+                    ratio = 0.5f,
+                    rect = SurfaceRect(0u, 0u, 120u, 40u),
+                ),
+            ),
+        )
+        val area = SurfaceRect(0u, 0u, 120u, 40u)
+
+        val visible = layout.visibleLayout(zoomedPaneId = "w1:p5")
+        assertEquals(listOf(PaneLayoutPane("w1:p5", area, focused = false)), visible.panes)
+        assertTrue(visible.splits.isEmpty())
+
+        // A pane of a different tab cannot fill this tab, so the pane with the focus fills it.
+        assertEquals(listOf("w1:p1"), layout.visibleLayout(zoomedPaneId = "w2:p1").panes.map { it.paneId })
+        assertEquals(listOf(area), layout.visibleLayout(zoomedPaneId = null).panes.map { it.rect })
+
+        val notZoomed = layout.copy(zoomed = false)
+        assertEquals(notZoomed, notZoomed.visibleLayout(zoomedPaneId = "w1:p5"))
+        val empty = PaneLayoutSnapshot(zoomed = true)
+        assertEquals(empty, empty.visibleLayout(zoomedPaneId = "w1:p1"))
+    }
+
+    @Test
+    fun theNameRequestsAndTheSplitRequestUseTheParameterNamesOfHerdr() {
+        val renameWorkspace = HerdrRpcBuilder.workspaceRename(workspaceId = "w1", label = "build")
+        assertEquals("workspace.rename", renameWorkspace.method)
+        assertEquals("""{"workspace_id":"w1","label":"build"}""", renameWorkspace.paramsJson)
+
+        val renameTab = HerdrRpcBuilder.tabRename(tabId = "w1:t2", label = "logs")
+        assertEquals("tab.rename", renameTab.method)
+        assertEquals("""{"tab_id":"w1:t2","label":"logs"}""", renameTab.paramsJson)
+
+        // Herdr ignores `pane_id` in a split request, and then splits the pane with its own focus.
+        val split = HerdrRpcBuilder.paneSplit(paneId = "w1:p2", direction = "right")
+        assertTrue(split.paramsJson.contains(""""target_pane_id":"w1:p2"""))
+        assertFalse(split.paramsJson.contains(""""pane_id"""))
+    }
+
+    @Test
     fun surfaceDeltaAssemblerAppliesFullReuseScrollAndDeltaWithPresentationFence() {
         val assembler = SurfaceDeltaAssembler()
         assembler.onPresentationSync("workbox", 4u)

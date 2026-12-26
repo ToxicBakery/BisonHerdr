@@ -30,10 +30,12 @@ interface MachineViewModelDelegate {
 
     suspend fun focusWorkspace(machineId: String, workspaceId: String)
     suspend fun createWorkspace(machineId: String, label: String?, cwd: String? = null)
+    suspend fun renameWorkspace(machineId: String, workspaceId: String, label: String)
     suspend fun createWorktree(machineId: String, branch: String, workspaceId: String? = null)
 
     suspend fun focusTab(machineId: String, tabId: String)
     suspend fun createTab(machineId: String, workspaceId: String? = null, label: String? = null)
+    suspend fun renameTab(machineId: String, tabId: String, label: String)
     suspend fun closeTab(machineId: String, tabId: String)
 
     suspend fun focusPane(machineId: String, paneId: String)
@@ -121,6 +123,10 @@ class MachineViewModelDelegateImpl(
         sendEndpointCommand(machineId, HerdrRpcBuilder.workspaceCreate(label = label, cwd = cwd, focus = true))
     }
 
+    override suspend fun renameWorkspace(machineId: String, workspaceId: String, label: String) {
+        sendEndpointCommand(machineId, HerdrRpcBuilder.workspaceRename(workspaceId = workspaceId, label = label))
+    }
+
     override suspend fun createWorktree(machineId: String, branch: String, workspaceId: String?) {
         sendEndpointCommand(
             machineId,
@@ -137,6 +143,10 @@ class MachineViewModelDelegateImpl(
             machineId,
             HerdrRpcBuilder.tabCreate(workspaceId = workspaceId, label = label, focus = true),
         )
+    }
+
+    override suspend fun renameTab(machineId: String, tabId: String, label: String) {
+        sendEndpointCommand(machineId, HerdrRpcBuilder.tabRename(tabId = tabId, label = label))
     }
 
     override suspend fun closeTab(machineId: String, tabId: String) {

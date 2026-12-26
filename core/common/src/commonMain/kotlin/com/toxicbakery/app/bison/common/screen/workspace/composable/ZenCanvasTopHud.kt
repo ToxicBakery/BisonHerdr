@@ -3,6 +3,7 @@ package com.toxicbakery.app.bison.common.screen.workspace.composable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +67,7 @@ import com.toxicbakery.app.bison.resources.hud_switcher_tab_position
 import com.toxicbakery.app.bison.resources.hud_keyboard_description
 import com.toxicbakery.app.bison.resources.hud_pane_close
 import com.toxicbakery.app.bison.resources.hud_pane_zoom_toggle
+import com.toxicbakery.app.bison.resources.hud_rename_description
 import com.toxicbakery.app.bison.resources.hud_split_down
 import com.toxicbakery.app.bison.resources.hud_split_right
 import com.toxicbakery.app.bison.resources.hud_splits_pill_label
@@ -100,6 +102,9 @@ private val WideHostPillMaxWidth = 220.dp
  * The contract of each `Row`: the children with a fixed size get their size first, one child has a `weight` and
  * gets the width that stays, and no label wraps. The host pill and the switcher pill call [onOpenHostSheet]. The
  * caller shows the host sheet, because the sheet must stay open while the HUD is hidden.
+ *
+ * `+ Group` and `+ Tab` call [onNewWorkspace] and [onNewTab], and a long press on a workspace pill or a tab pill
+ * calls [onRenameWorkspace] or [onRenameTab]. The caller asks for the name.
  */
 @Composable
 fun ZenCanvasTopHud(
@@ -116,9 +121,11 @@ fun ZenCanvasTopHud(
     onOpenMachineFederation: () -> Unit,
     onOpenHostSheet: () -> Unit,
     onFocusWorkspace: (workspaceId: String) -> Unit,
-    onCreateWorkspace: (label: String) -> Unit,
+    onNewWorkspace: () -> Unit,
+    onRenameWorkspace: (workspace: ClientShellWorkspace) -> Unit,
     onFocusTab: (tabId: String) -> Unit,
-    onCreateTab: (label: String?) -> Unit,
+    onNewTab: () -> Unit,
+    onRenameTab: (tab: ClientShellTab) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
     onFocusPane: (paneId: String) -> Unit = {},
     onSplitRight: () -> Unit,
@@ -175,7 +182,8 @@ fun ZenCanvasTopHud(
                         workspaces = workspaces,
                         activeWorkspaceId = selection.activeWorkspace?.workspaceId,
                         onFocusWorkspace = onFocusWorkspace,
-                        onCreateWorkspace = onCreateWorkspace,
+                        onNewWorkspace = onNewWorkspace,
+                        onRenameWorkspace = onRenameWorkspace,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -201,7 +209,8 @@ fun ZenCanvasTopHud(
                 focusedPaneId = focusedPaneId,
                 shortPaneLabels = isCompact,
                 onFocusTab = onFocusTab,
-                onCreateTab = onCreateTab,
+                onNewTab = onNewTab,
+                onRenameTab = onRenameTab,
                 onCloseTab = onCloseTab,
                 onFocusPane = onFocusPane,
             )
@@ -211,12 +220,14 @@ fun ZenCanvasTopHud(
     }
 }
 
-/** A clickable pill of the HUD. */
+/** A clickable pill of the HUD. A long press calls [onLongClick], and [onLongClickLabel] tells a screen reader why. */
 @Composable
 private fun HudPillSurface(
     tag: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null,
     color: Color = LocalBisonPalette.current.terminalBg,
     corner: Dp = HudPillCorner,
     content: @Composable () -> Unit,
@@ -224,7 +235,11 @@ private fun HudPillSurface(
     Surface(
         modifier = modifier
             .clip(RoundedCornerShape(corner))
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onLongClickLabel = onLongClickLabel,
+                onLongClick = onLongClick,
+                onClick = onClick,
+            )
             .testTag(tag),
         shape = RoundedCornerShape(corner),
         color = color,
@@ -444,7 +459,8 @@ private fun WorkspacePills(
     workspaces: List<ClientShellWorkspace>,
     activeWorkspaceId: String?,
     onFocusWorkspace: (workspaceId: String) -> Unit,
-    onCreateWorkspace: (label: String) -> Unit,
+    onNewWorkspace: () -> Unit,
+    onRenameWorkspace: (workspace: ClientShellWorkspace) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
@@ -465,6 +481,8 @@ private fun WorkspacePills(
                 HudPillSurface(
                     tag = "hudWorkspacePill_${ws.workspaceId}",
                     onClick = { onFocusWorkspace(ws.workspaceId) },
+                    onLongClick = { onRenameWorkspace(ws) },
+                    onLongClickLabel = stringResource(Res.string.hud_rename_description, ws.label),
                     color = if (isFocused) palette.accent else palette.terminalBg,
                 ) {
                     Row(
@@ -505,7 +523,7 @@ private fun WorkspacePills(
         // Quick + Workspace button
         HudPillSurface(
             tag = "hudNewWorkspacePill",
-            onClick = { onCreateWorkspace("space-${workspaces.size + 1}") },
+            onClick = onNewWorkspace,
         ) {
             HudLabel(
                 text = "+ Group",
@@ -752,7 +770,8 @@ private fun TabAndPaneStrip(
     focusedPaneId: String?,
     shortPaneLabels: Boolean,
     onFocusTab: (tabId: String) -> Unit,
-    onCreateTab: (label: String?) -> Unit,
+    onNewTab: () -> Unit,
+    onRenameTab: (tab: ClientShellTab) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
     onFocusPane: (paneId: String) -> Unit,
 ) {
@@ -781,6 +800,7 @@ private fun TabAndPaneStrip(
                         isFocused = tab.tabId == selection.activeTab?.tabId,
                         canClose = workspaceTabs.size > 1,
                         onFocusTab = onFocusTab,
+                        onRenameTab = onRenameTab,
                         onCloseTab = onCloseTab,
                     )
                 }
@@ -789,7 +809,7 @@ private fun TabAndPaneStrip(
             // + Tab button
             HudPillSurface(
                 tag = "hudNewTabPill",
-                onClick = { onCreateTab(null) },
+                onClick = onNewTab,
                 color = palette.panelBg,
                 corner = HudStripPillCorner,
             ) {
@@ -847,12 +867,15 @@ private fun TabPill(
     isFocused: Boolean,
     canClose: Boolean,
     onFocusTab: (tabId: String) -> Unit,
+    onRenameTab: (tab: ClientShellTab) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
 ) {
     val palette = LocalBisonPalette.current
     HudPillSurface(
         tag = "hudTabPill_${tab.tabId}",
         onClick = { onFocusTab(tab.tabId) },
+        onLongClick = { onRenameTab(tab) },
+        onLongClickLabel = stringResource(Res.string.hud_rename_description, tab.label),
         color = if (isFocused) palette.accent.copy(alpha = 0.22f) else palette.panelBg,
         corner = HudStripPillCorner,
     ) {

@@ -31,8 +31,10 @@ import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
+import com.toxicbakery.app.bison.common.platform.hasHardwareKeyboard
 import com.toxicbakery.app.bison.common.screen.workspace.composable.AgentCommandCenterDrawer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.HostWorkspaceSheet
+import com.toxicbakery.app.bison.common.screen.workspace.composable.NameDialog
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptComposer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.SplitThumbBottomBar
 import com.toxicbakery.app.bison.common.screen.workspace.composable.ZenCanvasTopHud
@@ -119,6 +121,7 @@ fun WorkspaceTerminalScreen(
         val fontSizeSp = activeMachine?.fontSizeSp ?: appSettings.defaultFontSizeSp
         val hudOpacity = if (state.isTypingHudFaded && appSettings.autoFadeHudWhileTyping) 0.85f else 1f
         var keyboardTriggerCount by remember { mutableIntStateOf(0) }
+        val hasHardwareKeyboard = hasHardwareKeyboard()
         val surfaceFocusedPaneId = activeSurfaceFrame?.panes?.firstOrNull { it.focused }?.paneId
         val focusedAgent = remember(activeSnapshot, surfaceFocusedPaneId) {
             activeSnapshot?.let { snap ->
@@ -145,6 +148,9 @@ fun WorkspaceTerminalScreen(
         // The screen holds this state, and not the HUD: the sheet must stay open while the HUD is hidden. A text
         // field of the sheet opens the software keyboard, and the keyboard can hide the HUD.
         var showHostSheet by remember { mutableStateOf(false) }
+        val openNameDialog = { target: NameTarget ->
+            viewModel.onEvent(WorkspaceTerminalViewModel.Event.OpenNameDialog(target))
+        }
         // The height of the bottom bar. The composer card sits above the bar, and the inline composer covers it.
         var bottomBarHeightPx by remember { mutableIntStateOf(0) }
 
@@ -188,15 +194,17 @@ fun WorkspaceTerminalScreen(
                         onFocusWorkspace = { id ->
                             viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusWorkspace(id))
                         },
-                        onCreateWorkspace = { label ->
-                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateWorkspace(label))
+                        onNewWorkspace = {
+                            openNameDialog(
+                                NameTarget.NewGroup(automaticGroupName(activeSnapshot?.workspaces.orEmpty()))
+                            )
                         },
+                        onRenameWorkspace = { ws -> openNameDialog(NameTarget.Group(ws.workspaceId, ws.label)) },
                         onFocusTab = { id ->
                             viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusTab(id))
                         },
-                        onCreateTab = { label ->
-                            viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateTab(label))
-                        },
+                        onNewTab = { openNameDialog(NameTarget.NewTab) },
+                        onRenameTab = { tab -> openNameDialog(NameTarget.Tab(tab.tabId, tab.label)) },
                         onCloseTab = { id ->
                             viewModel.onEvent(WorkspaceTerminalViewModel.Event.CloseTab(id))
                         },
@@ -254,6 +262,8 @@ fun WorkspaceTerminalScreen(
                                 fontSizeSp = fontSizeSp,
                                 predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
                                 keyboardTriggerCount = keyboardTriggerCount,
+                                // The dialogs have their own window, so only the composer needs the focus here.
+                                holdsKeyboardFocus = hasHardwareKeyboard && !state.isComposerExpanded,
                                 selection = state.selectionRange,
                                 onPaneFocus = { paneId ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(paneId))
@@ -412,6 +422,7 @@ fun WorkspaceTerminalScreen(
                             onRejectFocusedAgent = {
                                 viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
                             },
+                            takesFocus = hasHardwareKeyboard,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .then(
@@ -430,6 +441,14 @@ fun WorkspaceTerminalScreen(
                     }
                 }
             }
+        }
+
+        state.nameTarget?.let { target ->
+            NameDialog(
+                target = target,
+                onSubmit = { name -> viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitName(name)) },
+                onDismiss = { viewModel.onEvent(WorkspaceTerminalViewModel.Event.DismissNameDialog) },
+            )
         }
 
         // The host sheet is a dialog. It is not in the HUD, so it stays open while the HUD is hidden.
@@ -457,6 +476,10 @@ fun WorkspaceTerminalScreen(
                     showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateWorkspace(label))
                 },
+                onRenameWorkspace = { ws ->
+                    showHostSheet = false
+                    openNameDialog(NameTarget.Group(ws.workspaceId, ws.label))
+                },
                 onCreateWorktree = { branch ->
                     showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateWorktree(branch))
@@ -465,9 +488,13 @@ fun WorkspaceTerminalScreen(
                     showHostSheet = false
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusTab(id))
                 },
-                onCreateTab = { label ->
+                onNewTab = {
                     showHostSheet = false
-                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.CreateTab(label))
+                    openNameDialog(NameTarget.NewTab)
+                },
+                onRenameTab = { tab ->
+                    showHostSheet = false
+                    openNameDialog(NameTarget.Tab(tab.tabId, tab.label))
                 },
                 onCloseTab = { id ->
                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.CloseTab(id))

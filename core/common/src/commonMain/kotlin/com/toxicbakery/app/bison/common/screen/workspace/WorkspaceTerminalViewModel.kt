@@ -66,6 +66,8 @@ class WorkspaceTerminalViewModel(
         val composerDraft: String = "",
         /** The destination of the next prompt from the composer. */
         val composerTarget: PromptTarget = PromptTarget.FocusedPane,
+        /** The group or the tab that the open name dialog names, or null while the dialog is closed. */
+        val nameTarget: NameTarget? = null,
     ) {
         /** The overlay that system Back closes, or null when no overlay is open. */
         val topOverlay: TerminalOverlay?
@@ -87,9 +89,10 @@ class WorkspaceTerminalViewModel(
         }
 
         /**
-         * Returns this state with [machineId] as the active machine. The selection and a composer target of one
-         * agent hold pane IDs of the machine that was active. Thus a change of the machine removes the selection
-         * and sets the composer target to its default. The composer text stays, so that the user does not lose it.
+         * Returns this state with [machineId] as the active machine. The selection, a composer target of one agent,
+         * and the name dialog hold IDs of the machine that was active. Thus a change of the machine removes the
+         * selection, sets the composer target to its default, and closes the name dialog. The composer text stays,
+         * so that the user does not lose it.
          */
         fun withActiveMachine(machineId: String): State = if (machineId == activeMachineId) {
             this
@@ -98,6 +101,7 @@ class WorkspaceTerminalViewModel(
                 activeMachineId = machineId,
                 selectionRange = null,
                 composerTarget = PromptTarget.FocusedPane,
+                nameTarget = null,
             )
         }
     }
@@ -138,6 +142,16 @@ class WorkspaceTerminalViewModel(
         data class FocusWorkspace(val workspaceId: String) : Event
         data class CreateWorkspace(val label: String, val cwd: String? = null) : Event
         data class CreateWorktree(val branch: String) : Event
+
+        /** Opens the name dialog for [target]. */
+        data class OpenNameDialog(val target: NameTarget) : Event
+
+        /**
+         * Makes or renames the target of the name dialog with [name], and closes the dialog. When the target does
+         * not accept [name], the dialog stays open. See [NameTarget.accepts].
+         */
+        data class SubmitName(val name: String) : Event
+        data object DismissNameDialog : Event
         data class FocusTab(val tabId: String) : Event
         data class CreateTab(val label: String? = null) : Event
         data class CloseTab(val tabId: String) : Event
@@ -457,6 +471,18 @@ class WorkspaceTerminalViewModel(
                 }
             }
 
+            is Event.OpenNameDialog -> {
+                updateState { it.copy(nameTarget = event.target) }
+            }
+
+            is Event.SubmitName -> {
+                handleSubmitName(event.name.trim())
+            }
+
+            Event.DismissNameDialog -> {
+                updateState { it.copy(nameTarget = null) }
+            }
+
             is Event.FocusTab -> {
                 val targetMachineId = state.value.activeMachineId
                 viewModelScope.launch {
@@ -567,6 +593,22 @@ class WorkspaceTerminalViewModel(
     fun acknowledgeReleaseUpdate() {
         viewModelScope.launch {
             appSettingsStore?.updateSettings(VersionCheck::acknowledgeRelease)
+        }
+    }
+
+    private fun handleSubmitName(name: String) {
+        val target = state.value.nameTarget?.takeIf { it.accepts(name) } ?: return
+        updateState { it.copy(nameTarget = null) }
+        val machineId = state.value.activeMachineId
+        when (target) {
+            is NameTarget.NewGroup -> onEvent(Event.CreateWorkspace(name.ifEmpty { target.automaticName }))
+            NameTarget.NewTab -> onEvent(Event.CreateTab(name.ifEmpty { null }))
+            is NameTarget.Group -> if (name != target.currentName) {
+                viewModelScope.launch { renameWorkspace(machineId, target.workspaceId, name) }
+            }
+            is NameTarget.Tab -> if (name != target.currentName) {
+                viewModelScope.launch { renameTab(machineId, target.tabId, name) }
+            }
         }
     }
 
