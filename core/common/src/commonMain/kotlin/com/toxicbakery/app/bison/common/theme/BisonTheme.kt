@@ -7,6 +7,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
@@ -126,6 +128,8 @@ fun BisonTheme(
     content: @Composable () -> Unit,
 ) {
     val colorScheme = remember(palette) { palette.toMaterialColorScheme() }
+    // This call comes before the content, so the entry of this theme is before the entries of the themes in it.
+    SystemBarThemeEntry(isDark = palette.isDark)
     CompositionLocalProvider(LocalBisonPalette provides palette) {
         MaterialTheme(
             colorScheme = colorScheme,
@@ -133,4 +137,19 @@ fun BisonTheme(
             content = content,
         )
     }
+}
+
+/**
+ * Keeps one entry in the [SystemBarThemeStack] of the window while this composable is in the composition. The
+ * entry gets the new value of [isDark] after each change, and it keeps its position in the stack.
+ */
+@Composable
+private fun SystemBarThemeEntry(isDark: Boolean) {
+    val stack = LocalSystemBarThemeStack.current ?: return
+    val entry = remember { SystemBarThemeStack.Entry(isDark) }
+    DisposableEffect(stack, entry) {
+        stack.add(entry)
+        onDispose { stack.remove(entry) }
+    }
+    SideEffect { entry.isDark = isDark }
 }
