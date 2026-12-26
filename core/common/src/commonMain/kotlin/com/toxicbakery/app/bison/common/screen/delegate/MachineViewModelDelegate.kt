@@ -59,15 +59,6 @@ interface MachineViewModelDelegate {
         cellWidthPx: Int = 18,
         cellHeightPx: Int = 36,
     )
-    suspend fun copySelection(
-        machineId: String,
-        paneId: String,
-        startRow: Int,
-        startCol: Int,
-        endRow: Int,
-        endCol: Int,
-        contentRevision: ULong? = null,
-    )
 }
 
 class MachineViewModelDelegateImpl(
@@ -220,28 +211,6 @@ class MachineViewModelDelegateImpl(
                 cellWidthPx = cellWidthPx,
                 cellHeightPx = cellHeightPx,
             )
-        )
-    }
-
-    override suspend fun copySelection(
-        machineId: String,
-        paneId: String,
-        startRow: Int,
-        startCol: Int,
-        endRow: Int,
-        endCol: Int,
-        contentRevision: ULong?,
-    ) {
-        sendEndpointCommand(
-            machineId,
-            HerdrRpcBuilder.paneSelectionRead(
-                paneId = paneId,
-                startRow = startRow,
-                startCol = startCol,
-                endRow = endRow,
-                endCol = endCol,
-                contentRevision = contentRevision,
-            ),
         )
     }
 

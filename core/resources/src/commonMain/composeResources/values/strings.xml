@@ -235,4 +235,11 @@
     <string name="hud_switcher_host_workspace">%1$s &#8226; %2$s</string>
     <string name="hud_switcher_tab_position">(%1$d/%2$d)</string>
     <string name="hud_sheet_panes_title">Panes (%1$d)</string>
+
+    <!-- Terminal text selection, copy, and paste -->
+    <string name="terminal_selection_copy">Copy</string>
+    <string name="terminal_selection_paste">Paste</string>
+    <string name="terminal_selection_all">Select all</string>
+    <string name="terminal_selection_close_description">Close the selection</string>
+    <string name="terminal_selection_clip_label">Terminal text</string>
 </resources>

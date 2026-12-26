@@ -37,6 +37,7 @@ import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptCompos
 import com.toxicbakery.app.bison.common.screen.workspace.composable.SplitThumbBottomBar
 import com.toxicbakery.app.bison.common.screen.workspace.composable.ZenCanvasTopHud
 import com.toxicbakery.app.bison.common.terminal.TerminalSurfaceCanvas
+import com.toxicbakery.app.bison.common.terminal.rememberSelectionFrame
 import com.toxicbakery.app.bison.common.theme.BisonTheme
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.common.version.VersionCheck
@@ -243,7 +244,13 @@ fun WorkspaceTerminalScreen(
                                 .fillMaxWidth(),
                         ) {
                             TerminalSurfaceCanvas(
-                                surfaceFrame = activeSurfaceFrame,
+                                surfaceFrame = rememberSelectionFrame(
+                                    liveFrame = activeSurfaceFrame,
+                                    selection = state.selectionRange,
+                                    onSelectionLost = {
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectionChanged(null))
+                                    },
+                                ),
                                 fontSizeSp = fontSizeSp,
                                 predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
                                 keyboardTriggerCount = keyboardTriggerCount,
@@ -278,8 +285,8 @@ fun WorkspaceTerminalScreen(
                                 onSelectionChanged = { selection ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectionChanged(selection))
                                 },
-                                onCopySelectionRequest = { selection ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.CopySelection(selection))
+                                onPasteText = { text, paneId ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PasteText(text, paneId))
                                 },
                                 onTextInput = { typedText ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.TypeText(typedText))

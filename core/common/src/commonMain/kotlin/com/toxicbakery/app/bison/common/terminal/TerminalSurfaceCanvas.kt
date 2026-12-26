@@ -51,14 +51,20 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
@@ -81,7 +87,6 @@ import androidx.compose.ui.unit.sp
 import com.toxicbakery.app.bison.common.theme.BisonThemePalette
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.protocol.AgentStatus
-import com.toxicbakery.app.bison.protocol.CellData
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.CursorShape
 import com.toxicbakery.app.bison.protocol.FrameData
@@ -93,18 +98,6 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-
-/**
- * Coordinates of a long-press text selection inside a terminal pane.
- */
-@Immutable
-data class TerminalSelectionRange(
-    val paneId: String,
-    val startCol: Int,
-    val startRow: Int,
-    val endCol: Int,
-    val endRow: Int,
-)
 
 /**
  * Hardware-Accelerated Compose Terminal Renderer ("Zen Canvas"). The app sets no frame rate: Compose draws a new frame
@@ -123,10 +116,15 @@ data class TerminalSelectionRange(
  * - Interactive `24.dp` BSP split handles (`PaneSurfaceFrame.splits`) with magnetic snapping
  *   (25% / 33% / 50% / 67% / 75%), live preview line, and double-tap 50% equalize
  * - Touch gestures: tap to focus, double-tap to toggle single-pane zoom, two-finger pinch font size,
- *   vertical inertial scrollback, and long-press text selection overlay.
+ *   vertical inertial scrollback, and long-press text selection. See [detectTerminalSelection].
+ * - Mouse and touchpad: a drag selects text, and the wheel or a two-finger swipe scrolls the pane below the pointer.
+ * - Copy and paste with [TerminalSelectionToolbar] and with the keys of [terminalClipboardShortcut].
  *
  * The caller holds the text selection. The canvas draws [selection] and reports each change with
- * [onSelectionChanged]. Thus the caller can remove the selection, for example on system Back.
+ * [onSelectionChanged]. Thus the caller can remove the selection, for example on system Back. During a selection, the
+ * caller must keep [surfaceFrame] the same. See [rememberSelectionFrame].
+ *
+ * [onPasteText] gets the text of a paste. Its pane ID is null when the paste is for the pane with the focus.
  */
 @Composable
 fun TerminalSurfaceCanvas(
@@ -142,7 +140,7 @@ fun TerminalSurfaceCanvas(
     onSurfaceResize: (cols: UShort, rows: UShort, cellWidthPx: Int, cellHeightPx: Int) -> Unit = { _, _, _, _ -> },
     onPaneScroll: (paneId: String, offsetFromBottom: Int) -> Unit = { _, _ -> },
     onSelectionChanged: (TerminalSelectionRange?) -> Unit = {},
-    onCopySelectionRequest: (TerminalSelectionRange) -> Unit = {},
+    onPasteText: (text: String, paneId: String?) -> Unit = { _, _ -> },
     onTextInput: (text: String) -> Unit = {},
     onSpecialKey: (keyCode: ClientKeyCode) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -204,10 +202,44 @@ fun TerminalSurfaceCanvas(
     val dragScroll = remember { PaneDragScroll() }
     val dragTarget = remember { PaneDragTarget() }
     var canvasSizePx by remember { mutableStateOf(IntSize.Zero) }
+    var isSelecting by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    val terminalClipboard = rememberTerminalClipboard(onPaste = onPasteText)
+
+    fun runClipboardAction(action: TerminalClipboardShortcut) {
+        when (action) {
+            TerminalClipboardShortcut.Copy -> if (selection != null && surfaceFrame != null) {
+                terminalClipboard.copy(surfaceFrame.selectedText(selection))
+            }
+
+            TerminalClipboardShortcut.Paste -> {
+                // The toolbar can be on a pane with no focus. As with a tap, the pane then gets the focus.
+                val pane = surfaceFrame?.panes?.firstOrNull { it.paneId == selection?.paneId }
+                if (pane != null && !pane.focused) onPaneFocus(pane.paneId)
+                terminalClipboard.paste(paneId = pane?.paneId)
+            }
+
+            TerminalClipboardShortcut.CloseSelection -> Unit
+        }
+        onSelectionChanged(null)
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            // The clipboard keys. This handler gets a key before the hidden text field does.
+            .onPreviewKeyEvent { keyEvent ->
+                val action = terminalClipboardShortcut(
+                    key = keyEvent.key,
+                    isCtrlPressed = keyEvent.isCtrlPressed,
+                    isShiftPressed = keyEvent.isShiftPressed,
+                    isAltPressed = keyEvent.isAltPressed,
+                    hasSelection = selection != null,
+                )
+                if (action != null && keyEvent.type == KeyEventType.KeyDown) runClipboardAction(action)
+                action != null
+            }
+            .terminalSelectionFocus(hasSelection = selection != null)
             .background(palette.terminalBg)
             .onSizeChanged { canvasSizePx = it }
             .clipToBounds()
@@ -322,6 +354,22 @@ fun TerminalSurfaceCanvas(
         val currentOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
         val currentOnPaneScroll by rememberUpdatedState(onPaneScroll)
         val currentOnSelectionChanged by rememberUpdatedState(onSelectionChanged)
+        val currentSelection by rememberUpdatedState(selection)
+        val selectionTarget = remember(haptics) {
+            object : TerminalSelectionTarget {
+                override val frame: PaneSurfaceFrame? get() = currentSurfaceFrame
+                override val fit: TerminalGridFit get() = currentGridFit
+                override val selection: TerminalSelectionRange? get() = currentSelection
+
+                override fun onSelectionChanged(selection: TerminalSelectionRange) = currentOnSelectionChanged(selection)
+
+                override fun onDraggingChanged(isDragging: Boolean) {
+                    isSelecting = isDragging
+                }
+
+                override fun onLongPress() = haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            }
+        }
         val currentOnTextInput by rememberUpdatedState(onTextInput)
         val currentOnSpecialKey by rememberUpdatedState(onSpecialKey)
 
@@ -440,7 +488,11 @@ fun TerminalSurfaceCanvas(
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onTap = { offset ->
-                            currentOnSelectionChanged(null)
+                            // During a selection, a tap only closes the selection. The keyboard stays as it is.
+                            if (currentSelection != null) {
+                                currentOnSelectionChanged(null)
+                                return@detectTapGestures
+                            }
                             val cell = currentGridFit.nearestCellAt(offset.x, offset.y)
                             val tappedPane = cell?.let { tapped ->
                                 currentSurfaceFrame?.panes?.firstOrNull { pane ->
@@ -464,35 +516,13 @@ fun TerminalSurfaceCanvas(
                                 currentOnPaneZoomToggle(tappedPane.paneId)
                             }
                         },
-                        onLongPress = { offset ->
-                            // A canvas that shows no cell has no cell to select.
-                            val cell = currentGridFit.nearestCellAt(offset.x, offset.y)
-                            val pane = cell?.let { pressed ->
-                                currentSurfaceFrame?.panes?.firstOrNull { it.rect.contains(pressed.col, pressed.row) }
-                                    ?: currentSurfaceFrame?.panes?.firstOrNull { it.focused }
-                            }
-                            if (cell != null && pane != null) {
-                                val startCol = max(pane.innerRect.x.toInt(), cell.col - 4)
-                                val endCol = min(
-                                    (pane.innerRect.x + pane.innerRect.width).toInt() - 1,
-                                    cell.col + 8,
-                                )
-                                currentOnSelectionChanged(
-                                    TerminalSelectionRange(
-                                        paneId = pane.paneId,
-                                        startCol = startCol,
-                                        startRow = cell.row,
-                                        endCol = max(startCol, endCol),
-                                        endRow = cell.row,
-                                    )
-                                )
-                            }
-                        },
                     )
                 }
                 .pointerInput(Unit) {
                     awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        // A drag with a mouse selects text, and a drag of a selection handle moves the handle.
+                        if (down.isConsumed || down.type == PointerType.Mouse) return@awaitEachGesture
                         dragScroll.start()
                         dragTarget.start()
                         var isPinching = false
@@ -502,6 +532,8 @@ fun TerminalSurfaceCanvas(
                         // PaneDragScroll adds the movement across frames and starts each gesture with no remainder.
                         do {
                             val event = awaitPointerEvent()
+                            // A long press started a selection. The drag now changes the selection.
+                            if (!isPinching && event.changes.any { it.isConsumed }) break
                             val pressedCount = event.changes.count { it.pressed }
                             if (pressedCount >= 2) {
                                 isPinching = true
@@ -519,6 +551,7 @@ fun TerminalSurfaceCanvas(
                                     cellHeightPx = currentGridFit.cellHeightPx,
                                     touchSlopPx = viewConfiguration.touchSlop,
                                 )
+                                if (step.consume) currentSelection?.let { currentOnSelectionChanged(null) }
                                 if (step.lineDelta != 0) {
                                     val centroid = event.calculateCentroid(useCurrent = true)
                                     // With no cell below the finger, the drag scrolls the focused pane.
@@ -547,6 +580,24 @@ fun TerminalSurfaceCanvas(
                         }
                     }
                 }
+                .pointerInput(Unit) {
+                    detectTerminalMouseScroll(
+                        cellHeightPx = { currentGridFit.cellHeightPx },
+                        onScroll = { position, lineDelta ->
+                            currentSelection?.let { currentOnSelectionChanged(null) }
+                            val cell = currentGridFit.nearestCellAt(position.x, position.y)
+                            dragTarget.step(
+                                lineDelta = lineDelta,
+                                panes = currentSurfaceFrame?.panes.orEmpty(),
+                                col = cell?.col ?: -1,
+                                row = cell?.row ?: -1,
+                            )?.let { request -> currentOnPaneScroll(request.paneId, request.offsetFromBottom) }
+                        },
+                        onScrollStart = { dragTarget.start() },
+                    )
+                }
+                // The last pointer input gets each event first. The selection must get it before the tap and the scroll.
+                .pointerInput(selectionTarget) { detectTerminalSelection(selectionTarget) }
         ) {
             drawRect(color = palette.terminalBg, size = size)
 
@@ -568,11 +619,11 @@ fun TerminalSurfaceCanvas(
                     )
 
                     if (selection != null) {
-                        drawSelectionHighlight(
-                            selection = selection,
+                        drawSelectionRows(
+                            rows = surfaceFrame.selectionRows(selection),
                             cellWidth = gridCellWidth,
                             cellHeight = gridCellHeight,
-                            palette = palette,
+                            color = palette.accent.copy(alpha = 0.38f),
                         )
                     }
 
@@ -613,6 +664,24 @@ fun TerminalSurfaceCanvas(
                             palette = palette,
                         )
                     }
+                }
+
+                val handles = selection?.let { range ->
+                    terminalSelectionHandles(
+                        range = range,
+                        fit = gridFit,
+                        canvasWidthPx = size.width,
+                        canvasHeightPx = size.height,
+                        radiusPx = TerminalSelectionHandleRadius.toPx(),
+                    )
+                }
+                if (handles != null) {
+                    drawSelectionHandles(
+                        handles = handles,
+                        radiusPx = TerminalSelectionHandleRadius.toPx(),
+                        color = palette.accent,
+                        ringColor = palette.terminalBg,
+                    )
                 }
 
                 val draggingSplit = activeDragSplit
@@ -804,54 +873,17 @@ fun TerminalSurfaceCanvas(
             }
         }
 
-        // Long-press selection action pill ("Copy Selection" / "Clear")
-        val currentSelection = selection
-        if (currentSelection != null) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 56.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = palette.panelBg.copy(alpha = 0.94f),
-                tonalElevation = 6.dp,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .border(1.dp, palette.accent.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Selection (${currentSelection.paneId})",
-                        style = baseTextStyle.copy(fontSize = 12.sp, color = palette.text),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = "Copy",
-                        style = baseTextStyle.copy(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.accent,
-                        ),
-                        modifier = Modifier.pointerInput(currentSelection) {
-                            detectTapGestures {
-                                onCopySelectionRequest(currentSelection)
-                                onSelectionChanged(null)
-                            }
-                        }
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = "✕",
-                        style = baseTextStyle.copy(fontSize = 12.sp, color = palette.red),
-                        modifier = Modifier.pointerInput(Unit) {
-                            detectTapGestures {
-                                onSelectionChanged(null)
-                            }
-                        }
-                    )
-                }
-            }
+        // The actions of the selection. They hide during a drag, so that they do not cover the text.
+        if (selection != null && surfaceFrame != null && !gridFit.isEmpty && !isSelecting) {
+            TerminalSelectionToolbar(
+                range = selection,
+                fit = gridFit,
+                canCopy = surfaceFrame.selectedText(selection).isNotEmpty(),
+                onCopy = { runClipboardAction(TerminalClipboardShortcut.Copy) },
+                onPaste = { runClipboardAction(TerminalClipboardShortcut.Paste) },
+                onSelectAll = { surfaceFrame.allTextOf(selection.paneId)?.let(onSelectionChanged) },
+                onClose = { runClipboardAction(TerminalClipboardShortcut.CloseSelection) },
+            )
         }
     }
 }
@@ -1335,28 +1367,6 @@ private fun DrawScope.drawCursor(
                 size = Size(w, cellHeight),
             )
         }
-    }
-}
-
-private fun DrawScope.drawSelectionHighlight(
-    selection: TerminalSelectionRange,
-    cellWidth: Float,
-    cellHeight: Float,
-    palette: BisonThemePalette,
-) {
-    val minRow = min(selection.startRow, selection.endRow)
-    val maxRow = max(selection.startRow, selection.endRow)
-    val minCol = min(selection.startCol, selection.endCol)
-    val maxCol = max(selection.startCol, selection.endCol)
-    for (r in minRow..maxRow) {
-        val left = minCol * cellWidth
-        val top = r * cellHeight
-        val width = (maxCol - minCol + 1) * cellWidth
-        drawRect(
-            color = palette.accent.copy(alpha = 0.28f),
-            topLeft = Offset(left, top),
-            size = Size(width, cellHeight),
-        )
     }
 }
 

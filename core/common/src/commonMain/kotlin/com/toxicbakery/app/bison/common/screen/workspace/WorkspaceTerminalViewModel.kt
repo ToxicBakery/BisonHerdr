@@ -55,6 +55,7 @@ class WorkspaceTerminalViewModel(
         val modifierKeyState: ModifierKeyState = ModifierKeyState(),
         val isAgentDrawerOpen: Boolean = false,
         val isTypingHudFaded: Boolean = false,
+        /** The selected text of the terminal. An input to a pane removes it, so that the terminal shows new output. */
         val selectionRange: TerminalSelectionRange? = null,
         /**
          * True while the expanded card of the prompt composer shows. The card is a part of the split-thumb bottom
@@ -154,7 +155,9 @@ class WorkspaceTerminalViewModel(
             val cellHeightPx: Int,
         ) : Event
         data class SelectionChanged(val selection: TerminalSelectionRange?) : Event
-        data class CopySelection(val selection: TerminalSelectionRange) : Event
+
+        /** Pastes [text] into the pane [paneId], or into the pane with the focus when [paneId] is null. */
+        data class PasteText(val text: String, val paneId: String? = null) : Event
         data object AcknowledgeReleaseUpdate : Event
     }
 
@@ -551,23 +554,8 @@ class WorkspaceTerminalViewModel(
                 updateState { it.copy(selectionRange = event.selection) }
             }
 
-            is Event.CopySelection -> {
-                val targetMachineId = state.value.activeMachineId
-                val sel = event.selection
-                val rev = activeSurfaceFrame.value?.panes
-                    ?.firstOrNull { it.paneId == sel.paneId }
-                    ?.contentRevision
-                viewModelScope.launch {
-                    copySelection(
-                        machineId = targetMachineId,
-                        paneId = sel.paneId,
-                        startRow = sel.startRow,
-                        startCol = sel.startCol,
-                        endRow = sel.endRow,
-                        endCol = sel.endCol,
-                        contentRevision = rev,
-                    )
-                }
+            is Event.PasteText -> {
+                handlePasteText(event.text, event.paneId ?: focusedPaneId())
             }
 
             Event.AcknowledgeReleaseUpdate -> {
@@ -591,6 +579,7 @@ class WorkspaceTerminalViewModel(
         updateState {
             it.copy(
                 modifierKeyState = mods.consumeOneShot(),
+                selectionRange = null,
                 isTypingHudFaded = appSettings.value.autoFadeHudWhileTyping,
             )
         }
@@ -652,7 +641,7 @@ class WorkspaceTerminalViewModel(
         val targetMachineId = currentState.activeMachineId
         val paneId = focusedPaneId()
         val mods = currentState.modifierKeyState
-        updateState { it.copy(modifierKeyState = mods.consumeOneShot()) }
+        updateState { it.copy(modifierKeyState = mods.consumeOneShot(), selectionRange = null) }
         viewModelScope.launch {
             sendKeyEvent(
                 targetMachineId,
@@ -672,7 +661,7 @@ class WorkspaceTerminalViewModel(
         val targetMachineId = currentState.activeMachineId
         val paneId = focusedPaneId()
         val mods = currentState.modifierKeyState
-        updateState { it.copy(modifierKeyState = mods.consumeOneShot()) }
+        updateState { it.copy(modifierKeyState = mods.consumeOneShot(), selectionRange = null) }
         viewModelScope.launch {
             sendKeyEvent(
                 targetMachineId,
@@ -696,6 +685,7 @@ class WorkspaceTerminalViewModel(
         updateState {
             it.copy(
                 modifierKeyState = mods.consumeOneShot(),
+                selectionRange = null,
                 isTypingHudFaded = appSettings.value.autoFadeHudWhileTyping,
             )
         }
@@ -717,6 +707,16 @@ class WorkspaceTerminalViewModel(
             } else {
                 sendLiteralText(targetMachineId, paneId, text)
             }
+        }
+    }
+
+    /** The active modifier keys stay for the next key: they have no function in a paste. */
+    private fun handlePasteText(text: String, paneId: String) {
+        if (text.isEmpty()) return
+        val targetMachineId = state.value.activeMachineId
+        updateState { it.copy(selectionRange = null) }
+        viewModelScope.launch {
+            pasteText(targetMachineId, paneId, text)
         }
     }
 
