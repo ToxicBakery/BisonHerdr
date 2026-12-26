@@ -185,6 +185,7 @@ fun WorkspaceTerminalScreen(
                     fontSizeSp = fontSizeSp,
                     predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
                     keyboardTriggerCount = keyboardTriggerCount,
+                    selection = state.selectionRange,
                     onPaneFocus = { paneId ->
                         viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(paneId))
                     },
