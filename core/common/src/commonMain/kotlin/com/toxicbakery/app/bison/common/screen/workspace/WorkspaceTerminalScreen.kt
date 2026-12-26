@@ -295,6 +295,7 @@ fun WorkspaceTerminalScreen(
                                 Box(modifier = Modifier.align(Alignment.CenterEnd)) {
                                     AgentCommandCenterDrawer(
                                         agents = federatedAgents,
+                                        fillsWidth = layoutSpec.isCompactWidth,
                                         onApproveAgent = { item ->
                                             viewModel.onEvent(
                                                 WorkspaceTerminalViewModel.Event.ApproveFederatedAgent(item)

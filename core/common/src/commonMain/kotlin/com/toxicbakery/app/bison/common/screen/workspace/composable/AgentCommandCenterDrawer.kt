@@ -5,13 +5,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
@@ -45,6 +47,12 @@ import com.toxicbakery.app.bison.resources.agent_drawer_title
 import com.toxicbakery.app.bison.resources.common_close
 import org.jetbrains.compose.resources.stringResource
 
+/** The maximum width of the drawer on a wide screen, with its padding. */
+private val DrawerMaxWidth = 388.dp
+
+/** The content padding of the Approve and Reject buttons. It leaves the width for the full label. */
+private val CardButtonPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+
 /**
  * Slide-Over Floating Agent Command Center Drawer on the right edge of the Zen Canvas.
  *
@@ -52,10 +60,15 @@ import org.jetbrains.compose.resources.stringResource
  * priority (`Blocked` -> `Done` -> `Working` -> `Idle`), shows live bottom-buffer snippets
  * (`agent.read` with `source = "visible"`), and provides one-tap `[ ✓ Approve ]`, `[ ✕ Reject ]`,
  * and `[ Jump to Pane ]` actions.
+ *
+ * The drawer has no fixed width. With [fillsWidth], it uses the full width of the terminal area. If not, it uses
+ * the width of the terminal area up to [DrawerMaxWidth]. It uses the full height of the terminal area, and the
+ * list of agents scrolls.
  */
 @Composable
 fun AgentCommandCenterDrawer(
     agents: List<FederatedAgentItem>,
+    fillsWidth: Boolean,
     onApproveAgent: (FederatedAgentItem) -> Unit,
     onRejectAgent: (FederatedAgentItem) -> Unit,
     onJumpToAgentPane: (FederatedAgentItem) -> Unit,
@@ -81,9 +94,10 @@ fun AgentCommandCenterDrawer(
 
     Surface(
         modifier = modifier
-            .width(380.dp)
+            .then(if (fillsWidth) Modifier else Modifier.widthIn(max = DrawerMaxWidth))
+            .fillMaxWidth()
             .fillMaxHeight()
-            .padding(top = 56.dp, bottom = 72.dp, end = 12.dp)
+            .padding(8.dp)
             .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
             .testTag("agentCommandCenterDrawer"),
         shape = RoundedCornerShape(20.dp),
@@ -95,9 +109,10 @@ fun AgentCommandCenterDrawer(
                 .fillMaxHeight()
                 .padding(16.dp),
         ) {
+            // The title has the weight, so the Close button keeps its width.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -105,9 +120,17 @@ fun AgentCommandCenterDrawer(
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.text,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = onCloseDrawer) {
-                    Text("✕ " + stringResource(Res.string.common_close), color = palette.text)
+                    Text(
+                        text = "✕ " + stringResource(Res.string.common_close),
+                        color = palette.text,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -186,9 +209,10 @@ private fun AgentCommandCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // The title has the weight, so the status keeps its width and stays on one line.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -196,11 +220,14 @@ private fun AgentCommandCard(
                     style = MaterialTheme.typography.labelLarge,
                     color = palette.text,
                     fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
                 )
                 Text(
                     text = status.wireName.uppercase(),
                     style = MaterialTheme.typography.labelMedium,
                     color = statusColor,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
 
@@ -226,12 +253,13 @@ private fun AgentCommandCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (status == AgentStatus.Blocked) {
+            // Approve and Reject share one row, and each label stays on one line. Jump to Pane has its own row.
+            if (status == AgentStatus.Blocked) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Button(
                         onClick = onApprove,
                         modifier = Modifier
@@ -241,23 +269,46 @@ private fun AgentCommandCard(
                             containerColor = palette.green,
                             contentColor = palette.terminalBg,
                         ),
+                        contentPadding = CardButtonPadding,
                     ) {
-                        Text("✓ " + stringResource(Res.string.agent_action_approve), fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "✓ " + stringResource(Res.string.agent_action_approve),
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                     OutlinedButton(
                         onClick = onReject,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("agentReject_${item.machineId}_${item.agent.paneId}"),
+                        contentPadding = CardButtonPadding,
                     ) {
-                        Text("✕ " + stringResource(Res.string.agent_action_reject), color = palette.red)
+                        Text(
+                            text = "✕ " + stringResource(Res.string.agent_action_reject),
+                            color = palette.red,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 TextButton(
                     onClick = onJump,
                     modifier = Modifier.testTag("agentJump_${item.machineId}_${item.agent.paneId}"),
                 ) {
-                    Text(stringResource(Res.string.agent_action_jump_to_pane) + " ›", color = palette.accent)
+                    Text(
+                        text = stringResource(Res.string.agent_action_jump_to_pane) + " ›",
+                        color = palette.accent,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
