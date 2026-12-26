@@ -97,7 +97,17 @@ class FakeHerdrServer(
     /** The demo texts of the panes of the seeded `workbox` machine. */
     private enum class DemoScript { Claude, SshSession, Gemini }
 
+    /** The first state of a simulated machine: its snapshot, its pane trees, and its demo texts. */
+    private data class MachineSeed(
+        val snapshot: ClientShellSnapshot,
+        val layouts: Map<String, FakeLayoutNode> = emptyMap(),
+        val paneScripts: Map<String, DemoScript> = emptyMap(),
+    )
+
     private val machineStates = mutableMapOf<String, SimulatedMachineState>()
+
+    /** The first state of each machine, by machine id. See [restoreFirstStateIfEmpty]. */
+    private val machineSeeds = mutableMapOf<String, MachineSeed>()
 
     /** The ids of the machines that this server made. The seeded demo machines are always in the set. */
     @Volatile
@@ -417,33 +427,35 @@ class FakeHerdrServer(
             fallbackReason = null,
         )
 
-        machineStates[WORKBOX_ID] = SimulatedMachineState(
+        machineStates[WORKBOX_ID] = newMachineState(
             machine = workboxMachine,
             backbone = workboxBackbone,
-            layouts = mutableMapOf(
-                "w1:t1" to FakeLayoutNode.Split(
-                    direction = PaneSurfaceSplitDirection.Vertical,
-                    ratio = 0.56f,
-                    first = FakeLayoutNode.Leaf("w1:p1"),
-                    second = FakeLayoutNode.Split(
-                        direction = PaneSurfaceSplitDirection.Horizontal,
-                        ratio = 0.52f,
-                        first = FakeLayoutNode.Leaf("w1:p2"),
-                        second = FakeLayoutNode.Leaf("w1:p3"),
+            seed = MachineSeed(
+                snapshot = workboxSnapshot,
+                layouts = mapOf(
+                    "w1:t1" to FakeLayoutNode.Split(
+                        direction = PaneSurfaceSplitDirection.Vertical,
+                        ratio = 0.56f,
+                        first = FakeLayoutNode.Leaf("w1:p1"),
+                        second = FakeLayoutNode.Split(
+                            direction = PaneSurfaceSplitDirection.Horizontal,
+                            ratio = 0.52f,
+                            first = FakeLayoutNode.Leaf("w1:p2"),
+                            second = FakeLayoutNode.Leaf("w1:p3"),
+                        ),
                     ),
                 ),
+                paneScripts = mapOf(
+                    "w1:p1" to DemoScript.Claude,
+                    "w1:p2" to DemoScript.SshSession,
+                    "w1:p3" to DemoScript.Gemini,
+                ),
             ),
-            paneScripts = mutableMapOf(
-                "w1:p1" to DemoScript.Claude,
-                "w1:p2" to DemoScript.SshSession,
-                "w1:p3" to DemoScript.Gemini,
-            ),
-            snapshot = workboxSnapshot,
         )
-        machineStates[GPU_RIG_ID] = SimulatedMachineState(
+        machineStates[GPU_RIG_ID] = newMachineState(
             machine = gpuRigMachine,
             backbone = gpuRigBackbone,
-            snapshot = gpuRigSnapshot,
+            seed = MachineSeed(snapshot = gpuRigSnapshot),
         )
 
         publishMachineState(WORKBOX_ID, markConnected = true)
@@ -490,7 +502,8 @@ class FakeHerdrServer(
 
     override suspend fun handleConnect(machineId: String): Boolean {
         if (!enabled) return false
-        val state = machineStates[machineId] ?: createAdHocMachineState(machineId)
+        val state = machineStates[machineId]?.also { restoreFirstStateIfEmpty(machineId, it) }
+            ?: createAdHocMachineState(machineId)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.AuthenticatingSsh)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.BootstrappingMoshOrBridge)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.VerifyingUdpOrHello)
@@ -1375,17 +1388,55 @@ class FakeHerdrServer(
             username = "ian",
         ).also { fakeMachineIds = fakeMachineIds + machineId }
         val backbone = ActiveBackbone.SshEndpoint(rttMs = 14)
-        // An ad hoc machine starts as a copy of the `workbox` machine: its snapshot, its pane trees, and its demo texts.
-        val workbox = machineStates[WORKBOX_ID]
-        val snapshot = workbox?.snapshot?.copy(bootId = "boot-$machineId")
-            ?: ClientShellSnapshot(bootId = "boot-$machineId", revision = 1u)
+        // An ad hoc machine starts as a copy of the first state of the `workbox` machine: its snapshot, its pane
+        // trees, and its demo texts. A change of `workbox`, for example a pane close, has no effect on the copy.
+        val workboxSeed = machineSeeds[WORKBOX_ID]
+        val seed = workboxSeed?.copy(snapshot = workboxSeed.snapshot.copy(bootId = "boot-$machineId"))
+            ?: MachineSeed(snapshot = ClientShellSnapshot(bootId = "boot-$machineId", revision = 1u))
+        return newMachineState(machine, backbone, seed).also { machineStates[machineId] = it }
+    }
+
+    /** Makes the state of a machine from its [seed], and keeps the [seed] for [restoreFirstStateIfEmpty]. */
+    private fun newMachineState(
+        machine: HostMachine,
+        backbone: ActiveBackbone,
+        seed: MachineSeed,
+    ): SimulatedMachineState {
+        machineSeeds[machine.id] = seed
         return SimulatedMachineState(
             machine = machine,
             backbone = backbone,
-            layouts = workbox?.layouts.orEmpty().toMutableMap(),
-            paneScripts = workbox?.paneScripts.orEmpty().toMutableMap(),
-            snapshot = snapshot,
-        ).also { machineStates[machineId] = it }
+            layouts = seed.layouts.toMutableMap(),
+            paneScripts = seed.paneScripts.toMutableMap(),
+            snapshot = seed.snapshot,
+        )
+    }
+
+    /**
+     * Gives a machine its first state again when its snapshot has no workspace. Each new connection calls it.
+     *
+     * The close of the last workspace gives a snapshot with no workspace. `tab.create` and `pane.split` then have
+     * no target. The repository has no evidence for the behavior of an upstream Herdr server that has no workspace.
+     * Thus the simulated server uses the most plain rule: a new connection to a machine that has no workspace
+     * finds the first workspaces, tabs, panes, and agents of that machine, as after a new start of its server.
+     * The revision continues to increase. A machine that has a workspace does not change.
+     */
+    private fun restoreFirstStateIfEmpty(machineId: String, state: SimulatedMachineState) {
+        if (state.snapshot.workspaces.isNotEmpty()) return
+        val seed = machineSeeds[machineId] ?: return
+        state.snapshot = seed.snapshot.copy(revision = state.snapshot.revision + 1u)
+        state.layouts.clear()
+        state.layouts.putAll(seed.layouts)
+        state.paneScripts.clear()
+        state.paneScripts.putAll(seed.paneScripts)
+        state.paneInputs.clear()
+        state.paneExtraLines.clear()
+        state.closedIdNumbers.clear()
+        state.claudeApprovalNote = null
+        semanticNotificationBus.setAgentsNeedingUser(
+            machineId = machineId,
+            statuses = seed.snapshot.agents.associate { it.paneId to it.agentStatus },
+        )
     }
 
     private fun publishMachineState(machineId: String, markConnected: Boolean) {

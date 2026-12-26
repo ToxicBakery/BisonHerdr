@@ -680,6 +680,90 @@ class FakeHerdrServerTest {
         assertEquals(300, large.cols.toInt())
         assertEquals(150, large.rows.toInt())
     }
+
+    @Test
+    fun newConnectionGivesAMachineWithNoWorkspaceItsFirstStateAgain() = runTest {
+        val fixture = FakeServerFixture()
+        val gpuRig = FakeHerdrServer.GPU_RIG_ID
+        val firstSnapshot = fixture.snapshot(gpuRig)
+
+        // The gpu-rig machine has one workspace, one tab, and one pane. One pane close gives the empty state.
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""", gpuRig)
+        val empty = fixture.snapshot(gpuRig)
+        assertTrue(empty.workspaces.isEmpty())
+        assertTrue(empty.panes.isEmpty())
+        assertTrue(empty.agents.isEmpty())
+        assertEquals(listOf("w1:p1"), fixture.frame(gpuRig).panes.map { it.paneId })
+
+        // The empty state has no target for a new tab or a new split.
+        val tabReq = HerdrRpcBuilder.tabCreate(workspaceId = null, label = null)
+        assertEquals("workspace_not_found", fixture.errorCode(tabReq.method, tabReq.paramsJson, gpuRig))
+        val splitReq = HerdrRpcBuilder.paneSplit(paneId = null, direction = "right")
+        assertEquals("pane_not_found", fixture.errorCode(splitReq.method, splitReq.paramsJson, gpuRig))
+
+        // A new connection finds the first workspace, tab, pane, and agent of the machine.
+        assertTrue(fixture.server.handleConnect(gpuRig))
+        val restored = fixture.snapshot(gpuRig)
+        assertEquals(firstSnapshot.workspaces, restored.workspaces)
+        assertEquals(firstSnapshot.tabs, restored.tabs)
+        assertEquals(firstSnapshot.panes, restored.panes)
+        assertEquals(firstSnapshot.agents, restored.agents)
+        assertEquals("w1:p2", restored.focusedPaneId)
+        assertTrue(restored.revision > empty.revision)
+        val frame = fixture.frame(gpuRig)
+        assertEquals(listOf("w1:p2"), frame.panes.map { it.paneId })
+        assertEquals(restored.revision, frame.revision)
+
+        // A split has a target again.
+        assertEquals(
+            "w1:p3",
+            fixture.command(splitReq.method, splitReq.paramsJson, gpuRig)
+                .getValue("result").jsonObject
+                .getValue("pane_id").jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun newConnectionDoesNotChangeAMachineThatHasAWorkspace() = runTest {
+        val fixture = FakeServerFixture()
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
+        val before = fixture.snapshot()
+
+        assertTrue(fixture.server.handleConnect(FakeHerdrServer.WORKBOX_ID))
+
+        assertEquals(before, fixture.snapshot())
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p1", "w1:p3"), frame.panes.map { it.paneId })
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+    }
+
+    @Test
+    fun adHocMachineStartsWithTheFirstFrameOfWorkbox() = runTest {
+        val fixture = FakeServerFixture()
+        val firstFrame = fixture.frame()
+        // A change of workbox has no effect on a machine that connects later.
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+
+        assertTrue(fixture.server.handleConnect("demo-adhoc"))
+
+        val snapshot = fixture.snapshot("demo-adhoc")
+        assertEquals("boot-demo-adhoc", snapshot.bootId)
+        assertEquals(6, snapshot.panes.size)
+        val frame = fixture.frame("demo-adhoc")
+        assertEquals("boot-demo-adhoc", frame.bootId)
+        assertEquals(firstFrame.panes.map { it.paneId to it.rect }, frame.panes.map { it.paneId to it.rect })
+        assertEquals(firstFrame.splits, frame.splits)
+        assertEquals(firstFrame.frame.cursor, frame.frame.cursor)
+        // The panes have the demo texts of workbox, with the name of the new machine.
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.contains("Host: demo-adhoc") })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.startsWith("$ herdr api snapshot") })
+
+        // A close on the ad hoc machine has no effect on workbox.
+        fixture.command("pane.close", """{"pane_id":"w1:p3"}""", "demo-adhoc")
+        assertEquals(listOf("w1:p1", "w1:p2"), fixture.frame("demo-adhoc").panes.map { it.paneId })
+        assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
+    }
 }
 
 /** A simulated server with the seeded demo machines, and the buses that it writes to. */
@@ -702,15 +786,23 @@ private class FakeServerFixture {
     fun frame(machineId: String = FakeHerdrServer.WORKBOX_ID): PaneSurfaceFrame =
         assertNotNull(surfaceBus.surfaceFor(machineId))
 
-    /** Sends a command to the workbox machine and returns the answer. */
-    suspend fun command(method: String, paramsJson: String): JsonObject =
+    /** Sends a command to a machine and returns the answer. The default machine is workbox. */
+    suspend fun command(
+        method: String,
+        paramsJson: String,
+        machineId: String = FakeHerdrServer.WORKBOX_ID,
+    ): JsonObject =
         Json.parseToJsonElement(
-            assertNotNull(server.handleEndpointCommand(FakeHerdrServer.WORKBOX_ID, method, paramsJson)),
+            assertNotNull(server.handleEndpointCommand(machineId, method, paramsJson)),
         ).jsonObject
 
-    /** Sends a command to the workbox machine and returns the error code of the answer. */
-    suspend fun errorCode(method: String, paramsJson: String): String =
-        command(method, paramsJson)
+    /** Sends a command to a machine and returns the error code of the answer. The default machine is workbox. */
+    suspend fun errorCode(
+        method: String,
+        paramsJson: String,
+        machineId: String = FakeHerdrServer.WORKBOX_ID,
+    ): String =
+        command(method, paramsJson, machineId)
             .getValue("error").jsonObject
             .getValue("code").jsonPrimitive.content
 }
