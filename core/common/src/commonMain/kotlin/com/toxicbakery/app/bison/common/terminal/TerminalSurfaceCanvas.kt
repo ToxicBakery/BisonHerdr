@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.toxicbakery.app.bison.common.platform.TerminalInputMethod
 import com.toxicbakery.app.bison.common.theme.BisonThemePalette
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.protocol.AgentStatus
@@ -340,114 +341,116 @@ fun TerminalSurfaceCanvas(
         val currentOnSpecialKey by rememberUpdatedState(onSpecialKey)
 
         // Hidden IME receiver so tapping the terminal or pressing keys types directly into the focused pane
-        BasicTextField(
-            state = imeState,
-            inputTransformation = {
-                val raw = asCharSequence().toString()
-                when {
-                    raw.isEmpty() -> {
-                        currentOnSpecialKey(ClientKeyCode.Backspace)
-                    }
-                    raw.startsWith(" ") && raw.length > 1 -> {
-                        val delta = raw.substring(1)
-                        if (delta == "\n" || delta == "\r") {
-                            currentOnSpecialKey(ClientKeyCode.Enter)
-                        } else {
-                            currentOnTextInput(delta)
+        TerminalInputMethod {
+            BasicTextField(
+                state = imeState,
+                inputTransformation = {
+                    val raw = asCharSequence().toString()
+                    when {
+                        raw.isEmpty() -> {
+                            currentOnSpecialKey(ClientKeyCode.Backspace)
+                        }
+                        raw.startsWith(" ") && raw.length > 1 -> {
+                            val delta = raw.substring(1)
+                            if (delta == "\n" || delta == "\r") {
+                                currentOnSpecialKey(ClientKeyCode.Enter)
+                            } else {
+                                currentOnTextInput(delta)
+                            }
+                        }
+                        raw != " " -> {
+                            if (raw == "\n" || raw == "\r") {
+                                currentOnSpecialKey(ClientKeyCode.Enter)
+                            } else {
+                                currentOnTextInput(raw)
+                            }
                         }
                     }
-                    raw != " " -> {
-                        if (raw == "\n" || raw == "\r") {
-                            currentOnSpecialKey(ClientKeyCode.Enter)
-                        } else {
-                            currentOnTextInput(raw)
-                        }
-                    }
-                }
-                replace(0, length, " ")
-                placeCursorAfterCharAt(0)
-            },
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.None,
-                autoCorrectEnabled = false,
-                keyboardType = KeyboardType.Ascii,
-                imeAction = ImeAction.Send,
-            ),
-            onKeyboardAction = {
-                currentOnSpecialKey(ClientKeyCode.Enter)
-            },
-            modifier = Modifier
-                .size(1.dp)
-                .alpha(0.01f)
-                .focusRequester(focusRequester)
-                .onFocusChanged { hasKeyboardFocus = it.isFocused }
-                .testTag("terminalImeInput")
-                .onPreviewKeyEvent { keyEvent ->
-                    if (keyEvent.type == KeyEventType.KeyDown) {
-                        when (keyEvent.key) {
-                            Key.Enter, Key.NumPadEnter -> {
-                                onSpecialKey(ClientKeyCode.Enter)
-                                true
-                            }
-                            Key.Backspace -> {
-                                onSpecialKey(ClientKeyCode.Backspace)
-                                true
-                            }
-                            Key.Delete -> {
-                                onSpecialKey(ClientKeyCode.Delete)
-                                true
-                            }
-                            Key.Insert -> {
-                                onSpecialKey(ClientKeyCode.Insert)
-                                true
-                            }
-                            Key.Tab -> {
-                                onSpecialKey(ClientKeyCode.Tab)
-                                true
-                            }
-                            Key.Escape -> {
-                                onSpecialKey(ClientKeyCode.Escape)
-                                true
-                            }
-                            Key.DirectionUp -> {
-                                onSpecialKey(ClientKeyCode.Up)
-                                true
-                            }
-                            Key.DirectionDown -> {
-                                onSpecialKey(ClientKeyCode.Down)
-                                true
-                            }
-                            Key.DirectionLeft -> {
-                                onSpecialKey(ClientKeyCode.Left)
-                                true
-                            }
-                            Key.DirectionRight -> {
-                                onSpecialKey(ClientKeyCode.Right)
-                                true
-                            }
-                            Key.MoveHome -> {
-                                onSpecialKey(ClientKeyCode.Home)
-                                true
-                            }
-                            Key.MoveEnd -> {
-                                onSpecialKey(ClientKeyCode.End)
-                                true
-                            }
-                            Key.PageUp -> {
-                                onSpecialKey(ClientKeyCode.PageUp)
-                                true
-                            }
-                            Key.PageDown -> {
-                                onSpecialKey(ClientKeyCode.PageDown)
-                                true
-                            }
-                            else -> false
-                        }
-                    } else {
-                        false
-                    }
+                    replace(0, length, " ")
+                    placeCursorAfterCharAt(0)
                 },
-        )
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.None,
+                    autoCorrectEnabled = false,
+                    keyboardType = KeyboardType.Ascii,
+                    imeAction = ImeAction.Send,
+                ),
+                onKeyboardAction = {
+                    currentOnSpecialKey(ClientKeyCode.Enter)
+                },
+                modifier = Modifier
+                    .size(1.dp)
+                    .alpha(0.01f)
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { hasKeyboardFocus = it.isFocused }
+                    .testTag("terminalImeInput")
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (keyEvent.type == KeyEventType.KeyDown) {
+                            when (keyEvent.key) {
+                                Key.Enter, Key.NumPadEnter -> {
+                                    onSpecialKey(ClientKeyCode.Enter)
+                                    true
+                                }
+                                Key.Backspace -> {
+                                    onSpecialKey(ClientKeyCode.Backspace)
+                                    true
+                                }
+                                Key.Delete -> {
+                                    onSpecialKey(ClientKeyCode.Delete)
+                                    true
+                                }
+                                Key.Insert -> {
+                                    onSpecialKey(ClientKeyCode.Insert)
+                                    true
+                                }
+                                Key.Tab -> {
+                                    onSpecialKey(ClientKeyCode.Tab)
+                                    true
+                                }
+                                Key.Escape -> {
+                                    onSpecialKey(ClientKeyCode.Escape)
+                                    true
+                                }
+                                Key.DirectionUp -> {
+                                    onSpecialKey(ClientKeyCode.Up)
+                                    true
+                                }
+                                Key.DirectionDown -> {
+                                    onSpecialKey(ClientKeyCode.Down)
+                                    true
+                                }
+                                Key.DirectionLeft -> {
+                                    onSpecialKey(ClientKeyCode.Left)
+                                    true
+                                }
+                                Key.DirectionRight -> {
+                                    onSpecialKey(ClientKeyCode.Right)
+                                    true
+                                }
+                                Key.MoveHome -> {
+                                    onSpecialKey(ClientKeyCode.Home)
+                                    true
+                                }
+                                Key.MoveEnd -> {
+                                    onSpecialKey(ClientKeyCode.End)
+                                    true
+                                }
+                                Key.PageUp -> {
+                                    onSpecialKey(ClientKeyCode.PageUp)
+                                    true
+                                }
+                                Key.PageDown -> {
+                                    onSpecialKey(ClientKeyCode.PageDown)
+                                    true
+                                }
+                                else -> false
+                            }
+                        } else {
+                            false
+                        }
+                    },
+            )
+        }
 
         Canvas(
             modifier = Modifier
