@@ -53,13 +53,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -246,7 +244,7 @@ fun TerminalSurfaceCanvas(
         modifier = modifier
             .fillMaxSize()
             // The clipboard keys. This handler gets a key before the hidden text field does.
-            .onPreviewKeyEvent { keyEvent ->
+            .onFirstKeyEvent { keyEvent ->
                 val action = terminalClipboardShortcut(
                     key = keyEvent.key,
                     isCtrlPressed = keyEvent.isCtrlPressed,
@@ -392,6 +390,7 @@ fun TerminalSurfaceCanvas(
             if (isKeyboardPaste(text)) onPasteText(terminalPasteText(text), null) else onTextInput(text)
         }
         val currentOnSpecialKey by rememberUpdatedState(onSpecialKey)
+        val hardwareKeyText = remember { HardwareKeyText() }
 
         // Hidden IME receiver so tapping the terminal or pressing keys types directly into the focused pane
         TerminalInputMethod {
@@ -437,71 +436,11 @@ fun TerminalSurfaceCanvas(
                     .focusRequester(focusRequester)
                     .onFocusChanged { hasKeyboardFocus = it.isFocused }
                     .testTag("terminalImeInput")
-                    .onPreviewKeyEvent { keyEvent ->
-                        if (keyEvent.type == KeyEventType.KeyDown) {
-                            when (keyEvent.key) {
-                                Key.Enter, Key.NumPadEnter -> {
-                                    onSpecialKey(ClientKeyCode.Enter)
-                                    true
-                                }
-                                Key.Backspace -> {
-                                    onSpecialKey(ClientKeyCode.Backspace)
-                                    true
-                                }
-                                Key.Delete -> {
-                                    onSpecialKey(ClientKeyCode.Delete)
-                                    true
-                                }
-                                Key.Insert -> {
-                                    onSpecialKey(ClientKeyCode.Insert)
-                                    true
-                                }
-                                Key.Tab -> {
-                                    onSpecialKey(ClientKeyCode.Tab)
-                                    true
-                                }
-                                Key.Escape -> {
-                                    onSpecialKey(ClientKeyCode.Escape)
-                                    true
-                                }
-                                Key.DirectionUp -> {
-                                    onSpecialKey(ClientKeyCode.Up)
-                                    true
-                                }
-                                Key.DirectionDown -> {
-                                    onSpecialKey(ClientKeyCode.Down)
-                                    true
-                                }
-                                Key.DirectionLeft -> {
-                                    onSpecialKey(ClientKeyCode.Left)
-                                    true
-                                }
-                                Key.DirectionRight -> {
-                                    onSpecialKey(ClientKeyCode.Right)
-                                    true
-                                }
-                                Key.MoveHome -> {
-                                    onSpecialKey(ClientKeyCode.Home)
-                                    true
-                                }
-                                Key.MoveEnd -> {
-                                    onSpecialKey(ClientKeyCode.End)
-                                    true
-                                }
-                                Key.PageUp -> {
-                                    onSpecialKey(ClientKeyCode.PageUp)
-                                    true
-                                }
-                                Key.PageDown -> {
-                                    onSpecialKey(ClientKeyCode.PageDown)
-                                    true
-                                }
-                                else -> false
-                            }
-                        } else {
-                            false
-                        }
-                    },
+                    .terminalHardwareKeys(
+                        keyText = hardwareKeyText,
+                        onTextInput = { currentOnTextInput(it) },
+                        onSpecialKey = { currentOnSpecialKey(it) },
+                    ),
             )
         }
 
