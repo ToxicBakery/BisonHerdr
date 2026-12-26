@@ -56,12 +56,27 @@ class WorkspaceTerminalViewModel(
         val isAgentDrawerOpen: Boolean = false,
         val isTypingHudFaded: Boolean = false,
         val selectionRange: TerminalSelectionRange? = null,
+        /** True while the expanded card of the prompt composer shows. */
+        val isComposerExpanded: Boolean = false,
+        /** The text in the prompt composer. It stays when the card closes, and a sent prompt removes it. */
+        val composerDraft: String = "",
+        /** The destination of the next prompt from the composer. */
+        val composerTarget: PromptTarget = PromptTarget.FocusedPane,
     )
 
     sealed interface Event {
         data class SwitchMachine(val targetMachineId: String) : Event
         data object ToggleAgentDrawer : Event
         data class SetAgentDrawerOpen(val open: Boolean) : Event
+        data class SetComposerExpanded(val expanded: Boolean) : Event
+        data class UpdateComposerDraft(val text: String) : Event
+        data class SelectComposerTarget(val target: PromptTarget) : Event
+
+        /**
+         * Sends the composer text to the composer target. Then the text goes away and the card closes. A blank text
+         * sends nothing and changes nothing.
+         */
+        data object SubmitComposerDraft : Event
         data class SingleTapModifier(val key: TerminalModifierKey) : Event
         data class DoubleTapModifier(val key: TerminalModifierKey) : Event
         data class TapModifierWithTimestamp(val key: TerminalModifierKey, val timestampMs: Long) : Event
@@ -243,6 +258,26 @@ class WorkspaceTerminalViewModel(
 
             is Event.SetAgentDrawerOpen -> {
                 updateState { it.copy(isAgentDrawerOpen = event.open) }
+            }
+
+            is Event.SetComposerExpanded -> {
+                updateState { it.copy(isComposerExpanded = event.expanded) }
+            }
+
+            is Event.UpdateComposerDraft -> {
+                updateState { it.copy(composerDraft = event.text) }
+            }
+
+            is Event.SelectComposerTarget -> {
+                updateState { it.copy(composerTarget = event.target) }
+            }
+
+            Event.SubmitComposerDraft -> {
+                val current = state.value
+                if (current.composerDraft.isNotBlank()) {
+                    updateState { it.copy(composerDraft = "", isComposerExpanded = false) }
+                    handleSubmitPrompt(current.composerDraft.trim(), current.composerTarget)
+                }
             }
 
             is Event.SingleTapModifier -> {

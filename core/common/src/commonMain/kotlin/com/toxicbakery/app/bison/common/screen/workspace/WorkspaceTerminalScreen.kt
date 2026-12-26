@@ -258,6 +258,9 @@ fun WorkspaceTerminalScreen(
                     focusedPaneAgent = focusedAgent,
                     availableAgents = activeSnapshot?.agents.orEmpty(),
                     queuedPromptCount = queuedPrompts.size,
+                    composerExpanded = state.isComposerExpanded,
+                    composerDraft = state.composerDraft,
+                    composerTarget = state.composerTarget,
                     hudOpacity = hudOpacity,
                     onSingleTapModifier = { modKey ->
                         viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
@@ -280,8 +283,17 @@ fun WorkspaceTerminalScreen(
                     onRejectFocusedAgent = {
                         viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
                     },
-                    onSubmitPrompt = { prompt, target ->
-                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitPrompt(prompt, target))
+                    onComposerExpandedChange = { expanded ->
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(expanded))
+                    },
+                    onComposerDraftChange = { text ->
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft(text))
+                    },
+                    onComposerTargetChange = { target ->
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectComposerTarget(target))
+                    },
+                    onSubmitComposerDraft = {
+                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
                     },
                 )
             }
