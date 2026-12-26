@@ -28,6 +28,14 @@ internal fun terminalPasteText(text: String): String =
         .replace('\r', '\n')
         .filter { it == '\n' || it == '\t' || !it.isISOControl() }
 
+/**
+ * Returns true when [text] from the software keyboard is a paste of more than one line, for example from the clipboard
+ * of the keyboard. The keyboard sends typed text and pasted text in the same way. But a person types a line break as
+ * one key, so typed text has no line break before other text. As typed text, a shell runs each line at once.
+ */
+internal fun isKeyboardPaste(text: String): Boolean =
+    text.trimEnd('\n', '\r').any { it == '\n' || it == '\r' }
+
 /** An action of the terminal clipboard that has a key combination. */
 internal enum class TerminalClipboardShortcut { Copy, Paste, CloseSelection }
 

@@ -385,7 +385,9 @@ fun TerminalSurfaceCanvas(
                 override fun onLongPress() = haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             }
         }
-        val currentOnTextInput by rememberUpdatedState(onTextInput)
+        val currentOnTextInput by rememberUpdatedState { text: String ->
+            if (isKeyboardPaste(text)) onPasteText(terminalPasteText(text), null) else onTextInput(text)
+        }
         val currentOnSpecialKey by rememberUpdatedState(onSpecialKey)
 
         // Hidden IME receiver so tapping the terminal or pressing keys types directly into the focused pane

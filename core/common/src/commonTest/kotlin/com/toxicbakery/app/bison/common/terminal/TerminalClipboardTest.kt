@@ -3,7 +3,9 @@ package com.toxicbakery.app.bison.common.terminal
 import androidx.compose.ui.input.key.Key
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class TerminalClipboardTest {
 
@@ -65,5 +67,16 @@ class TerminalClipboardTest {
             assertNull(shortcut(Key.Insert, selection = selection))
             assertNull(shortcut(Key.V, ctrl = true, alt = true, selection = selection))
         }
+    }
+
+    @Test
+    fun aKeyboardTextWithMoreThanOneLineIsAPaste() {
+        assertTrue(isKeyboardPaste("echo a\necho b"))
+        assertTrue(isKeyboardPaste("echo a\r\necho b\n"))
+
+        assertFalse(isKeyboardPaste("echo a"))
+        assertFalse(isKeyboardPaste("echo a\n"))
+        assertFalse(isKeyboardPaste("\n"))
+        assertFalse(isKeyboardPaste(""))
     }
 }
