@@ -20,6 +20,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -387,6 +388,230 @@ class FakeHerdrServerTest {
         val cursor = assertNotNull(frame.frame.cursor)
         assertEquals(pane.rect.x.toInt() + "$ ls".length, cursor.x.toInt())
         assertTrue(pane.rect.contains(cursor.x.toInt(), cursor.y.toInt()))
+    }
+
+    @Test
+    fun paneCloseGivesTheAreaOfThePaneToTheOtherPaneOfItsSplit() = runTest {
+        val fixture = FakeServerFixture()
+        val rightArea = fixture.frame().splits.first { it.id == "s1:r" }.workspaceRect
+
+        val answer = fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+
+        assertEquals("ok", answer.getValue("result").jsonObject.getValue("type").jsonPrimitive.content)
+        val snapshot = fixture.snapshot()
+        assertTrue(snapshot.panes.none { it.paneId == "w1:p2" })
+        // The closed pane did not have the focus, so the focus does not change.
+        assertEquals("w1:p1", snapshot.focusedPaneId)
+        assertEquals("w1:t1", snapshot.focusedTabId)
+
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p1", "w1:p3"), frame.panes.map { it.paneId })
+        assertEquals(listOf("s0:root"), frame.splits.map { it.id })
+        assertEquals(rightArea, frame.panes.first { it.paneId == "w1:p3" }.rect)
+        assertEquals(listOf("w1:p1"), frame.panes.filter { it.focused }.map { it.paneId })
+    }
+
+    @Test
+    fun closeOfTheFocusedPaneMovesTheFocusAndRemovesTheAgentOfThePane() = runTest {
+        val fixture = FakeServerFixture()
+        assertEquals(AgentStatus.Blocked, fixture.notificationBus.statusNeedingUser("workbox", "w1:p1"))
+
+        fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
+
+        // The panes 2 and 3 were the other node of the split of pane 1. The first of them gets the focus.
+        val snapshot = fixture.snapshot()
+        assertEquals("w1:p2", snapshot.focusedPaneId)
+        assertEquals(listOf("w1:p2"), snapshot.panes.filter { it.focused }.map { it.paneId })
+        assertTrue(snapshot.agents.none { it.paneId == "w1:p1" })
+
+        // The agent of pane 3 stays. It gives its status to the tab and to the workspace.
+        assertEquals(AgentStatus.Done, snapshot.tabs.first { it.tabId == "w1:t1" }.agentStatus)
+        assertEquals(AgentStatus.Done, snapshot.workspaces.first { it.workspaceId == "w1" }.agentStatus)
+        assertNull(fixture.notificationBus.statusNeedingUser("workbox", "w1:p1"))
+
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p2", "w1:p3"), frame.panes.map { it.paneId })
+        assertEquals(listOf("w1:p2"), frame.panes.filter { it.focused }.map { it.paneId })
+        assertEquals(1, frame.splits.size)
+        val upper = frame.panes.first { it.paneId == "w1:p2" }.rect
+        assertEquals(SurfaceRect(0u, 0u, frame.cols, 19u), upper)
+        val cursor = assertNotNull(frame.frame.cursor)
+        assertTrue(upper.contains(cursor.x.toInt(), cursor.y.toInt()))
+    }
+
+    @Test
+    fun paneCloseStopsTheZoomOfItsTab() = runTest {
+        val fixture = FakeServerFixture()
+        val zoomReq = HerdrRpcBuilder.paneZoom(paneId = "w1:p1", mode = "on")
+        fixture.command(zoomReq.method, zoomReq.paramsJson)
+        assertEquals(listOf("w1:p1"), fixture.frame().panes.map { it.paneId })
+
+        fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
+
+        assertFalse(fixture.snapshot().tabs.first { it.tabId == "w1:t1" }.zoomed)
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p2", "w1:p3"), frame.panes.map { it.paneId })
+        assertTrue(frame.panes.none { it.zoomed })
+    }
+
+    @Test
+    fun closeOfTheLastPaneOfATabClosesTheTab() = runTest {
+        val fixture = FakeServerFixture()
+
+        fixture.command("pane.close", """{"pane_id":"w1:p4"}""")
+
+        val snapshot = fixture.snapshot()
+        assertTrue(snapshot.panes.none { it.paneId == "w1:p4" })
+        assertEquals(listOf("w1:t1"), snapshot.tabs.filter { it.workspaceId == "w1" }.map { it.tabId })
+        // The closed tab did not have the focus, so the focus does not change.
+        assertEquals("w1:t1", snapshot.focusedTabId)
+        assertEquals("w1:p1", snapshot.focusedPaneId)
+        assertEquals(3, fixture.frame().panes.size)
+    }
+
+    @Test
+    fun tabCloseRemovesThePanesOfTheTabAndMovesTheFocus() = runTest {
+        val fixture = FakeServerFixture()
+
+        val answer = fixture.command("tab.close", """{"tab_id":"w1:t1"}""")
+
+        assertEquals("ok", answer.getValue("result").jsonObject.getValue("type").jsonPrimitive.content)
+        val snapshot = fixture.snapshot()
+        assertEquals(listOf("w1:t2"), snapshot.tabs.filter { it.workspaceId == "w1" }.map { it.tabId })
+        assertEquals(listOf("w1:p4"), snapshot.panes.filter { it.workspaceId == "w1" }.map { it.paneId })
+        assertTrue(snapshot.agents.isEmpty())
+        assertNull(fixture.notificationBus.statusNeedingUser("workbox", "w1:p1"))
+
+        // The closed tab was the first tab of its workspace, so the tab after it gets the focus.
+        assertEquals("w1", snapshot.focusedWorkspaceId)
+        assertEquals("w1:t2", snapshot.focusedTabId)
+        assertEquals("w1:p4", snapshot.focusedPaneId)
+        val workspace = snapshot.workspaces.first { it.workspaceId == "w1" }
+        assertEquals("w1:t2", workspace.activeTabId)
+        assertEquals(AgentStatus.Idle, workspace.agentStatus)
+        assertTrue(snapshot.tabs.first { it.tabId == "w1:t2" }.focused)
+
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p4"), frame.panes.map { it.paneId })
+        assertTrue(frame.splits.isEmpty())
+    }
+
+    @Test
+    fun tabCloseGivesTheFocusToTheTabBeforeTheClosedTab() = runTest {
+        val fixture = FakeServerFixture()
+        val createReq = HerdrRpcBuilder.tabCreate(workspaceId = "w1", label = "third")
+        val thirdTabId = fixture.command(createReq.method, createReq.paramsJson)
+            .getValue("result").jsonObject
+            .getValue("tab_id").jsonPrimitive.content
+        assertEquals("w1:t3", thirdTabId)
+        assertEquals(thirdTabId, fixture.snapshot().focusedTabId)
+
+        fixture.command("tab.close", """{"tab_id":"w1:t3"}""")
+
+        val snapshot = fixture.snapshot()
+        assertEquals("w1:t2", snapshot.focusedTabId)
+        assertEquals("w1:p4", snapshot.focusedPaneId)
+        assertEquals("w1:t2", snapshot.workspaces.first { it.workspaceId == "w1" }.activeTabId)
+
+        // A new tab does not get the id or the number of the closed tab.
+        val nextTabId = fixture.command(createReq.method, createReq.paramsJson)
+            .getValue("result").jsonObject
+            .getValue("tab_id").jsonPrimitive.content
+        assertEquals("w1:t4", nextTabId)
+        assertEquals(4, fixture.snapshot().tabs.first { it.tabId == nextTabId }.number)
+        assertEquals(fixture.snapshot().panes.size, fixture.snapshot().panes.map { it.paneId }.toSet().size)
+    }
+
+    @Test
+    fun closeOfATabThatDoesNotHaveTheFocusKeepsTheFocus() = runTest {
+        val fixture = FakeServerFixture()
+
+        fixture.command("tab.close", """{"tab_id":"w1:t2"}""")
+
+        val snapshot = fixture.snapshot()
+        assertEquals(listOf("w1:t1"), snapshot.tabs.filter { it.workspaceId == "w1" }.map { it.tabId })
+        assertEquals("w1:t1", snapshot.focusedTabId)
+        assertEquals("w1:p1", snapshot.focusedPaneId)
+        assertEquals(AgentStatus.Blocked, snapshot.workspaces.first { it.workspaceId == "w1" }.agentStatus)
+        assertEquals(3, fixture.frame().panes.size)
+    }
+
+    @Test
+    fun closeOfTheLastTabOfAWorkspaceClosesTheWorkspace() = runTest {
+        val fixture = FakeServerFixture()
+
+        // Workspace 2 does not have the focus, so the focus does not change.
+        fixture.command("tab.close", """{"tab_id":"w2:t1"}""")
+        assertEquals(listOf("w1", "w3"), fixture.snapshot().workspaces.map { it.workspaceId })
+        assertTrue(fixture.snapshot().panes.none { it.workspaceId == "w2" })
+        assertEquals("w1", fixture.snapshot().focusedWorkspaceId)
+
+        // Workspace 1 has the focus and is the first workspace, so the workspace after it gets the focus.
+        fixture.command("tab.close", """{"tab_id":"w1:t2"}""")
+        fixture.command("tab.close", """{"tab_id":"w1:t1"}""")
+        val snapshot = fixture.snapshot()
+        assertEquals(listOf("w3"), snapshot.workspaces.map { it.workspaceId })
+        assertEquals("w3", snapshot.focusedWorkspaceId)
+        assertEquals("w3:t1", snapshot.focusedTabId)
+        assertEquals("w3:p1", snapshot.focusedPaneId)
+        assertTrue(snapshot.workspaces.single().focused)
+        assertEquals(listOf("w3:p1"), fixture.frame().panes.map { it.paneId })
+
+        // The close of the last pane closes its tab and its workspace. The snapshot and the frame are then empty.
+        fixture.command("pane.close", """{"pane_id":"w3:p1"}""")
+        val empty = fixture.snapshot()
+        assertTrue(empty.workspaces.isEmpty())
+        assertTrue(empty.tabs.isEmpty())
+        assertTrue(empty.panes.isEmpty())
+        assertNull(empty.focusedWorkspaceId)
+        assertNull(empty.focusedTabId)
+        assertNull(empty.focusedPaneId)
+        val frame = fixture.frame()
+        assertTrue(frame.panes.isEmpty())
+        assertTrue(frame.splits.isEmpty())
+        assertNull(frame.frame.cursor)
+
+        // A new workspace does not get the id of a closed workspace.
+        val createReq = HerdrRpcBuilder.workspaceCreate(label = "again", cwd = null, focus = true)
+        fixture.command(createReq.method, createReq.paramsJson)
+        assertEquals(listOf("w4"), fixture.snapshot().workspaces.map { it.workspaceId })
+        assertEquals(listOf("w4:p1"), fixture.frame().panes.map { it.paneId })
+    }
+
+    @Test
+    fun newPaneDoesNotGetTheIdOfAClosedPane() = runTest {
+        val fixture = FakeServerFixture()
+        val splitReq = HerdrRpcBuilder.paneSplit(paneId = "w1:p1", direction = "right")
+        val firstPaneId = fixture.command(splitReq.method, splitReq.paramsJson)
+            .getValue("result").jsonObject
+            .getValue("pane_id").jsonPrimitive.content
+        assertEquals("w1:p5", firstPaneId)
+
+        fixture.command("pane.close", """{"pane_id":"w1:p5"}""")
+        // The closed pane had the focus. The pane that it came from gets its area and the focus.
+        assertEquals("w1:p1", fixture.snapshot().focusedPaneId)
+        assertEquals(3, fixture.frame().panes.size)
+
+        val secondPaneId = fixture.command(splitReq.method, splitReq.paramsJson)
+            .getValue("result").jsonObject
+            .getValue("pane_id").jsonPrimitive.content
+        assertEquals("w1:p6", secondPaneId)
+    }
+
+    @Test
+    fun closeCommandsRejectAnUnknownIdAndAMissingId() = runTest {
+        val fixture = FakeServerFixture()
+        val before = fixture.snapshot()
+
+        assertEquals("tab_not_found", fixture.errorCode("tab.close", """{"tab_id":"w9:t9"}"""))
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w9:p9"}"""))
+        assertEquals("invalid_request", fixture.errorCode("tab.close", "{}"))
+        assertEquals("invalid_request", fixture.errorCode("pane.close", "{}"))
+        // The id of a pane is not the id of a tab.
+        assertEquals("tab_not_found", fixture.errorCode("tab.close", """{"tab_id":"w1:p1"}"""))
+
+        assertEquals(before, fixture.snapshot())
+        assertEquals(3, fixture.frame().panes.size)
     }
 }
 

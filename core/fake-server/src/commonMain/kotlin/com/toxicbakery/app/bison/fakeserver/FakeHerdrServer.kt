@@ -88,6 +88,8 @@ class FakeHerdrServer(
         val layouts: MutableMap<String, FakeLayoutNode> = mutableMapOf(),
         /** The demo text of each pane that has one, by pane id. A pane with no demo text shows a shell. */
         val paneScripts: MutableMap<String, DemoScript> = mutableMapOf(),
+        /** The highest number of the closed ids of each kind. See [nextIdNumber]. */
+        val closedIdNumbers: MutableMap<String, Int> = mutableMapOf(),
         var snapshot: ClientShellSnapshot,
     )
 
@@ -573,7 +575,7 @@ class FakeHerdrServer(
             }
 
             "workspace.create" -> {
-                val nextIndex = state.snapshot.workspaces.size + 1
+                val nextIndex = nextIdNumber(state, "w", state.snapshot.workspaces.map { it.workspaceId })
                 val newWsId = "w$nextIndex"
                 val newTabId = "$newWsId:t1"
                 val newPaneId = "$newWsId:p1"
@@ -627,7 +629,7 @@ class FakeHerdrServer(
             "worktree.create" -> {
                 val branch = params["branch"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                     ?: "feat/tablet-roam"
-                val nextIndex = state.snapshot.workspaces.size + 1
+                val nextIndex = nextIdNumber(state, "w", state.snapshot.workspaces.map { it.workspaceId })
                 val newWsId = "w$nextIndex"
                 val newTabId = "$newWsId:t1"
                 val newPaneId = "$newWsId:p1"
@@ -690,10 +692,13 @@ class FakeHerdrServer(
                 val wsId = params["workspace_id"]?.jsonPrimitive?.content
                     ?: state.snapshot.focusedWorkspaceId
                     ?: "w1"
+                if (state.snapshot.workspaces.none { it.workspaceId == wsId }) {
+                    return errorResponse("workspace_not_found", "workspace $wsId not found")
+                }
                 val wsTabs = state.snapshot.tabs.filter { it.workspaceId == wsId }
-                val nextNum = wsTabs.size + 1
+                val nextNum = nextIdNumber(state, "$wsId:t", wsTabs.map { it.tabId })
                 val newTabId = "$wsId:t$nextNum"
-                val newPaneId = "$wsId:p${state.snapshot.panes.size + 1}"
+                val newPaneId = "$wsId:p${nextPaneNumber(state, wsId)}"
                 val label = params["label"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                     ?: "$nextNum:shell"
                 val focus = params["focus"]?.jsonPrimitive?.booleanOrNull ?: true
@@ -738,7 +743,7 @@ class FakeHerdrServer(
                 val targetPaneId = params["pane_id"]?.jsonPrimitive?.content ?: state.snapshot.focusedPaneId
                 val target = state.snapshot.panes.firstOrNull { it.paneId == targetPaneId }
                     ?: return errorResponse("pane_not_found", "pane ${targetPaneId.orEmpty()} not found")
-                val newPaneIndex = state.snapshot.panes.size + 1
+                val newPaneIndex = nextPaneNumber(state, target.workspaceId)
                 val newPaneId = "${target.workspaceId}:p$newPaneIndex"
                 val direction = params["direction"]?.jsonPrimitive?.content ?: "right"
                 // The target pane keeps the part `ratio` of its area, and the new pane gets the remainder.
@@ -772,6 +777,26 @@ class FakeHerdrServer(
                 focusPane(state, newPaneId)
                 publishMachineState(machineId, markConnected = false)
                 return """{"result":{"type":"pane_info","pane_id":"$newPaneId"}}"""
+            }
+
+            "tab.close" -> {
+                val tabId = (params["tab_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `tab_id`")
+                if (!closeTab(machineId, state, tabId)) {
+                    return errorResponse("tab_not_found", "tab $tabId not found")
+                }
+                publishMachineState(machineId, markConnected = false)
+                return """{"result":{"type":"ok"}}"""
+            }
+
+            "pane.close" -> {
+                val paneId = (params["pane_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `pane_id`")
+                if (!closePane(machineId, state, paneId)) {
+                    return errorResponse("pane_not_found", "pane $paneId not found")
+                }
+                publishMachineState(machineId, markConnected = false)
+                return """{"result":{"type":"ok"}}"""
             }
 
             "pane.zoom" -> {
@@ -1151,6 +1176,192 @@ class FakeHerdrServer(
             agents = state.snapshot.agents.map { it.copy(focused = it.paneId == paneId) },
         )
     }
+
+    /**
+     * Closes the pane [paneId], as `pane.close` of Herdr does. Returns false when the snapshot has no such pane.
+     *
+     * The design document gives these rules: the parameter is `pane_id`, the answer is `ok`, and the close of the
+     * last pane of a tab also closes the tab. The repository has no evidence for the other rules of an upstream
+     * Herdr server. Thus this function uses the most plain rules:
+     * - The other node of the split of the closed pane gets the area of the closed pane.
+     * - When the closed pane had the focus, the first pane of that other node gets the focus.
+     * - A zoom of the tab stops.
+     * - The ids of the other panes do not change.
+     */
+    private fun closePane(machineId: String, state: SimulatedMachineState, paneId: String): Boolean {
+        val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId } ?: return false
+        val tabPanes = state.snapshot.panes.filter { it.tabId == pane.tabId }
+        if (tabPanes.size == 1) return closeTab(machineId, state, pane.tabId)
+
+        val root = layoutFor(state, pane.tabId)
+        val nextFocusId = root?.siblingOf(paneId)?.paneIds()?.firstOrNull()
+            ?: tabPanes.first { it.paneId != paneId }.paneId
+        val hadFocus = state.snapshot.focusedPaneId == paneId
+        root?.withoutPane(paneId)?.let { state.layouts[pane.tabId] = it }
+        state.snapshot = state.snapshot.copy(
+            tabs = state.snapshot.tabs.map { if (it.tabId == pane.tabId) it.copy(zoomed = false) else it },
+        )
+        removePanes(machineId, state, pane.workspaceId, setOf(paneId))
+        if (hadFocus) focusPane(state, nextFocusId)
+        return true
+    }
+
+    /**
+     * Closes the tab [tabId] and its panes, as `tab.close` of Herdr does. Returns false when the snapshot has no
+     * such tab.
+     *
+     * The design document gives these rules: the parameter is `tab_id`, the answer is `ok`, and the panes of the tab
+     * close. The repository has no evidence for the other rules of an upstream Herdr server. Thus this function
+     * uses the most plain rules:
+     * - The close of the last tab of a workspace also closes the workspace, as the close of the last pane does.
+     * - When the closed tab was the active tab of its workspace, the tab before it becomes the active tab. When the
+     *   closed tab was the first tab, the tab after it becomes the active tab.
+     * - When the closed tab had the focus, the new active tab gets the focus.
+     * - The ids and the numbers of the other tabs do not change.
+     */
+    private fun closeTab(machineId: String, state: SimulatedMachineState, tabId: String): Boolean {
+        val tab = state.snapshot.tabs.firstOrNull { it.tabId == tabId } ?: return false
+        val workspaceTabs = state.snapshot.tabs.filter { it.workspaceId == tab.workspaceId }
+        if (workspaceTabs.size == 1) return closeWorkspace(machineId, state, tab.workspaceId)
+
+        val index = workspaceTabs.indexOf(tab)
+        val nextTabId = (workspaceTabs.getOrNull(index - 1) ?: workspaceTabs[index + 1]).tabId
+        val hadFocus = state.snapshot.focusedTabId == tabId
+        val paneIds = state.snapshot.panes.filter { it.tabId == tabId }.map { it.paneId }.toSet()
+        state.layouts.remove(tabId)
+        keepClosedIdNumber(state, "${tab.workspaceId}:t", tabId)
+        state.snapshot = state.snapshot.copy(
+            tabs = state.snapshot.tabs.filterNot { it.tabId == tabId },
+            workspaces = state.snapshot.workspaces.map { workspace ->
+                if (workspace.workspaceId == tab.workspaceId && workspace.activeTabId == tabId) {
+                    workspace.copy(activeTabId = nextTabId)
+                } else {
+                    workspace
+                }
+            },
+        )
+        removePanes(machineId, state, tab.workspaceId, paneIds)
+        if (hadFocus) focusTab(state, nextTabId)
+        return true
+    }
+
+    /**
+     * Closes the workspace [workspaceId] with its tabs and its panes. The close of the last tab of a workspace
+     * calls it. The repository has no evidence for the focus rule of an upstream Herdr server, so this function
+     * uses the most plain rule: when the closed workspace had the focus, the workspace before it gets the focus.
+     * When the closed workspace was the first workspace, the workspace after it gets the focus. When no workspace
+     * stays, the snapshot has no focus, and the frame has no pane.
+     */
+    private fun closeWorkspace(machineId: String, state: SimulatedMachineState, workspaceId: String): Boolean {
+        val workspaces = state.snapshot.workspaces
+        val index = workspaces.indexOfFirst { it.workspaceId == workspaceId }
+        val nextWorkspaceId = (workspaces.getOrNull(index - 1) ?: workspaces.getOrNull(index + 1))?.workspaceId
+        val hadFocus = state.snapshot.focusedWorkspaceId == workspaceId
+        val tabIds = state.snapshot.tabs.filter { it.workspaceId == workspaceId }.map { it.tabId }
+        val paneIds = state.snapshot.panes.filter { it.workspaceId == workspaceId }.map { it.paneId }.toSet()
+        tabIds.forEach { state.layouts.remove(it) }
+        keepClosedIdNumber(state, "w", workspaceId)
+        state.snapshot = state.snapshot.copy(
+            workspaces = workspaces.filterNot { it.workspaceId == workspaceId },
+            tabs = state.snapshot.tabs.filterNot { it.workspaceId == workspaceId },
+        )
+        removePanes(machineId, state, workspaceId, paneIds)
+        if (hadFocus) {
+            if (nextWorkspaceId != null) {
+                focusWorkspace(state, nextWorkspaceId)
+            } else {
+                state.snapshot = state.snapshot.copy(
+                    focusedWorkspaceId = null,
+                    focusedTabId = null,
+                    focusedPaneId = null,
+                )
+            }
+        }
+        return true
+    }
+
+    /**
+     * Removes the panes [paneIds] of the workspace [workspaceId] from [state], with their agents and their texts,
+     * and adds one to the revision. When a removed pane had an agent, the agent does not need the user after the
+     * close, and the workspace and its tabs get the status of the agents that stay ([refreshAgentStatus]).
+     */
+    private fun removePanes(
+        machineId: String,
+        state: SimulatedMachineState,
+        workspaceId: String,
+        paneIds: Set<String>,
+    ) {
+        val hadAgent = state.snapshot.agents.any { it.paneId in paneIds }
+        state.snapshot = state.snapshot.copy(
+            revision = state.snapshot.revision + 1u,
+            panes = state.snapshot.panes.filterNot { it.paneId in paneIds },
+            agents = state.snapshot.agents.filterNot { it.paneId in paneIds },
+        )
+        paneIds.forEach { paneId ->
+            keepClosedIdNumber(state, "$workspaceId:p", paneId)
+            state.paneExtraLines.remove(paneId)
+            state.paneScripts.remove(paneId)
+        }
+        if (hadAgent) {
+            semanticNotificationBus.setAgentsNeedingUser(
+                machineId = machineId,
+                statuses = semanticNotificationBus.agentsNeedingUser.value[machineId].orEmpty() - paneIds,
+            )
+            refreshAgentStatus(state, workspaceId)
+        }
+    }
+
+    /**
+     * Sets the agent status of the workspace [workspaceId] and of each of its tabs from the agents that they have
+     * now: the status with the highest priority, or [AgentStatus.Idle] with no agent. The repository has no
+     * evidence that an upstream Herdr server uses this rule.
+     */
+    private fun refreshAgentStatus(state: SimulatedMachineState, workspaceId: String) {
+        fun statusOf(agents: List<ClientShellAgent>): AgentStatus =
+            agents.minByOrNull { it.agentStatus.priorityOrder }?.agentStatus ?: AgentStatus.Idle
+
+        val agents = state.snapshot.agents
+        state.snapshot = state.snapshot.copy(
+            workspaces = state.snapshot.workspaces.map { workspace ->
+                if (workspace.workspaceId == workspaceId) {
+                    workspace.copy(agentStatus = statusOf(agents.filter { it.workspaceId == workspaceId }))
+                } else {
+                    workspace
+                }
+            },
+            tabs = state.snapshot.tabs.map { tab ->
+                if (tab.workspaceId == workspaceId) {
+                    tab.copy(agentStatus = statusOf(agents.filter { it.tabId == tab.tabId }))
+                } else {
+                    tab
+                }
+            },
+        )
+    }
+
+    /** Returns the number at the end of [id], for example 4 for `w1:p4`, or 0 when [id] has no number there. */
+    private fun idNumber(id: String): Int = id.takeLastWhile { it.isDigit() }.toIntOrNull() ?: 0
+
+    /**
+     * Returns the number for a new id of [kind]: one more than the highest number of the open [ids] and of the
+     * closed ids of [kind]. Thus a new workspace, tab, or pane does not get the id of one that is open, and it
+     * does not get the id of one that closed.
+     */
+    private fun nextIdNumber(state: SimulatedMachineState, kind: String, ids: List<String>): Int =
+        max(ids.maxOfOrNull(::idNumber) ?: 0, state.closedIdNumbers[kind] ?: 0) + 1
+
+    /** Keeps the number of the closed [id] of [kind], so that [nextIdNumber] does not give it again. */
+    private fun keepClosedIdNumber(state: SimulatedMachineState, kind: String, id: String) {
+        state.closedIdNumbers[kind] = max(state.closedIdNumbers[kind] ?: 0, idNumber(id))
+    }
+
+    /** Returns the number for the id of a new pane of the workspace [workspaceId]. See [nextIdNumber]. */
+    private fun nextPaneNumber(state: SimulatedMachineState, workspaceId: String): Int =
+        nextIdNumber(
+            state = state,
+            kind = "$workspaceId:p",
+            ids = state.snapshot.panes.filter { it.workspaceId == workspaceId }.map { it.paneId },
+        )
 
     private fun createAdHocMachineState(machineId: String): SimulatedMachineState {
         val machine = machineStore?.getMachine(machineId) ?: HostMachine(
