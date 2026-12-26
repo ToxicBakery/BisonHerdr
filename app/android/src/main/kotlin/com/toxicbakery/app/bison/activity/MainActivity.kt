@@ -17,6 +17,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -77,6 +78,8 @@ class MainActivity : FragmentActivity(), DIAware {
      *
      * `enableEdgeToEdge` keeps the styles of its first call and applies them again after each configuration
      * change. Thus this one style reads the stack each time, and the activity has no style with a fixed value.
+     * Only an `auto` style can read a value, and `enableEdgeToEdge` turns on the contrast scrim of the navigation
+     * bar for an `auto` style. [applySystemBarStyle] turns the scrim off again.
      */
     private val systemBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) {
         systemBarThemeStack.isDark
@@ -94,9 +97,12 @@ class MainActivity : FragmentActivity(), DIAware {
         showNotificationRationale = savedInstanceState?.getBoolean(STATE_SHOW_NOTIFICATION_RATIONALE) ?: false
 
         setContent {
-            // The icons of the system bars follow the theme of the visible screen.
+            // The icons of the system bars follow the theme of the visible screen. The configuration is a key,
+            // because `enableEdgeToEdge` applies its first styles again after each configuration change, and
+            // that turns on the contrast scrim of the navigation bar again.
             val isDarkTheme = systemBarThemeStack.isDark
-            LaunchedEffect(isDarkTheme) { applySystemBarStyle() }
+            val configuration = LocalConfiguration.current
+            LaunchedEffect(isDarkTheme, configuration) { applySystemBarStyle() }
 
             CompositionLocalProvider(LocalSystemBarThemeStack provides systemBarThemeStack) {
                 withDI(di) {
@@ -211,10 +217,15 @@ class MainActivity : FragmentActivity(), DIAware {
 
     /**
      * Draws the app from edge to edge, and gives the icons of the system bars the color for the visible theme
-     * ([systemBarStyle]). Call this function again after the visible theme changes.
+     * ([systemBarStyle]). Call this function again after the visible theme changes and after a configuration
+     * change.
      */
     private fun applySystemBarStyle() {
         enableEdgeToEdge(statusBarStyle = systemBarStyle, navigationBarStyle = systemBarStyle)
+        // With 3-button navigation, the system draws a scrim behind a transparent navigation bar when the
+        // contrast is enforced. The band then has a color that is different from the theme. The app draws its
+        // own theme behind the bar and sets the icon color for it, so the scrim is not necessary.
+        window.isNavigationBarContrastEnforced = false
     }
 
     private fun applyFakeServerIntent(intent: Intent?) {

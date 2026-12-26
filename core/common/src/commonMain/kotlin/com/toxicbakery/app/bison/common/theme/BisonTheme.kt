@@ -140,15 +140,17 @@ fun BisonTheme(
 }
 
 /**
- * Keeps one entry in the [SystemBarThemeStack] of the window while this composable is in the composition. The
- * entry gets the new value of [isDark] after each change, and it keeps its position in the stack.
+ * Keeps one entry in the [SystemBarThemeStack] of the window while this composable is in the composition and
+ * [LocalSystemBarThemeEnabled] is true. The entry gets the new value of [isDark] after each change, and it keeps
+ * its position in the stack.
  */
 @Composable
 private fun SystemBarThemeEntry(isDark: Boolean) {
     val stack = LocalSystemBarThemeStack.current ?: return
+    val enabled = LocalSystemBarThemeEnabled.current
     val entry = remember { SystemBarThemeStack.Entry(isDark) }
-    DisposableEffect(stack, entry) {
-        stack.add(entry)
+    DisposableEffect(stack, entry, enabled) {
+        if (enabled) stack.add(entry)
         onDispose { stack.remove(entry) }
     }
     SideEffect { entry.isDark = isDark }

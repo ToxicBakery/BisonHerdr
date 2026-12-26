@@ -1,6 +1,7 @@
 package com.toxicbakery.app.bison.common.theme
 
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,3 +54,10 @@ class SystemBarThemeStack(private val defaultIsDark: Boolean = true) {
  * (a preview or a test).
  */
 val LocalSystemBarThemeStack = staticCompositionLocalOf<SystemBarThemeStack?> { null }
+
+/**
+ * False in a screen that goes out of view. A [BisonTheme] in that screen then has no entry in the
+ * [SystemBarThemeStack], so the theme of the screen that comes into view sets the icons of the system bars.
+ * This applies also during a back gesture, while the two screens show.
+ */
+val LocalSystemBarThemeEnabled = compositionLocalOf { true }
