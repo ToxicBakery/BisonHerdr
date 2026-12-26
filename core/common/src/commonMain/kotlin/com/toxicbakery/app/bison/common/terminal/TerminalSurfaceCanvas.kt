@@ -85,6 +85,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.toxicbakery.app.bison.common.platform.KeepFocusOnMousePress
 import com.toxicbakery.app.bison.common.platform.TerminalInputMethod
 import com.toxicbakery.app.bison.common.theme.BisonThemePalette
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
@@ -186,6 +187,8 @@ fun TerminalSurfaceCanvas(
             keyboardController?.show()
         }
     }
+
+    KeepFocusOnMousePress()
 
     var hasKeyboardFocus by remember { mutableStateOf(false) }
     LaunchedEffect(holdsKeyboardFocus, hasKeyboardFocus) {
