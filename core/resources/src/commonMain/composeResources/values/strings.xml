@@ -208,4 +208,11 @@
     <string name="agent_alert_action_no_answer">The machine sent no answer.</string>
     <string name="agent_alert_action_not_connected">The machine is not connected.</string>
     <string name="agent_alert_action_not_needed">The agent does not need an answer now.</string>
+
+    <!-- Terminal adaptive layout: descriptions of the HUD buttons that have no text, the switcher pill, and the pane list of the host sheet -->
+    <string name="hud_back_to_hosts_description">Back to hosts</string>
+    <string name="hud_keyboard_description">Show keyboard</string>
+    <string name="hud_switcher_host_workspace">%1$s &#8226; %2$s</string>
+    <string name="hud_switcher_tab_position">(%1$d/%2$d)</string>
+    <string name="hud_sheet_panes_title">Panes (%1$d)</string>
 </resources>
