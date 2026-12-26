@@ -258,7 +258,7 @@ class SshTransportManagerTest {
         assertTrue(
             debugLog.entries.value.any {
                 it.isError && it.tag == "SSHAuth" && it.message.contains(
-                    "The key work_key does not exist. Open the machine settings and copy the public key.",
+                    "This device has no key work_key. Make the key, and add its public key to the host.",
                 )
             },
             debugLog.entries.value.joinToString("\n") { "[${it.tag}] ${it.message}" },

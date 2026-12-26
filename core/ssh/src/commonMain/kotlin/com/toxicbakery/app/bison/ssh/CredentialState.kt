@@ -23,9 +23,12 @@ sealed interface CredentialState {
 
     /** The machine uses the device key [keyAlias], and the device key store has no key for it. */
     data class KeyMissing(val keyAlias: String) : CredentialState {
-        /** The text that tells the user what to do. */
+        /**
+         * The text that tells the user what to do. The debug log and the connect error use it. The screens show the
+         * same text from the string resource `needs_user_key_missing`.
+         */
         val message: String
-            get() = "The key $keyAlias does not exist. Open the machine settings and copy the public key."
+            get() = "This device has no key $keyAlias. Make the key, and add its public key to the host."
     }
 }
 

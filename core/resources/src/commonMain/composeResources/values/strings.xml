@@ -155,7 +155,7 @@
     <string name="needs_user_login_refused">The host did not accept the login. Make sure that the user name, the password, and the key are correct.</string>
     <string name="needs_user_host_key_unknown">The app does not know the host key of %1$s. Accept or reject the key before you connect.</string>
     <string name="needs_user_host_key_changed">The host key of %1$s is different from the saved key. Do not connect until you know why the key changed.</string>
-    <string name="needs_user_key_missing">The key %1$s does not exist. Open the machine settings, make a new key, and add its public key to the host.</string>
+    <string name="needs_user_key_missing">This device has no key %1$s. Make the key, and add its public key to the host.</string>
     <string name="needs_user_key_locked">The key %1$s is locked. Connect again from the app, and unlock the key with your biometric or your screen lock.</string>
     <string name="needs_user_key_locked_no_alias">The SSH key is locked. Connect again from the app, and unlock the key with your biometric or your screen lock.</string>
     <string name="needs_user_key_from_earlier_version">The key %1$s is from an earlier version and needs a user authentication for each sign. This version cannot use it. Open the machine settings, make a new key, and add its public key to the host.</string>

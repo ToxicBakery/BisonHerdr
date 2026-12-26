@@ -543,8 +543,9 @@ private fun HostMachineCard(
             }
 
             if (needsSignIn && credentialState is CredentialState.KeyMissing) {
+                // The connecting screen and the key step show the same text for an absent key.
                 Text(
-                    text = credentialState.message,
+                    text = needsUserText(NeedsUserCause.KeyMissing(credentialState.keyAlias)),
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.accentWarning,
                 )

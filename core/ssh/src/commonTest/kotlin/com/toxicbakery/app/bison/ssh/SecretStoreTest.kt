@@ -129,7 +129,7 @@ class SecretStoreTest {
         val keyMissing = CredentialState.KeyMissing("bison_default_ed25519")
         assertTrue(keyMissing.needsSignIn)
         assertEquals(
-            "The key bison_default_ed25519 does not exist. Open the machine settings and copy the public key.",
+            "This device has no key bison_default_ed25519. Make the key, and add its public key to the host.",
             keyMissing.message,
         )
         assertNotEquals<CredentialState>(CredentialState.Ready, keyMissing)
