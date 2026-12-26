@@ -37,6 +37,8 @@ class ConfigureMachinePublicKeyTest {
         /** The keys that [regenerateAuthorizedKeyLine] made. */
         val regenerated = mutableListOf<Triple<String, KeyAlgorithm, Boolean>>()
 
+        override suspend fun existingAuthorizedKeyLine(keyAlias: String, algorithm: KeyAlgorithm): String? = null
+
         override suspend fun authorizedKeyLine(keyAlias: String, algorithm: KeyAlgorithm, requireBiometric: Boolean): String {
             requests += Triple(keyAlias, algorithm, requireBiometric)
             return reply(keyAlias, algorithm)

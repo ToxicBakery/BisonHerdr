@@ -171,6 +171,17 @@ class AndroidKeystoreKeyManager internal constructor(
         }
     }
 
+    override suspend fun existingAuthorizedKeyLine(
+        keyAlias: String,
+        algorithm: KeyAlgorithm,
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            getExistingPublicKey(keyAlias = keyAlias, algorithm = algorithm).openSshAuthorizedKeyLine
+        } catch (_: MissingKeyException) {
+            null
+        }
+    }
+
     override suspend fun authorizedKeyLine(
         keyAlias: String,
         algorithm: KeyAlgorithm,
