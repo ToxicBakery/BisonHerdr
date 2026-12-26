@@ -262,6 +262,16 @@ class AndroidKeystoreKeyManagerTest {
     }
 
     @Test
+    fun thePublicKeyLineEndsWithTheCommentOfTheApp() = runTest {
+        val manager = manager(FailingKeystore(ProviderException("No AndroidKeyStore")), allowSoftwareKeys = true)
+
+        val line = manager.authorizedKeyLine(KEY_ALIAS, KeyAlgorithm.EcdsaP256, requireBiometric = false)
+
+        assertTrue(line.startsWith("ecdsa-sha2-nistp256 "), line)
+        assertTrue(line.endsWith(" bisonherdr"), line)
+    }
+
+    @Test
     fun regenerateKeyReplacesTheKeyAndTheNewKeySigns() {
         val manager = manager(FailingKeystore(ProviderException("No AndroidKeyStore")), allowSoftwareKeys = true)
         val oldKey = manager.getOrCreatePublicKey(KEY_ALIAS, KeyAlgorithm.EcdsaP256)
