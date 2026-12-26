@@ -10,26 +10,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -40,15 +35,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
 import com.toxicbakery.app.bison.common.screen.machine.UPDATE_AVAILABLE_TAG
 import com.toxicbakery.app.bison.common.screen.machine.pollTimeText
+import com.toxicbakery.app.bison.common.screen.workspace.HudSelection
+import com.toxicbakery.app.bison.common.screen.workspace.TerminalHudLayout
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
@@ -58,44 +57,66 @@ import com.toxicbakery.app.bison.protocol.ClientShellPane
 import com.toxicbakery.app.bison.protocol.ClientShellTab
 import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
 import com.toxicbakery.app.bison.resources.Res
-import com.toxicbakery.app.bison.resources.common_close
 import com.toxicbakery.app.bison.resources.frame_update_available
 import com.toxicbakery.app.bison.resources.hud_agents_pill_label
+import com.toxicbakery.app.bison.resources.hud_back_to_hosts_description
+import com.toxicbakery.app.bison.resources.hud_host_switcher_description
+import com.toxicbakery.app.bison.resources.hud_switcher_host_workspace
+import com.toxicbakery.app.bison.resources.hud_switcher_tab_position
+import com.toxicbakery.app.bison.resources.hud_keyboard_description
 import com.toxicbakery.app.bison.resources.hud_pane_close
 import com.toxicbakery.app.bison.resources.hud_pane_zoom_toggle
 import com.toxicbakery.app.bison.resources.hud_split_down
 import com.toxicbakery.app.bison.resources.hud_split_right
 import com.toxicbakery.app.bison.resources.hud_splits_pill_label
-import com.toxicbakery.app.bison.resources.hud_tab_create
-import com.toxicbakery.app.bison.resources.hud_workspace_create
-import com.toxicbakery.app.bison.resources.hud_worktree_create
 import org.jetbrains.compose.resources.stringResource
 
+/** The corner radius of a pill in row 1 of the HUD. */
+private val HudPillCorner = 10.dp
+
+/** The corner radius of a pill in the strip of the HUD. */
+private val HudStripPillCorner = 8.dp
+
+/** The minimum size of a button of the compact HUD. A button with no text needs a larger touch area. */
+private val CompactHudButtonMinWidth = 36.dp
+private val CompactHudButtonMinHeight = 32.dp
+
+/** The maximum width of the host pill of the wide HUD. A longer host name gets an ellipsis. */
+private val WideHostPillMaxWidth = 220.dp
+
 /**
- * Non-overlapping Top Workspace & Tab Bar for the Workspace Terminal Screen:
- * - Row 1: Back to Hosts (`‹ Hosts`), compact Host status badge (`● epyc · 11ms`),
- *   horizontally scrollable 1-tap Workspace ("Terminal Group") pills, and `[⌨]`, `[◫ Splits]`, `[☰ Agents]` actions.
- * - Row 2: Horizontally scrollable 1-tap Tab pills within the active workspace + Pane pills when split.
+ * Non-overlapping top HUD of the terminal screen. [layout] selects one of two forms, and
+ * [com.toxicbakery.app.bison.common.screen.workspace.terminalLayoutSpec] gives it.
+ *
+ * - [TerminalHudLayout.Wide], row 1: Back to Hosts (`‹ Hosts`), the host pill (`● epyc · poll 11 ms ▾`), the
+ *   workspace ("Terminal Group") pills in an area that scrolls, and the `⌨ Keybd`, `◫ Splits`, and `☰ Agents`
+ *   actions.
+ * - [TerminalHudLayout.Compact], row 1: a Back button, one switcher pill for the host and the workspace
+ *   (`● epyc • herdr-core (1/2) ▾`), and the same actions as buttons with no text. Each such button has a content
+ *   description.
+ * - Row 2 (only when [showStrip] is true): one strip that scrolls, with the tab pills of the active workspace and
+ *   the pane pills of the active tab.
+ *
+ * The contract of each `Row`: the children with a fixed size get their size first, one child has a `weight` and
+ * gets the width that stays, and no label wraps. The host pill and the switcher pill call [onOpenHostSheet]. The
+ * caller shows the host sheet, because the sheet must stay open while the HUD is hidden.
  */
 @Composable
 fun ZenCanvasTopHud(
+    layout: TerminalHudLayout,
+    showStrip: Boolean,
     activeMachine: HostMachine?,
-    knownMachines: List<HostMachine>,
     activeBackbone: ActiveBackbone?,
     roamingStatus: RoamingStatus,
     workspaces: List<ClientShellWorkspace>,
-    tabs: List<ClientShellTab>,
-    panes: List<ClientShellPane> = emptyList(),
-    focusedWorkspaceId: String?,
-    focusedTabId: String?,
+    selection: HudSelection,
     focusedPaneId: String? = null,
     federatedAgents: List<FederatedAgentItem>,
     hudOpacity: Float = 1f,
-    onSelectMachine: (machineId: String) -> Unit,
     onOpenMachineFederation: () -> Unit,
+    onOpenHostSheet: () -> Unit,
     onFocusWorkspace: (workspaceId: String) -> Unit,
     onCreateWorkspace: (label: String) -> Unit,
-    onCreateWorktree: (branch: String) -> Unit,
     onFocusTab: (tabId: String) -> Unit,
     onCreateTab: (label: String?) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
@@ -111,27 +132,561 @@ fun ZenCanvasTopHud(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
-    var showHostWorkspaceSheet by remember { mutableStateOf(false) }
+    val isCompact = layout == TerminalHudLayout.Compact
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(palette.panelBg)
+            .alpha(hudOpacity),
+    ) {
+        // Row 1. The Back button and the actions have a fixed size. The host area has the weight.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            BackToHostsButton(isCompact = isCompact, onClick = onOpenMachineFederation)
+
+            if (isCompact) {
+                HostWorkspaceSwitcherPill(
+                    activeMachine = activeMachine,
+                    roamingStatus = roamingStatus,
+                    selection = selection,
+                    onClick = onOpenHostSheet,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    HostPill(
+                        activeMachine = activeMachine,
+                        activeBackbone = activeBackbone,
+                        roamingStatus = roamingStatus,
+                        onClick = onOpenHostSheet,
+                        modifier = Modifier.widthIn(max = WideHostPillMaxWidth),
+                    )
+                    WorkspacePills(
+                        workspaces = workspaces,
+                        activeWorkspaceId = selection.activeWorkspace?.workspaceId,
+                        onFocusWorkspace = onFocusWorkspace,
+                        onCreateWorkspace = onCreateWorkspace,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            HudActions(
+                isCompact = isCompact,
+                federatedAgents = federatedAgents,
+                availableUpdateVersion = availableUpdateVersion,
+                onAcknowledgeUpdate = onAcknowledgeUpdate,
+                onRequestKeyboard = onRequestKeyboard,
+                onSplitRight = onSplitRight,
+                onSplitDown = onSplitDown,
+                onTogglePaneZoom = onTogglePaneZoom,
+                onClosePane = onClosePane,
+                onToggleAgentDrawer = onToggleAgentDrawer,
+            )
+        }
+
+        if (showStrip) {
+            TabAndPaneStrip(
+                selection = selection,
+                focusedPaneId = focusedPaneId,
+                shortPaneLabels = isCompact,
+                onFocusTab = onFocusTab,
+                onCreateTab = onCreateTab,
+                onCloseTab = onCloseTab,
+                onFocusPane = onFocusPane,
+            )
+        }
+
+        HorizontalDivider(color = palette.text.copy(alpha = 0.14f), thickness = 1.dp)
+    }
+}
+
+/** A clickable pill of the HUD. */
+@Composable
+private fun HudPillSurface(
+    tag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    color: Color = LocalBisonPalette.current.terminalBg,
+    corner: Dp = HudPillCorner,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(corner))
+            .clickable(onClick = onClick)
+            .testTag(tag),
+        shape = RoundedCornerShape(corner),
+        color = color,
+        content = content,
+    )
+}
+
+/**
+ * A symbol that is the only content of a button. The symbol has no meaning for a screen reader, so the content
+ * description gives the function of the button.
+ */
+@Composable
+private fun HudGlyph(
+    glyph: String,
+    description: String,
+    color: Color,
+    fontWeight: FontWeight? = null,
+) {
+    Text(
+        text = glyph,
+        style = MaterialTheme.typography.labelLarge,
+        color = color,
+        fontWeight = fontWeight,
+        maxLines = 1,
+        softWrap = false,
+        modifier = Modifier.semantics { contentDescription = description },
+    )
+}
+
+/** The label of a HUD pill. The label stays on one line. */
+@Composable
+private fun HudLabel(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null,
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        color = color,
+        fontWeight = fontWeight,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun BackToHostsButton(
+    isCompact: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    HudPillSurface(tag = "hudBackToHostsButton", onClick = onClick) {
+        if (isCompact) {
+            Box(
+                modifier = Modifier.sizeIn(
+                    minWidth = CompactHudButtonMinWidth,
+                    minHeight = CompactHudButtonMinHeight,
+                ),
+                contentAlignment = Alignment.Center,
+            ) {
+                HudGlyph(
+                    glyph = "‹",
+                    description = stringResource(Res.string.hud_back_to_hosts_description),
+                    color = palette.accent,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        } else {
+            HudLabel(
+                text = "‹ Hosts",
+                color = palette.accent,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RoamingDot(roamingStatus: RoamingStatus) {
+    val palette = LocalBisonPalette.current
+    val dotColor = when (roamingStatus) {
+        RoamingStatus.Healthy -> palette.green
+        RoamingStatus.SurfaceParked -> palette.accent
+        RoamingStatus.RoamingReconnect -> palette.red
+    }
+    Box(
+        modifier = Modifier
+            .size(7.dp)
+            .background(dotColor, CircleShape)
+    )
+}
+
+/** The host pill of the wide HUD: status dot, host name, and poll time. The host name is the flexible child. */
+@Composable
+private fun HostPill(
+    activeMachine: HostMachine?,
+    activeBackbone: ActiveBackbone?,
+    roamingStatus: RoamingStatus,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalBisonPalette.current
+    HudPillSurface(tag = "hudHostSwitcherPill", onClick = onClick, modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .border(1.dp, palette.text.copy(alpha = 0.16f), RoundedCornerShape(HudPillCorner))
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RoamingDot(roamingStatus)
+            Spacer(Modifier.width(5.dp))
+            HudLabel(
+                text = activeMachine?.name ?: "host",
+                color = palette.text,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (activeBackbone != null) {
+                Text(
+                    text = " · ${pollTimeText(activeBackbone)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.text.copy(alpha = 0.65f),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            Text(
+                text = " ▾",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accent,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/**
+ * The switcher pill of the compact HUD: status dot, then the host and the active workspace in one label, and the
+ * position of the active tab. The label is the flexible child, and it gets an ellipsis.
+ */
+@Composable
+private fun HostWorkspaceSwitcherPill(
+    activeMachine: HostMachine?,
+    roamingStatus: RoamingStatus,
+    selection: HudSelection,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalBisonPalette.current
+    val hostName = activeMachine?.name ?: "host"
+    val workspace = selection.activeWorkspace
+    val label = if (workspace != null) {
+        stringResource(Res.string.hud_switcher_host_workspace, hostName, workspace.label)
+    } else {
+        hostName
+    }
+    val tabPosition = if (selection.workspaceTabs.isNotEmpty()) {
+        stringResource(
+            Res.string.hud_switcher_tab_position,
+            selection.activeTabPosition,
+            selection.workspaceTabs.size,
+        )
+    } else {
+        null
+    }
+    val switcherDescription = stringResource(Res.string.hud_host_switcher_description)
+    HudPillSurface(
+        tag = "hudHostSwitcherPill",
+        onClick = onClick,
+        modifier = modifier.semantics { contentDescription = switcherDescription },
+    ) {
+        Row(
+            modifier = Modifier
+                .border(1.dp, palette.text.copy(alpha = 0.16f), RoundedCornerShape(HudPillCorner))
+                .heightIn(min = CompactHudButtonMinHeight)
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RoamingDot(roamingStatus)
+            Spacer(Modifier.width(5.dp))
+            // The host and the workspace have the weight and get the ellipsis. The tab position keeps its width.
+            HudLabel(
+                text = label,
+                color = palette.text,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            if (tabPosition != null) {
+                Text(
+                    text = " $tabPosition",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.text.copy(alpha = 0.65f),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            Text(
+                text = " ▾",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accent,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/** The workspace ("Terminal Group") pills of the wide HUD, with the `+ Group` button. The area scrolls. */
+@Composable
+private fun WorkspacePills(
+    workspaces: List<ClientShellWorkspace>,
+    activeWorkspaceId: String?,
+    onFocusWorkspace: (workspaceId: String) -> Unit,
+    onCreateWorkspace: (label: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalBisonPalette.current
+    Row(
+        modifier = modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        workspaces.forEachIndexed { idx, ws ->
+            key(ws.workspaceId) {
+                val isFocused = ws.workspaceId == activeWorkspaceId
+                val wsStatusColor = when (ws.agentStatus) {
+                    AgentStatus.Blocked -> palette.red
+                    AgentStatus.Working -> palette.accent
+                    AgentStatus.Done -> palette.green
+                    else -> null
+                }
+                HudPillSurface(
+                    tag = "hudWorkspacePill_${ws.workspaceId}",
+                    onClick = { onFocusWorkspace(ws.workspaceId) },
+                    color = if (isFocused) palette.accent else palette.terminalBg,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .border(
+                                width = 1.dp,
+                                color = if (isFocused) {
+                                    palette.accent
+                                } else {
+                                    wsStatusColor ?: palette.text.copy(alpha = 0.16f)
+                                },
+                                shape = RoundedCornerShape(HudPillCorner),
+                            )
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (wsStatusColor != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .background(
+                                        if (isFocused) palette.terminalBg else wsStatusColor,
+                                        CircleShape,
+                                    )
+                            )
+                        }
+                        HudLabel(
+                            text = "${idx + 1}: ${ws.label}",
+                            color = if (isFocused) palette.terminalBg else palette.text,
+                            fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Quick + Workspace button
+        HudPillSurface(
+            tag = "hudNewWorkspacePill",
+            onClick = { onCreateWorkspace("space-${workspaces.size + 1}") },
+        ) {
+            HudLabel(
+                text = "+ Group",
+                color = palette.accent,
+                modifier = Modifier
+                    .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(HudPillCorner))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+            )
+        }
+    }
+}
+
+/**
+ * An action of the HUD. The wide HUD shows the symbol and the label. The compact HUD shows only the symbol, and
+ * the label is then the content description.
+ */
+@Composable
+private fun HudActionButton(
+    glyph: String,
+    label: String,
+    isCompact: Boolean,
+    tag: String,
+    onClick: () -> Unit,
+    fontWeight: FontWeight? = null,
+) {
+    val palette = LocalBisonPalette.current
+    val border = Modifier.border(1.dp, palette.text.copy(alpha = 0.20f), RoundedCornerShape(HudPillCorner))
+    HudPillSurface(tag = tag, onClick = onClick) {
+        if (isCompact) {
+            Box(
+                modifier = border.sizeIn(
+                    minWidth = CompactHudButtonMinWidth,
+                    minHeight = CompactHudButtonMinHeight,
+                ),
+                contentAlignment = Alignment.Center,
+            ) {
+                HudGlyph(glyph = glyph, description = label, color = palette.text, fontWeight = fontWeight)
+            }
+        } else {
+            HudLabel(
+                text = "$glyph $label",
+                color = palette.text,
+                fontWeight = fontWeight,
+                modifier = border.padding(horizontal = 8.dp, vertical = 5.dp),
+            )
+        }
+    }
+}
+
+/** The actions at the end of row 1: Update, Keyboard, Splits, and Agents. Each one has a fixed size. */
+@Composable
+private fun HudActions(
+    isCompact: Boolean,
+    federatedAgents: List<FederatedAgentItem>,
+    availableUpdateVersion: String?,
+    onAcknowledgeUpdate: () -> Unit,
+    onRequestKeyboard: () -> Unit,
+    onSplitRight: () -> Unit,
+    onSplitDown: () -> Unit,
+    onTogglePaneZoom: () -> Unit,
+    onClosePane: () -> Unit,
+    onToggleAgentDrawer: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
     var showSplitMenu by remember { mutableStateOf(false) }
 
-    val activeWorkspace = remember(workspaces, focusedWorkspaceId) {
-        workspaces.firstOrNull { it.workspaceId == focusedWorkspaceId }
-            ?: workspaces.firstOrNull { it.focused }
-            ?: workspaces.firstOrNull()
-    }
-    val workspaceTabs = remember(tabs, activeWorkspace) {
-        tabs.filter { activeWorkspace == null || it.workspaceId == activeWorkspace.workspaceId }
-            .ifEmpty { tabs }
-    }
-    val activeTab = remember(workspaceTabs, focusedTabId) {
-        workspaceTabs.firstOrNull { it.tabId == focusedTabId }
-            ?: workspaceTabs.firstOrNull { it.focused }
-            ?: workspaceTabs.firstOrNull()
-    }
-    val activeTabPanes = remember(panes, activeTab) {
-        panes.filter { activeTab == null || it.tabId == activeTab.tabId }
-    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (availableUpdateVersion != null) {
+            val updateLabel = stringResource(Res.string.frame_update_available, availableUpdateVersion)
+            val updateBorder = Modifier.border(
+                1.dp,
+                palette.accent.copy(alpha = 0.50f),
+                RoundedCornerShape(HudPillCorner),
+            )
+            HudPillSurface(
+                tag = UPDATE_AVAILABLE_TAG,
+                onClick = onAcknowledgeUpdate,
+                color = palette.accent.copy(alpha = 0.20f),
+            ) {
+                if (isCompact) {
+                    Box(
+                        modifier = updateBorder.sizeIn(
+                            minWidth = CompactHudButtonMinWidth,
+                            minHeight = CompactHudButtonMinHeight,
+                        ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        HudGlyph(
+                            glyph = "↑",
+                            description = updateLabel,
+                            color = palette.accent,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                } else {
+                    HudLabel(
+                        text = "↑ $updateLabel",
+                        color = palette.accent,
+                        fontWeight = FontWeight.Bold,
+                        modifier = updateBorder.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
 
+        // Soft Keyboard Button. The wide HUD keeps its short label. The compact HUD has the full description.
+        HudActionButton(
+            glyph = "⌨",
+            label = if (isCompact) stringResource(Res.string.hud_keyboard_description) else "Keybd",
+            isCompact = isCompact,
+            tag = "hudKeyboardButton",
+            onClick = onRequestKeyboard,
+            fontWeight = FontWeight.SemiBold,
+        )
+
+        // Split Pill (`◫ Splits`)
+        Box {
+            HudActionButton(
+                glyph = "◫",
+                label = stringResource(Res.string.hud_splits_pill_label),
+                isCompact = isCompact,
+                tag = "hudSplitPill",
+                onClick = { showSplitMenu = true },
+            )
+
+            DropdownMenu(
+                expanded = showSplitMenu,
+                onDismissRequest = { showSplitMenu = false },
+                modifier = Modifier.background(palette.panelBg),
+            ) {
+                DropdownMenuItem(
+                    text = { Text("◫ " + stringResource(Res.string.hud_split_right), color = palette.text) },
+                    onClick = {
+                        showSplitMenu = false
+                        onSplitRight()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("⊟ " + stringResource(Res.string.hud_split_down), color = palette.text) },
+                    onClick = {
+                        showSplitMenu = false
+                        onSplitDown()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("⤢ " + stringResource(Res.string.hud_pane_zoom_toggle), color = palette.accent) },
+                    onClick = {
+                        showSplitMenu = false
+                        onTogglePaneZoom()
+                    },
+                )
+                HorizontalDivider(color = palette.text.copy(alpha = 0.14f))
+                DropdownMenuItem(
+                    text = { Text("✕ " + stringResource(Res.string.hud_pane_close), color = palette.red) },
+                    onClick = {
+                        showSplitMenu = false
+                        onClosePane()
+                    },
+                )
+            }
+        }
+
+        AgentAttentionPill(
+            isCompact = isCompact,
+            federatedAgents = federatedAgents,
+            onClick = onToggleAgentDrawer,
+        )
+    }
+}
+
+/** The agent pill: the counts of the agents that need attention, and the `☰` symbol that opens the drawer. */
+@Composable
+private fun AgentAttentionPill(
+    isCompact: Boolean,
+    federatedAgents: List<FederatedAgentItem>,
+    onClick: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
     val blockedCount = remember(federatedAgents) {
         federatedAgents.count { it.agent.agentStatus == AgentStatus.Blocked }
     }
@@ -141,728 +696,223 @@ fun ZenCanvasTopHud(
     val doneCount = remember(federatedAgents) {
         federatedAgents.count { it.agent.agentStatus == AgentStatus.Done }
     }
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(palette.panelBg)
-            .alpha(hudOpacity),
-    ) {
-        // Row 1: Back | Host Pill | 1-Tap Workspace ("Terminal Group") Pills | Keyboard, Splits, Agents
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            // Back to Hosts button
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onOpenMachineFederation() }
-                    .testTag("hudBackToHostsButton"),
-                shape = RoundedCornerShape(10.dp),
-                color = palette.terminalBg,
-            ) {
-                Text(
-                    text = "‹ Hosts",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.accent,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                )
-            }
-
-            // Compact Host & Transport Pill
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { showHostWorkspaceSheet = true }
-                    .testTag("hudHostSwitcherPill"),
-                shape = RoundedCornerShape(10.dp),
-                color = palette.terminalBg,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .border(1.dp, palette.text.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val dotColor = when (roamingStatus) {
-                        RoamingStatus.Healthy -> palette.green
-                        RoamingStatus.SurfaceParked -> palette.accent
-                        RoamingStatus.RoamingReconnect -> palette.red
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .background(dotColor, CircleShape)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = activeMachine?.name ?: "host",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.text,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                    if (activeBackbone != null) {
-                        Text(
-                            text = " · ${pollTimeText(activeBackbone)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.text.copy(alpha = 0.65f),
-                            maxLines = 1,
-                        )
-                    }
-                    Text(
-                        text = " ▾",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.accent,
-                    )
-                }
-            }
-
-            // Horizontally Scrollable 1-Tap Workspace ("Terminal Group") Pills
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                workspaces.forEachIndexed { idx, ws ->
-                    key(ws.workspaceId) {
-                        val isFocused = ws.workspaceId == (activeWorkspace?.workspaceId ?: focusedWorkspaceId)
-                        val wsStatusColor = when (ws.agentStatus) {
-                            AgentStatus.Blocked -> palette.red
-                            AgentStatus.Working -> palette.accent
-                            AgentStatus.Done -> palette.green
-                            else -> null
-                        }
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onFocusWorkspace(ws.workspaceId) }
-                                .testTag("hudWorkspacePill_${ws.workspaceId}"),
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isFocused) palette.accent else palette.terminalBg,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (isFocused) palette.accent else (wsStatusColor ?: palette.text.copy(alpha = 0.16f)),
-                                        shape = RoundedCornerShape(10.dp),
-                                    )
-                                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                if (wsStatusColor != null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .background(
-                                                if (isFocused) palette.terminalBg else wsStatusColor,
-                                                CircleShape,
-                                            )
-                                    )
-                                }
-                                Text(
-                                    text = "${idx + 1}: ${ws.label}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isFocused) palette.terminalBg else palette.text,
-                                    fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Quick + Workspace button
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onCreateWorkspace("space-${workspaces.size + 1}") }
-                        .testTag("hudNewWorkspacePill"),
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.terminalBg,
-                ) {
-                    Text(
-                        text = "+ Group",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.accent,
-                        modifier = Modifier
-                            .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                    )
-                }
-            }
-
-            // Right Action Buttons: Update | Keyboard | Splits | Agents
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                if (availableUpdateVersion != null) {
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onAcknowledgeUpdate() }
-                            .testTag(UPDATE_AVAILABLE_TAG),
-                        shape = RoundedCornerShape(10.dp),
-                        color = palette.accent.copy(alpha = 0.20f),
-                    ) {
-                        Text(
-                            text = "↑ " + stringResource(Res.string.frame_update_available, availableUpdateVersion),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.accent,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            modifier = Modifier
-                                .border(1.dp, palette.accent.copy(alpha = 0.50f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-
-                // Soft Keyboard Button
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onRequestKeyboard() }
-                        .testTag("hudKeyboardButton"),
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.terminalBg,
-                ) {
-                    Text(
-                        text = "⌨ Keybd",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.text,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .border(1.dp, palette.text.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                    )
-                }
-
-                // Split Pill (`◫ Splits`)
-                Box {
-                    Surface(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { showSplitMenu = true }
-                            .testTag("hudSplitPill"),
-                        shape = RoundedCornerShape(10.dp),
-                        color = palette.terminalBg,
-                    ) {
-                        Text(
-                            text = "◫ " + stringResource(Res.string.hud_splits_pill_label),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.text,
-                            modifier = Modifier
-                                .border(1.dp, palette.text.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                        )
-                    }
-
-                    DropdownMenu(
-                        expanded = showSplitMenu,
-                        onDismissRequest = { showSplitMenu = false },
-                        modifier = Modifier.background(palette.panelBg),
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("◫ " + stringResource(Res.string.hud_split_right), color = palette.text) },
-                            onClick = {
-                                showSplitMenu = false
-                                onSplitRight()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("⊟ " + stringResource(Res.string.hud_split_down), color = palette.text) },
-                            onClick = {
-                                showSplitMenu = false
-                                onSplitDown()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("⤢ " + stringResource(Res.string.hud_pane_zoom_toggle), color = palette.accent) },
-                            onClick = {
-                                showSplitMenu = false
-                                onTogglePaneZoom()
-                            },
-                        )
-                        HorizontalDivider(color = palette.text.copy(alpha = 0.14f))
-                        DropdownMenuItem(
-                            text = { Text("✕ " + stringResource(Res.string.hud_pane_close), color = palette.red) },
-                            onClick = {
-                                showSplitMenu = false
-                                onClosePane()
-                            },
-                        )
-                    }
-                }
-
-                // Agent Attention Pill
-                val agentBorderColor = when {
-                    blockedCount > 0 -> palette.red
-                    doneCount > 0 -> palette.green
-                    workingCount > 0 -> palette.accent
-                    else -> palette.text.copy(alpha = 0.22f)
-                }
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onToggleAgentDrawer() }
-                        .testTag("hudAgentAttentionPill"),
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.terminalBg,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .border(1.2.dp, agentBorderColor, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (blockedCount > 0) {
-                            Text(
-                                text = "🔴$blockedCount ",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.red,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        if (workingCount > 0) {
-                            Text(
-                                text = "🟠$workingCount ",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.accent,
-                            )
-                        } else if (doneCount > 0) {
-                            Text(
-                                text = "🟢$doneCount ",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.green,
-                            )
-                        }
-                        Text(
-                            text = "☰ " + stringResource(Res.string.hud_agents_pill_label),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.text,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Row 2: Tabs within the Active Workspace + Panes within the Active Tab
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.terminalBg.copy(alpha = 0.55f))
-                .padding(horizontal = 8.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Tabs:",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.text.copy(alpha = 0.55f),
-                )
-                workspaceTabs.forEach { tab ->
-                    key(tab.tabId) {
-                        val isTabFocused = tab.tabId == (activeTab?.tabId ?: focusedTabId)
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onFocusTab(tab.tabId) }
-                                .testTag("hudTabPill_${tab.tabId}"),
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (isTabFocused) palette.accent.copy(alpha = 0.22f) else palette.panelBg,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (isTabFocused) palette.accent else palette.text.copy(alpha = 0.14f),
-                                        shape = RoundedCornerShape(8.dp),
-                                    )
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = "${tab.number}: ${tab.label}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isTabFocused) palette.accent else palette.text.copy(alpha = 0.85f),
-                                    fontWeight = if (isTabFocused) FontWeight.Bold else FontWeight.Normal,
-                                    maxLines = 1,
-                                )
-                                if (workspaceTabs.size > 1 && isTabFocused) {
-                                    Text(
-                                        text = "✕",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.red,
-                                        modifier = Modifier.clickable { onCloseTab(tab.tabId) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // + Tab button
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onCreateTab(null) }
-                        .testTag("hudNewTabPill"),
-                    shape = RoundedCornerShape(8.dp),
-                    color = palette.panelBg,
-                ) {
-                    Text(
-                        text = "+ Tab",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.accent,
-                        modifier = Modifier
-                            .border(1.dp, palette.accent.copy(alpha = 0.30f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-            }
-
-            // If active tab has multiple panes, show 1-tap pane switcher pills
-            if (activeTabPanes.size > 1) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(start = 8.dp),
-                ) {
-                    Text(
-                        text = "Panes:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.text.copy(alpha = 0.55f),
-                    )
-                    activeTabPanes.forEachIndexed { idx, pane ->
-                        key(pane.paneId) {
-                            val isPaneFocused = pane.paneId == focusedPaneId || pane.focused
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { onFocusPane(pane.paneId) }
-                                    .testTag("hudPanePill_${pane.paneId}"),
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (isPaneFocused) palette.accent else palette.panelBg,
-                            ) {
-                                Text(
-                                    text = "#${idx + 1} ${pane.label.ifBlank { pane.paneId }}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isPaneFocused) palette.terminalBg else palette.text,
-                                    fontWeight = if (isPaneFocused) FontWeight.Bold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(color = palette.text.copy(alpha = 0.14f), thickness = 1.dp)
+    val agentBorderColor = when {
+        blockedCount > 0 -> palette.red
+        doneCount > 0 -> palette.green
+        workingCount > 0 -> palette.accent
+        else -> palette.text.copy(alpha = 0.22f)
     }
+    val agentsLabel = stringResource(Res.string.hud_agents_pill_label)
 
-    if (showHostWorkspaceSheet) {
-        HostWorkspacePopoverSheet(
-            activeMachine = activeMachine,
-            knownMachines = knownMachines,
-            workspaces = workspaces,
-            tabs = workspaceTabs,
-            focusedWorkspaceId = activeWorkspace?.workspaceId,
-            focusedTabId = focusedTabId,
-            onDismiss = { showHostWorkspaceSheet = false },
-            onSelectMachine = { id ->
-                showHostWorkspaceSheet = false
-                onSelectMachine(id)
-            },
-            onOpenMachineFederation = {
-                showHostWorkspaceSheet = false
-                onOpenMachineFederation()
-            },
-            onFocusWorkspace = { id ->
-                showHostWorkspaceSheet = false
-                onFocusWorkspace(id)
-            },
-            onCreateWorkspace = { label ->
-                showHostWorkspaceSheet = false
-                onCreateWorkspace(label)
-            },
-            onCreateWorktree = { branch ->
-                showHostWorkspaceSheet = false
-                onCreateWorktree(branch)
-            },
-            onFocusTab = { id ->
-                showHostWorkspaceSheet = false
-                onFocusTab(id)
-            },
-            onCreateTab = { label ->
-                showHostWorkspaceSheet = false
-                onCreateTab(label)
-            },
-            onCloseTab = { id ->
-                onCloseTab(id)
-            },
-        )
+    HudPillSurface(tag = "hudAgentAttentionPill", onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .border(1.2.dp, agentBorderColor, RoundedCornerShape(HudPillCorner))
+                .then(
+                    if (isCompact) {
+                        Modifier.sizeIn(
+                            minWidth = CompactHudButtonMinWidth,
+                            minHeight = CompactHudButtonMinHeight,
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (blockedCount > 0) {
+                HudLabel(text = "🔴$blockedCount ", color = palette.red, fontWeight = FontWeight.Bold)
+            }
+            if (workingCount > 0) {
+                HudLabel(text = "🟠$workingCount ", color = palette.accent)
+            } else if (doneCount > 0) {
+                HudLabel(text = "🟢$doneCount ", color = palette.green)
+            }
+            if (isCompact) {
+                HudGlyph(glyph = "☰", description = agentsLabel, color = palette.text)
+            } else {
+                HudLabel(text = "☰ $agentsLabel", color = palette.text)
+            }
+        }
+    }
+}
+
+/**
+ * Row 2 of the HUD: one strip with the tabs of the active workspace and the panes of the active tab.
+ *
+ * The strip scrolls when its content is wider than the screen, so each pill stays reachable. When the content is
+ * narrower, the tabs are at the start and the panes are at the end. With [shortPaneLabels], only the pane with the
+ * focus shows its label, and each other pane shows its number.
+ */
+@Composable
+private fun TabAndPaneStrip(
+    selection: HudSelection,
+    focusedPaneId: String?,
+    shortPaneLabels: Boolean,
+    onFocusTab: (tabId: String) -> Unit,
+    onCreateTab: (label: String?) -> Unit,
+    onCloseTab: (tabId: String) -> Unit,
+    onFocusPane: (paneId: String) -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    val workspaceTabs = selection.workspaceTabs
+    val activeTabPanes = selection.activeTabPanes
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.terminalBg.copy(alpha = 0.55f))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StripCaption("Tabs:")
+            workspaceTabs.forEach { tab ->
+                key(tab.tabId) {
+                    TabPill(
+                        tab = tab,
+                        isFocused = tab.tabId == selection.activeTab?.tabId,
+                        canClose = workspaceTabs.size > 1,
+                        onFocusTab = onFocusTab,
+                        onCloseTab = onCloseTab,
+                    )
+                }
+            }
+
+            // + Tab button
+            HudPillSurface(
+                tag = "hudNewTabPill",
+                onClick = { onCreateTab(null) },
+                color = palette.panelBg,
+                corner = HudStripPillCorner,
+            ) {
+                Text(
+                    text = "+ Tab",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .border(1.dp, palette.accent.copy(alpha = 0.30f), RoundedCornerShape(HudStripPillCorner))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                )
+            }
+        }
+
+        // If the active tab has more than one pane, show 1-tap pane switcher pills
+        if (activeTabPanes.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 12.dp),
+            ) {
+                StripCaption("Panes:")
+                activeTabPanes.forEachIndexed { idx, pane ->
+                    key(pane.paneId) {
+                        PanePill(
+                            pane = pane,
+                            number = idx + 1,
+                            isFocused = pane.paneId == focusedPaneId || pane.focused,
+                            shortLabel = shortPaneLabels,
+                            onFocusPane = onFocusPane,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun HostWorkspacePopoverSheet(
-    activeMachine: HostMachine?,
-    knownMachines: List<HostMachine>,
-    workspaces: List<ClientShellWorkspace>,
-    tabs: List<ClientShellTab>,
-    focusedWorkspaceId: String?,
-    focusedTabId: String?,
-    onDismiss: () -> Unit,
-    onSelectMachine: (String) -> Unit,
-    onOpenMachineFederation: () -> Unit,
-    onFocusWorkspace: (String) -> Unit,
-    onCreateWorkspace: (String) -> Unit,
-    onCreateWorktree: (String) -> Unit,
-    onFocusTab: (String) -> Unit,
-    onCreateTab: (String?) -> Unit,
-    onCloseTab: (String) -> Unit,
+private fun StripCaption(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = LocalBisonPalette.current.text.copy(alpha = 0.55f),
+        maxLines = 1,
+        softWrap = false,
+    )
+}
+
+@Composable
+private fun TabPill(
+    tab: ClientShellTab,
+    isFocused: Boolean,
+    canClose: Boolean,
+    onFocusTab: (tabId: String) -> Unit,
+    onCloseTab: (tabId: String) -> Unit,
 ) {
     val palette = LocalBisonPalette.current
-    var newWorkspaceName by remember { mutableStateOf("") }
-    var newWorktreeBranch by remember { mutableStateOf("") }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
+    HudPillSurface(
+        tag = "hudTabPill_${tab.tabId}",
+        onClick = { onFocusTab(tab.tabId) },
+        color = if (isFocused) palette.accent.copy(alpha = 0.22f) else palette.panelBg,
+        corner = HudStripPillCorner,
+    ) {
+        Row(
             modifier = Modifier
-                .widthIn(min = 380.dp, max = 560.dp)
-                .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(20.dp)),
-            shape = RoundedCornerShape(20.dp),
-            color = palette.panelBg,
-            tonalElevation = 8.dp,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                // Header: Host Fleet Switcher
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Hosts, Workspaces & Tabs",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = palette.text,
-                    )
-                    TextButton(onClick = onOpenMachineFederation) {
-                        Text("All Machines ›", color = palette.accent)
-                    }
-                }
-
-                // Connected / Known Hosts row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    knownMachines.forEach { machine ->
-                        val isSelected = machine.id == activeMachine?.id
-                        OutlinedButton(
-                            onClick = { onSelectMachine(machine.id) },
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (isSelected) palette.accent.copy(alpha = 0.20f) else palette.terminalBg,
-                                contentColor = if (isSelected) palette.accent else palette.text,
-                            ),
-                        ) {
-                            Text(machine.name, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal)
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = palette.text.copy(alpha = 0.14f))
-
-                // Workspaces & Git Worktrees
-                Text(
-                    text = "Workspaces & Git Worktrees",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.text,
+                .border(
+                    width = 1.dp,
+                    color = if (isFocused) palette.accent else palette.text.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(HudStripPillCorner),
                 )
-                workspaces.forEach { ws ->
-                    val isFocused = ws.workspaceId == focusedWorkspaceId || ws.focused
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (isFocused) palette.accent.copy(alpha = 0.16f) else palette.terminalBg.copy(alpha = 0.6f)
-                            )
-                            .clickable { onFocusWorkspace(ws.workspaceId) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text(
-                                text = ws.label,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (isFocused) palette.accent else palette.text,
-                                fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Normal,
-                            )
-                            val branchText = ws.branch ?: ws.worktree?.label
-                            if (!branchText.isNullOrBlank()) {
-                                Text(
-                                    text = "⎇ $branchText",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.mauve,
-                                )
-                            }
-                        }
-                        if (ws.agentStatus != AgentStatus.Unknown) {
-                            Text(
-                                text = ws.agentStatus.wireName.uppercase(),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = when (ws.agentStatus) {
-                                    AgentStatus.Blocked -> palette.red
-                                    AgentStatus.Working -> palette.accent
-                                    AgentStatus.Done -> palette.green
-                                    else -> palette.text.copy(alpha = 0.6f)
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // Quick Create Workspace / Git Worktree
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = newWorkspaceName,
-                        onValueChange = { newWorkspaceName = it },
-                        placeholder = { Text(stringResource(Res.string.hud_workspace_create), fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            onCreateWorkspace(newWorkspaceName.ifBlank { "workspace-${workspaces.size + 1}" })
-                            newWorkspaceName = ""
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.terminalBg),
-                    ) {
-                        Text("+ Space")
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = newWorktreeBranch,
-                        onValueChange = { newWorktreeBranch = it },
-                        placeholder = { Text(stringResource(Res.string.hud_worktree_create) + " (branch)", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            if (newWorktreeBranch.isNotBlank()) {
-                                onCreateWorktree(newWorktreeBranch.trim())
-                                newWorktreeBranch = ""
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.mauve, contentColor = palette.terminalBg),
-                    ) {
-                        Text("+ Worktree")
-                    }
-                }
-
-                HorizontalDivider(color = palette.text.copy(alpha = 0.14f))
-
-                // Tabs in Active Workspace
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Tabs (${tabs.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = palette.text,
-                    )
-                    TextButton(onClick = { onCreateTab(null) }) {
-                        Text("+ " + stringResource(Res.string.hud_tab_create), color = palette.accent)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    tabs.forEach { tab ->
-                        val isFocused = tab.tabId == focusedTabId || tab.focused
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isFocused) palette.accent.copy(alpha = 0.22f) else palette.terminalBg,
-                            modifier = Modifier.clickable { onFocusTab(tab.tabId) },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "${tab.number}: ${tab.label}",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (isFocused) palette.accent else palette.text,
-                                )
-                                if (tabs.size > 1) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "✕",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = palette.red,
-                                        modifier = Modifier.clickable { onCloseTab(tab.tabId) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    TextButton(onClick = onDismiss) {
-                        Text(stringResource(Res.string.common_close), color = palette.text)
-                    }
-                }
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "${tab.number}: ${tab.label}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isFocused) palette.accent else palette.text.copy(alpha = 0.85f),
+                fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (canClose && isFocused) {
+                Text(
+                    text = "✕",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.red,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.clickable { onCloseTab(tab.tabId) },
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun PanePill(
+    pane: ClientShellPane,
+    number: Int,
+    isFocused: Boolean,
+    shortLabel: Boolean,
+    onFocusPane: (paneId: String) -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    val label = if (shortLabel && !isFocused) "#$number" else "#$number ${pane.label.ifBlank { pane.paneId }}"
+    HudPillSurface(
+        tag = "hudPanePill_${pane.paneId}",
+        onClick = { onFocusPane(pane.paneId) },
+        color = if (isFocused) palette.accent else palette.panelBg,
+        corner = HudStripPillCorner,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isFocused) palette.terminalBg else palette.text,
+            fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+        )
     }
 }
