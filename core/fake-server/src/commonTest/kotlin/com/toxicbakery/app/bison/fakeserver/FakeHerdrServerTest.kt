@@ -784,6 +784,22 @@ class FakeHerdrServerTest {
         assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > a" })
         assertEquals(pane.rect.x.toInt() + 10, assertNotNull(frame.frame.cursor).x.toInt())
     }
+
+    @Test
+    fun paneTitleIsTheAgentNameThenThePaneLabel() = runTest {
+        val fixture = FakeServerFixture()
+
+        // Panes 1 and 3 have an agent. Pane 2 has no agent, so its title is its label.
+        assertEquals(
+            listOf("Claude Code", "SSH Session · Pane #2", "Gemini CLI"),
+            fixture.frame().panes.map { it.title },
+        )
+        assertEquals(listOf("Codex CLI"), fixture.frame(FakeHerdrServer.GPU_RIG_ID).panes.map { it.title })
+
+        // After the close of the pane of an agent, no pane has the name of that agent.
+        fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
+        assertEquals(listOf("SSH Session · Pane #2", "Gemini CLI"), fixture.frame().panes.map { it.title })
+    }
 }
 
 /** A simulated server with the seeded demo machines, and the buses that it writes to. */

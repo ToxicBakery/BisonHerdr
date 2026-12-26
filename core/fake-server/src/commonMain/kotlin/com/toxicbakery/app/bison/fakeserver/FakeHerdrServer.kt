@@ -1498,6 +1498,7 @@ class FakeHerdrServer(
         var cursor: CursorState? = null
         val surfacePanes = layout.panes.map { layoutPane ->
             val rect = layoutPane.rect
+            val agent = snapshot.agents.firstOrNull { it.paneId == layoutPane.paneId }
             val paneRows = writeLinesIntoRect(
                 cells = cells,
                 gridCols = totalCols,
@@ -1525,9 +1526,11 @@ class FakeHerdrServer(
                 ),
                 focused = layoutPane.focused,
                 zoomed = layout.zoomed,
-                title = snapshot.panes.firstOrNull { it.paneId == layoutPane.paneId }?.label ?: layoutPane.paneId,
-                agentStatus = snapshot.agents.firstOrNull { it.paneId == layoutPane.paneId }?.agentStatus
-                    ?: AgentStatus.Unknown,
+                // The title has the order of `RealHerdrSshClient`: the agent name, the pane label, the pane id.
+                title = agent?.displayAgent?.takeIf { it.isNotBlank() }
+                    ?: snapshot.panes.firstOrNull { it.paneId == layoutPane.paneId }?.label
+                    ?: layoutPane.paneId,
+                agentStatus = agent?.agentStatus ?: AgentStatus.Unknown,
             )
         }
 
