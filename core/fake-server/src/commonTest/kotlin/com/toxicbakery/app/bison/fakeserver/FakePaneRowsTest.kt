@@ -170,4 +170,69 @@ class FakePaneRowsTest {
         assertTrue(cells.all { it.fg == 7u && it.isBold && it.isPredictedEcho })
         assertTrue(plain("a").none { it.isBold || it.isPredictedEcho })
     }
+
+    @Test
+    fun codePointAboveTheBasicPlaneGivesOneCell() {
+        // U+1F600 is the surrogate pair D83D DE00.
+        val cells = plain("a\uD83D\uDE00b")
+
+        assertEquals(listOf("a", "\uD83D\uDE00", "b"), cells.map { it.symbol })
+
+        // The pair stays in one cell when the line wraps.
+        val rows = layoutPaneRows(listOf(plain("ab\uD83D\uDE00cd")), width = 3, height = 5)
+        assertEquals(listOf("ab\uD83D\uDE00", "cd"), rows.texts())
+        assertEquals(listOf(3, 2), rows.rows.map { it.size })
+    }
+
+    @Test
+    fun halfOfASurrogatePairGivesOneCell() {
+        assertEquals(listOf("a", "\uD83D"), plain("a\uD83D").map { it.symbol })
+        assertEquals(listOf("\uDE00", "a"), plain("\uDE00a").map { it.symbol })
+    }
+
+    @Test
+    fun controlCharactersGiveNoCell() {
+        assertEquals(listOf("a", "b", "c"), plain("a\u0007b\u007Fc\r\u0008").map { it.symbol })
+        // The escape character gives no cell. The simulated server does not read the escape sequence.
+        assertEquals(listOf("[", "1", "m", "x"), plain("\u001B[1mx").map { it.symbol })
+    }
+
+    @Test
+    fun zeroWidthCharactersGiveNoCell() {
+        // U+0301 is a non-spacing mark, U+20DD is an enclosing mark, and U+00AD is a format character.
+        assertEquals(listOf("e", "a", "b"), plain("e\u0301a\u20DDb\u00AD").map { it.symbol })
+        // A variation selector, a zero-width space, and the two zero-width joiners.
+        assertEquals(listOf("a", "b", "c"), plain("a\uFE0Fb\u200B\u200Cc\u200D").map { it.symbol })
+
+        assertTrue(isZeroWidth(0x0301))
+        assertTrue(isZeroWidth(0xFE00))
+        assertTrue(isZeroWidth(0x200D))
+        assertFalse(isZeroWidth('a'.code))
+        assertFalse(isZeroWidth(0x2500))
+        // A code point above U+FFFF has no category here.
+        assertFalse(isZeroWidth(0x1F600))
+    }
+
+    @Test
+    fun tabGivesPlainBlanksToTheNextTabStop() {
+        val cells = bold("a\tbcd\te\t")
+
+        assertEquals("a   bcd e   ", cells.joinToString("") { it.symbol })
+        assertEquals(
+            listOf(true, false, false, false, true, true, true, false, true, false, false, false),
+            cells.map { it.isBold },
+        )
+        assertEquals(listOf(" ", " ", " ", " ", "x"), plain("\tx").map { it.symbol })
+    }
+
+    @Test
+    fun lineHasAMaximumOf512Cells() {
+        assertEquals(512, StyledLine.MAX_LINE_CELLS)
+        assertEquals(512, plain("x".repeat(600)).size)
+        assertEquals(512, plain("x".repeat(511) + "\tyz").size)
+        assertEquals(512, plain("\uD83D\uDE00".repeat(600)).size)
+
+        val rows = layoutPaneRows(listOf(plain("x".repeat(600))), width = 100, height = 10)
+        assertEquals(listOf(100, 100, 100, 100, 100, 12), rows.rows.map { it.size })
+    }
 }

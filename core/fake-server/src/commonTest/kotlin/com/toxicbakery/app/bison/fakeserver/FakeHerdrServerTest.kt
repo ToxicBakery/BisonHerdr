@@ -764,6 +764,26 @@ class FakeHerdrServerTest {
         assertEquals(listOf("w1:p1", "w1:p2"), fixture.frame("demo-adhoc").panes.map { it.paneId })
         assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
     }
+
+    @Test
+    fun typedCodePointAboveTheBasicPlaneIsOneCellAndOneBackspace() = runTest {
+        val fixture = FakeServerFixture()
+        // U+1F600 is the surrogate pair D83D DE00.
+        val input = "{\"type\":\"text\",\"text\":\"a\uD83D\uDE00\"}"
+
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", input))
+
+        var frame = fixture.frame()
+        val pane = frame.panes.first { it.paneId == "w1:p1" }
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > a\uD83D\uDE00" })
+        // The prompt has 9 cells, and the typed text has 2 cells.
+        assertEquals(pane.rect.x.toInt() + 11, assertNotNull(frame.frame.cursor).x.toInt())
+
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"key","code":"backspace"}"""))
+        frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > a" })
+        assertEquals(pane.rect.x.toInt() + 10, assertNotNull(frame.frame.cursor).x.toInt())
+    }
 }
 
 /** A simulated server with the seeded demo machines, and the buses that it writes to. */

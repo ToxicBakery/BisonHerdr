@@ -955,7 +955,11 @@ class FakeHerdrServer(
             lower.contains("backspace") -> {
                 val input = state.paneInputs[paneId].orEmpty()
                 if (input.isNotEmpty()) {
-                    state.paneInputs[paneId] = input.dropLast(1)
+                    // A surrogate pair is one character for the user, so Backspace removes the two units.
+                    val endsWithPair = input.length >= 2 &&
+                        input.last().isLowSurrogate() &&
+                        input[input.length - 2].isHighSurrogate()
+                    state.paneInputs[paneId] = input.dropLast(if (endsWithPair) 2 else 1)
                 }
             }
 
