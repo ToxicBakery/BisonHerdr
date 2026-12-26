@@ -179,7 +179,8 @@ class ReconnectStateViewModelTest {
         stateManager.setRoamingStatus(WORKBOX, RoamingStatus.RoamingReconnect)
         val viewModel = workspaceViewModel()
 
-        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerPrompt(prompt = "Queued while roaming"))
+        viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft("Queued while roaming"))
+        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
 
         assertEquals(listOf("Queued while roaming"), stateManager.queuedPromptsForMachine(WORKBOX).map { it.prompt })
         // The transport sends the queue after the reconnect. A request now would send the prompt two times.
@@ -191,7 +192,8 @@ class ReconnectStateViewModelTest {
         stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
         val viewModel = workspaceViewModel()
 
-        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerPrompt(prompt = "Run the tests"))
+        viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft("Run the tests"))
+        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
 
         assertEquals("Run the tests", assertIs<SshRequest.SubmitAgentPrompt>(nextRequest()).prompt)
         assertTrue(stateManager.queuedPromptsForMachine(WORKBOX).isEmpty())

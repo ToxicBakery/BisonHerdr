@@ -128,7 +128,6 @@ class WorkspaceTerminalViewModel(
         data class PressSpecialKey(val keyCode: ClientKeyCode) : Event
         data class TypeText(val text: String) : Event
         data object PressEnterKey : Event
-        data class SubmitPrompt(val prompt: String, val target: PromptTarget = PromptTarget.FocusedPane) : Event
         data object ApproveFocusedAgent : Event
         data object RejectFocusedAgent : Event
         data class ApproveFederatedAgent(val item: FederatedAgentItem) : Event
@@ -157,13 +156,6 @@ class WorkspaceTerminalViewModel(
         data class SelectionChanged(val selection: TerminalSelectionRange?) : Event
         data class CopySelection(val selection: TerminalSelectionRange) : Event
         data object AcknowledgeReleaseUpdate : Event
-
-        companion object {
-            fun SubmitComposerPrompt(
-                prompt: String,
-                target: PromptTarget = PromptTarget.FocusedPane,
-            ): SubmitPrompt = SubmitPrompt(prompt = prompt, target = target)
-        }
     }
 
     sealed interface Action {
@@ -376,10 +368,6 @@ class WorkspaceTerminalViewModel(
 
             Event.PressEnterKey -> {
                 handleEnterKeyPress()
-            }
-
-            is Event.SubmitPrompt -> {
-                handleSubmitPrompt(event.prompt, event.target)
             }
 
             Event.ApproveFocusedAgent -> {

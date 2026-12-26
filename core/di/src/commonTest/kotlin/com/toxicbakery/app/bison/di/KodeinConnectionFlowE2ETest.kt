@@ -340,21 +340,17 @@ class KodeinConnectionFlowE2ETest {
 
             // Test queuing a prompt while in RoamingReconnect and submitting a prompt when Healthy
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.RoamingReconnect)
-            workspaceVm.onEvent(
-                WorkspaceTerminalViewModel.Event.SubmitComposerPrompt(
-                    prompt = "Queued while roaming",
-                ),
-            )
+            workspaceVm.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft("Queued while roaming"))
+            workspaceVm.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
             assertEquals(1, workspaceVm.queuedPromptsForActiveMachine.value.size)
             assertEquals("Queued while roaming", workspaceVm.queuedPromptsForActiveMachine.value.single().prompt)
 
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.Healthy)
             sshStateManager.flushQueuedPrompts(machineId)
             workspaceVm.onEvent(
-                WorkspaceTerminalViewModel.Event.SubmitComposerPrompt(
-                    prompt = "Verify zero-warning Gradle and Cargo builds",
-                ),
+                WorkspaceTerminalViewModel.Event.UpdateComposerDraft("Verify zero-warning Gradle and Cargo builds"),
             )
+            workspaceVm.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
             val agentAfterPrompt = assertNotNull(workspaceVm.focusedPaneAgent())
             assertTrue(agentAfterPrompt.title?.contains("Verify zero-warning Gradle and Cargo builds") == true)
 
