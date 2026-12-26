@@ -31,6 +31,7 @@ import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
+import com.toxicbakery.app.bison.common.platform.hasHardwareKeyboard
 import com.toxicbakery.app.bison.common.screen.workspace.composable.AgentCommandCenterDrawer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.HostWorkspaceSheet
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptComposer
@@ -118,6 +119,7 @@ fun WorkspaceTerminalScreen(
         val fontSizeSp = activeMachine?.fontSizeSp ?: appSettings.defaultFontSizeSp
         val hudOpacity = if (state.isTypingHudFaded && appSettings.autoFadeHudWhileTyping) 0.85f else 1f
         var keyboardTriggerCount by remember { mutableIntStateOf(0) }
+        val hasHardwareKeyboard = hasHardwareKeyboard()
         val surfaceFocusedPaneId = activeSurfaceFrame?.panes?.firstOrNull { it.focused }?.paneId
         val focusedAgent = remember(activeSnapshot, surfaceFocusedPaneId) {
             activeSnapshot?.let { snap ->
@@ -247,6 +249,8 @@ fun WorkspaceTerminalScreen(
                                 fontSizeSp = fontSizeSp,
                                 predictiveEchoUnderlines = appSettings.predictiveEchoUnderlines,
                                 keyboardTriggerCount = keyboardTriggerCount,
+                                // The dialogs have their own window, so only the composer needs the focus here.
+                                holdsKeyboardFocus = hasHardwareKeyboard && !state.isComposerExpanded,
                                 selection = state.selectionRange,
                                 onPaneFocus = { paneId ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusPane(paneId))
@@ -405,6 +409,7 @@ fun WorkspaceTerminalScreen(
                             onRejectFocusedAgent = {
                                 viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
                             },
+                            takesFocus = hasHardwareKeyboard,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .then(

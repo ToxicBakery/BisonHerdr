@@ -43,6 +43,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -127,6 +128,11 @@ data class TerminalSelectionRange(
  *
  * The caller holds the text selection. The canvas draws [selection] and reports each change with
  * [onSelectionChanged]. Thus the caller can remove the selection, for example on system Back.
+ *
+ * With [holdsKeyboardFocus], the terminal gets the keyboard focus when it opens, and takes it back when a different
+ * control gets it. The caller sets it while the device has a hardware keyboard. If not, the keys of that keyboard go
+ * to the buttons around the terminal. Without a hardware keyboard, the focus also opens the software keyboard. Thus the
+ * terminal then gets the focus only from a tap on the canvas or from [keyboardTriggerCount].
  */
 @Composable
 fun TerminalSurfaceCanvas(
@@ -134,6 +140,7 @@ fun TerminalSurfaceCanvas(
     fontSizeSp: Float,
     predictiveEchoUnderlines: Boolean = true,
     keyboardTriggerCount: Int = 0,
+    holdsKeyboardFocus: Boolean = false,
     selection: TerminalSelectionRange? = null,
     onPaneFocus: (paneId: String) -> Unit = {},
     onPaneZoomToggle: (paneId: String) -> Unit = {},
@@ -178,6 +185,13 @@ fun TerminalSurfaceCanvas(
         if (keyboardTriggerCount > 0) {
             val _ = runCatching { focusRequester.requestFocus() }
             keyboardController?.show()
+        }
+    }
+
+    var hasKeyboardFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(holdsKeyboardFocus, hasKeyboardFocus) {
+        if (holdsKeyboardFocus && !hasKeyboardFocus) {
+            val _ = runCatching { focusRequester.requestFocus() }
         }
     }
 
@@ -366,6 +380,7 @@ fun TerminalSurfaceCanvas(
                 .size(1.dp)
                 .alpha(0.01f)
                 .focusRequester(focusRequester)
+                .onFocusChanged { hasKeyboardFocus = it.isFocused }
                 .testTag("terminalImeInput")
                 .onPreviewKeyEvent { keyEvent ->
                     if (keyEvent.type == KeyEventType.KeyDown) {
