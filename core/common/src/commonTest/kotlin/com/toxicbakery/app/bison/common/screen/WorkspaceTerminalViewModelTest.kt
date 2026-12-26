@@ -16,6 +16,7 @@ import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
 import com.toxicbakery.app.bison.ssh.SshRequest
 import com.toxicbakery.app.bison.ssh.SshRequestManager
 import com.toxicbakery.app.bison.ssh.SshStateManager
+import com.toxicbakery.app.bison.store.AppSettingsStore
 import com.toxicbakery.app.bison.store.InMemoryStoreIOProvider
 import com.toxicbakery.app.bison.store.MachineStore
 import kotlin.test.AfterTest
@@ -58,14 +59,24 @@ class WorkspaceTerminalViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun viewModel(): WorkspaceTerminalViewModel = WorkspaceTerminalViewModel(
+    private fun viewModel(
+        appSettingsStore: AppSettingsStore? = null,
+    ): WorkspaceTerminalViewModel = WorkspaceTerminalViewModel(
         machineId = WORKBOX,
         machineStore = machineStore,
         sshStateManager = stateManager,
         paneSurfaceBus = PaneSurfaceBus(),
         machineViewModelDelegate = MachineViewModelDelegateImpl(machineStore, requestManager, snapshotBus),
         agentActionDelegate = AgentActionDelegateImpl(requestManager, SemanticNotificationBus(), snapshotBus),
+        appSettingsStore = appSettingsStore,
     )
+
+    /** Returns a settings store in memory with the split-thumb bottom bar on or off. */
+    private suspend fun settingsStore(splitThumbLayoutEnabled: Boolean): AppSettingsStore {
+        val store = AppSettingsStore(InMemoryStoreIOProvider(), dispatcher = dispatcher)
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = splitThumbLayoutEnabled) }
+        return store
+    }
 
     /** Returns the next request, or null when no request comes in 1 s of test time. */
     private suspend fun nextRequest(): SshRequest? = withTimeoutOrNull(1_000) { requestManager.bus.first() }
@@ -333,6 +344,48 @@ class WorkspaceTerminalViewModelTest {
         assertNotEquals(WORKBOX_AGENT.paneId, request.paneId)
         assertNull(request.agentName)
         assertEquals("Run the tests", request.prompt)
+    }
+
+    @Test
+    fun theComposerClosesWhenTheBottomBarGoesOffAndBackThenLeavesTheScreen() = testScope.runTest {
+        val store = settingsStore(splitThumbLayoutEnabled = true)
+        val viewModel = viewModel(store)
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        viewModel.onEvent(Event.UpdateComposerDraft("Not sent"))
+        assertEquals(TerminalOverlay.Composer, viewModel.state.value.topOverlay)
+
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = false) }
+
+        val state = viewModel.state.value
+        assertFalse(state.isComposerExpanded)
+        // No overlay is open. The back handler of the screen is off, and Back leaves the screen.
+        assertNull(state.topOverlay)
+        assertEquals("Not sent", state.composerDraft)
+    }
+
+    @Test
+    fun theComposerDoesNotOpenWhileTheBottomBarIsOff() = testScope.runTest {
+        val viewModel = viewModel(settingsStore(splitThumbLayoutEnabled = false))
+
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+
+        assertFalse(viewModel.state.value.isComposerExpanded)
+        assertNull(viewModel.state.value.topOverlay)
+    }
+
+    @Test
+    fun theComposerStaysClosedWhenTheBottomBarGoesOnAgain() = testScope.runTest {
+        val store = settingsStore(splitThumbLayoutEnabled = true)
+        val viewModel = viewModel(store)
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = false) }
+
+        store.updateSettings { it.copy(splitThumbLayoutEnabled = true) }
+
+        assertFalse(viewModel.state.value.isComposerExpanded)
+        // The bar shows again, so the card can open.
+        viewModel.onEvent(Event.SetComposerExpanded(true))
+        assertTrue(viewModel.state.value.isComposerExpanded)
     }
 
     private fun agentItem(machineId: String) = FederatedAgentItem(

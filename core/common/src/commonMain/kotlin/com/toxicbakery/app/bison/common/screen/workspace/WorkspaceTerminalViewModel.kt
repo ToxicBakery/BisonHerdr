@@ -56,7 +56,10 @@ class WorkspaceTerminalViewModel(
         val isAgentDrawerOpen: Boolean = false,
         val isTypingHudFaded: Boolean = false,
         val selectionRange: TerminalSelectionRange? = null,
-        /** True while the expanded card of the prompt composer shows. */
+        /**
+         * True while the expanded card of the prompt composer shows. The card is a part of the split-thumb bottom
+         * bar. Thus the value is always false while `AppSettings.splitThumbLayoutEnabled` is false.
+         */
         val isComposerExpanded: Boolean = false,
         /** The text in the prompt composer. It stays when the card closes, and a sent prompt removes it. */
         val composerDraft: String = "",
@@ -256,6 +259,16 @@ class WorkspaceTerminalViewModel(
                     if (machineId != null) sendAction(Action.OpenConnectingMachine(machineId))
                 }
         }
+        // The composer card is a part of the bottom bar. When the setting of the bar goes off, close the card.
+        // If not, system Back closes a card that does not show, and the user sees no change.
+        viewModelScope.launch {
+            appSettings
+                .map { it.splitThumbLayoutEnabled }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    if (!enabled) updateState { it.copy(isComposerExpanded = false) }
+                }
+        }
     }
 
     fun focusedPaneId(): String {
@@ -301,7 +314,9 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.SetComposerExpanded -> {
-                updateState { it.copy(isComposerExpanded = event.expanded) }
+                // The card opens only while the bottom bar shows.
+                val expanded = event.expanded && appSettings.value.splitThumbLayoutEnabled
+                updateState { it.copy(isComposerExpanded = expanded) }
             }
 
             is Event.UpdateComposerDraft -> {
