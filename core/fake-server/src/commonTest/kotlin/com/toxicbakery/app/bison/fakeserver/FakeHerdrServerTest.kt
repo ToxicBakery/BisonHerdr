@@ -370,24 +370,53 @@ class FakeHerdrServerTest {
     }
 
     @Test
-    fun typedTextShowsInThePromptOfTheFocusedPane() = runTest {
+    fun typedTextStaysWithItsPane() = runTest {
         val fixture = FakeServerFixture()
 
         assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
-        assertTrue(fixture.frame().paneRowTexts("w1:p1").any { it.startsWith("Prompt > ls") })
-        assertTrue(fixture.frame().paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
+        assertTrue(fixture.frame().paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
 
+        // The focus moves to pane 2. The text stays in pane 1, and the prompt of pane 2 has no text.
         val focusReq = HerdrRpcBuilder.paneFocus("w1:p2")
         fixture.command(focusReq.method, focusReq.paramsJson)
+        var frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.trimEnd() == "$" })
+        assertTrue(frame.paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
 
-        val frame = fixture.frame()
-        assertTrue(frame.paneRowTexts("w1:p1").none { it.startsWith("Prompt > ls") })
-        assertTrue(frame.paneRowTexts("w1:p2").any { it.startsWith("$ ls") })
-        // The cursor is after the typed text in the focused pane.
+        // The text for pane 2 shows only in pane 2. The cursor is after it.
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p2", """{"type":"text","text":"pwd"}"""))
+        frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.trimEnd() == "$ pwd" })
         val pane = frame.panes.first { it.paneId == "w1:p2" }
         val cursor = assertNotNull(frame.frame.cursor)
-        assertEquals(pane.rect.x.toInt() + "$ ls".length, cursor.x.toInt())
+        assertEquals(pane.rect.x.toInt() + "$ pwd".length, cursor.x.toInt())
         assertTrue(pane.rect.contains(cursor.x.toInt(), cursor.y.toInt()))
+
+        // Backspace removes one character of the pane that gets the input.
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p2", """{"type":"key","code":"backspace"}"""))
+        frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.trimEnd() == "$ pw" })
+    }
+
+    @Test
+    fun closedPaneDoesNotGiveItsTypedTextToADifferentPane() = runTest {
+        val fixture = FakeServerFixture()
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
+
+        fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
+
+        // Pane 2 gets the focus. Its prompt has no text.
+        assertEquals("w1:p2", fixture.snapshot().focusedPaneId)
+        assertTrue(fixture.frame().paneRowTexts("w1:p2").any { it.trimEnd() == "$" })
+        assertTrue(fixture.frame().paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
+
+        // Text for the closed pane shows in no pane.
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"zz"}"""))
+        val frame = fixture.frame()
+        assertTrue(frame.panes.all { pane -> frame.paneRowTexts(pane.paneId).none { it.contains("zz") } })
     }
 
     @Test

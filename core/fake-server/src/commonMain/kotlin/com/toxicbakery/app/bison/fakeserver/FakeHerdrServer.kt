@@ -81,7 +81,8 @@ class FakeHerdrServer(
         val backbone: ActiveBackbone,
         var cols: UShort = DEFAULT_COLS,
         var rows: UShort = DEFAULT_ROWS,
-        var claudePromptInput: String = "",
+        /** The text that the user typed in each pane and did not send, by pane id. */
+        val paneInputs: MutableMap<String, String> = mutableMapOf(),
         var claudeApprovalNote: String? = null,
         val paneExtraLines: MutableMap<String, MutableList<String>> = mutableMapOf(),
         /** The pane tree of each tab, by tab id. A tab with no tree gets one from [fakeLayoutOf]. */
@@ -939,8 +940,9 @@ class FakeHerdrServer(
             }
 
             lower.contains("backspace") -> {
-                if (state.claudePromptInput.isNotEmpty()) {
-                    state.claudePromptInput = state.claudePromptInput.dropLast(1)
+                val input = state.paneInputs[paneId].orEmpty()
+                if (input.isNotEmpty()) {
+                    state.paneInputs[paneId] = input.dropLast(1)
                 }
             }
 
@@ -949,8 +951,9 @@ class FakeHerdrServer(
                 if (!extractedText.isNullOrEmpty()) {
                     if (extractedText.contains('\n')) {
                         submitPromptToPane(machineId, state, paneId, extractedText.trim())
-                    } else {
-                        state.claudePromptInput += extractedText
+                    } else if (state.snapshot.panes.any { it.paneId == paneId }) {
+                        // The typed text stays with its pane, as on a real server. A closed pane keeps no text.
+                        state.paneInputs[paneId] = state.paneInputs[paneId].orEmpty() + extractedText
                     }
                 }
             }
@@ -1054,7 +1057,7 @@ class FakeHerdrServer(
             "✕ Rejected bash command; awaiting next instruction."
         }
         state.claudeApprovalNote = statusSummary
-        state.claudePromptInput = ""
+        state.paneInputs.remove(paneId)
 
         val updatedAgents = state.snapshot.agents.map { agent ->
             if (agent.paneId == paneId || agent.agentStatus == AgentStatus.Blocked) {
@@ -1096,7 +1099,7 @@ class FakeHerdrServer(
         val lines = state.paneExtraLines.getOrPut(paneId) { mutableListOf() }
         lines.add("❯ $promptText")
         lines.add("● Agent executing: $promptText")
-        state.claudePromptInput = ""
+        state.paneInputs.remove(paneId)
         state.claudeApprovalNote = "✓ Prompt submitted: $promptText"
 
         val updatedAgents = state.snapshot.agents.map { agent ->
@@ -1299,6 +1302,7 @@ class FakeHerdrServer(
         )
         paneIds.forEach { paneId ->
             keepClosedIdNumber(state, "$workspaceId:p", paneId)
+            state.paneInputs.remove(paneId)
             state.paneExtraLines.remove(paneId)
             state.paneScripts.remove(paneId)
         }
@@ -1487,12 +1491,12 @@ class FakeHerdrServer(
 
     /**
      * Returns the text of the pane [paneId]: its demo text, or the text of a shell when the pane has no demo text.
-     * The last line is the prompt. The text that the user typed shows only in the prompt of the pane with the focus.
+     * The last line is the prompt, with the text that the user typed in this pane and did not send.
      */
     private fun paneLines(state: SimulatedMachineState, paneId: String, focused: Boolean): List<StyledLine> {
         val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId }
         val agent = state.snapshot.agents.firstOrNull { it.paneId == paneId }
-        val input = if (focused) state.claudePromptInput else ""
+        val input = state.paneInputs[paneId].orEmpty()
         val extraLines = state.paneExtraLines[paneId].orEmpty().map { StyledLine(it, MAUVE_PURPLE) }
 
         return when (state.paneScripts[paneId]) {
