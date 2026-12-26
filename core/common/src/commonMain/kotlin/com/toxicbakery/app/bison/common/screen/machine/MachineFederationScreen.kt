@@ -888,7 +888,7 @@ internal fun UpdateAvailableSection(
                 FilledTonalButton(
                     onClick = {
                         onOpenRelease()
-                        runCatching { uriHandler.openUri(release.htmlUrl) }
+                        val _ = runCatching { uriHandler.openUri(release.htmlUrl) }
                     },
                     modifier = Modifier.testTag(ABOUT_OPEN_RELEASE_TAG),
                 ) {

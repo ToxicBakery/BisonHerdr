@@ -176,7 +176,7 @@ fun TerminalSurfaceCanvas(
 
     LaunchedEffect(keyboardTriggerCount) {
         if (keyboardTriggerCount > 0) {
-            runCatching { focusRequester.requestFocus() }
+            val _ = runCatching { focusRequester.requestFocus() }
             keyboardController?.show()
         }
     }
@@ -450,7 +450,7 @@ fun TerminalSurfaceCanvas(
                             if (tappedPane != null && !tappedPane.focused) {
                                 currentOnPaneFocus(tappedPane.paneId)
                             }
-                            runCatching { focusRequester.requestFocus() }
+                            val _ = runCatching { focusRequester.requestFocus() }
                             keyboardController?.show()
                         },
                         onDoubleTap = { offset ->

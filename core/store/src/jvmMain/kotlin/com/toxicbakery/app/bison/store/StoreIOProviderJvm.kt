@@ -41,7 +41,7 @@ class StoreIOProviderJvm(
         FileOutputStream(tempFile).use { stream ->
             stream.write(content.toByteArray(Charsets.UTF_8))
             stream.flush()
-            runCatching { stream.fd.sync() }
+            val _ = runCatching { stream.fd.sync() }
         }
         moveFile(tempFile, targetFile)
     }

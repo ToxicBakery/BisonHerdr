@@ -196,7 +196,7 @@ internal fun KeyboardInteractivePromptSheet(
             LaunchedEffect(prompt) {
                 // The first field gets the focus, so that the user can type at once. When the field is not ready, the
                 // request fails, and the user taps the field.
-                runCatching { firstField.requestFocus() }
+                val _ = runCatching { firstField.requestFocus() }
             }
         }
     }

@@ -25,4 +25,5 @@ dependencies {
     implementation(projects.platform.android.store)
 
     implementation(libs.kodein)
+    implementation(libs.kotlinx.coroutines.core)
 }
