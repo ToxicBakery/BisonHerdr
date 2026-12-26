@@ -36,7 +36,6 @@ import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.store.MachineStore
 import kotlin.concurrent.Volatile
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -1260,7 +1259,7 @@ class FakeHerdrServer(
             add(StyledLine("", warmText))
             add(StyledLine("Prompt > ${state.claudePromptInput}", accentGold, bold = true, predicted = state.claudePromptInput.isNotEmpty()))
         }
-        writeLinesIntoRect(cells, totalCols, totalRows, leftRect, leftLines)
+        val leftRows = writeLinesIntoRect(cells, totalCols, totalRows, leftRect, leftLines)
 
         if (!isZoomed) {
             // Render Top-Right Pane (SSH Session · Pane #2)
@@ -1284,12 +1283,6 @@ class FakeHerdrServer(
             writeLinesIntoRect(cells, totalCols, totalRows, bottomRightRect, bottomRightLines)
         }
 
-        val promptLineRow = min(leftRect.height.toInt() - 1, leftLines.size - 1).coerceAtLeast(0)
-        val cursorCol = min(
-            leftRect.width.toInt() - 1,
-            "Prompt > ${state.claudePromptInput}".length,
-        ).coerceAtLeast(0)
-
         return PaneSurfaceFrame(
             bootId = state.snapshot.bootId,
             revision = state.snapshot.revision,
@@ -1298,8 +1291,8 @@ class FakeHerdrServer(
                 height = totalRows.toUShort(),
                 cells = cells,
                 cursor = CursorState(
-                    x = (leftRect.x.toInt() + cursorCol).toUShort(),
-                    y = (leftRect.y.toInt() + promptLineRow).toUShort(),
+                    x = (leftRect.x.toInt() + leftRows.cursorCol).toUShort(),
+                    y = (leftRect.y.toInt() + leftRows.cursorRow).toUShort(),
                     shape = CursorShape.Block,
                     visible = true,
                 ),
@@ -1309,48 +1302,32 @@ class FakeHerdrServer(
         )
     }
 
-    private data class StyledLine(
-        val text: String,
-        val fg: UInt,
-        val bold: Boolean = false,
-        val predicted: Boolean = false,
-    )
-
+    /**
+     * Writes the rows of [lines] that are in view into [rect] of the grid. A long line continues on the next row,
+     * and the last rows stay in view. Returns the rows and the cursor of the pane. See [layoutPaneRows].
+     */
     private fun writeLinesIntoRect(
         cells: MutableList<CellData>,
         gridCols: Int,
         gridRows: Int,
         rect: SurfaceRect,
         lines: List<StyledLine>,
-    ) {
-        val startCol = rect.x.toInt()
-        val startRow = rect.y.toInt()
-        val maxCols = rect.width.toInt()
-        val maxRows = rect.height.toInt()
-
-        for ((lineIdx, line) in lines.withIndex()) {
-            if (lineIdx >= maxRows) break
-            val row = startRow + lineIdx
+    ): PaneRows {
+        val paneRows = layoutPaneRows(
+            lines = lines.map { it.toCells() },
+            width = rect.width.toInt(),
+            height = rect.height.toInt(),
+        )
+        for ((rowIdx, rowCells) in paneRows.rows.withIndex()) {
+            val row = rect.y.toInt() + rowIdx
             if (row !in 0..<gridRows) continue
-            var modifier: UShort = 0u
-            if (line.bold) {
-                modifier = (modifier.toInt() or CellData.MOD_BOLD.toInt()).toUShort()
-            }
-            if (line.predicted) {
-                modifier = (modifier.toInt() or CellData.MOD_PREDICTED_ECHO.toInt()).toUShort()
-            }
-            val rowOffset = row * gridCols
-            for ((charIdx, ch) in line.text.withIndex()) {
-                if (charIdx >= maxCols) break
-                val col = startCol + charIdx
+            for ((colIdx, cell) in rowCells.withIndex()) {
+                val col = rect.x.toInt() + colIdx
                 if (col !in 0..<gridCols) continue
-                cells[rowOffset + col] = CellData(
-                    symbol = CellData.symbolForChar(ch),
-                    fg = line.fg,
-                    modifier = modifier,
-                )
+                cells[row * gridCols + col] = cell
             }
         }
+        return paneRows
     }
 
     private fun extractTextFromInputJson(inputJson: String): String? =

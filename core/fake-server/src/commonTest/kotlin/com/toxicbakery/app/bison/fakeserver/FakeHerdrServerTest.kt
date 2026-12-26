@@ -5,6 +5,7 @@ import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
+import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
@@ -243,5 +244,46 @@ class FakeHerdrServerTest {
             .getValue("result").jsonObject
         assertEquals("agent_prompted", result.getValue("type").jsonPrimitive.content)
         assertEquals("w1:p1", result.getValue("pane_id").jsonPrimitive.content)
+    }
+
+    @Test
+    fun smallFrameKeepsThePromptRowInViewAndWrapsLongLines() = runTest {
+        val surfaceBus = PaneSurfaceBus()
+        val fakeServer = FakeHerdrServer(
+            machineStore = null,
+            sshStateManager = SshStateManager(),
+            sshDebugLog = SshDebugLog(),
+            endpointSnapshotBus = EndpointSnapshotBus(),
+            paneSurfaceBus = surfaceBus,
+            semanticNotificationBus = SemanticNotificationBus(),
+        )
+        fakeServer.enable()
+
+        assertTrue(fakeServer.handleResizeShell("workbox", cols = 40u, rows = 12u))
+
+        val frame = assertNotNull(surfaceBus.surfaceFor("workbox"))
+        val pane = frame.panes.first { it.paneId == "w1:p1" }
+        val rows = frame.paneRowTexts("w1:p1")
+        assertEquals(12, rows.size)
+
+        // The pane has more rows of text than its height. The last row is the prompt, and the cursor is after it.
+        assertTrue(rows.last().startsWith("Prompt > "))
+        val cursor = assertNotNull(frame.frame.cursor)
+        assertEquals(pane.rect.x.toInt() + "Prompt > ".length, cursor.x.toInt())
+        assertEquals(pane.rect.y.toInt() + pane.rect.height.toInt() - 1, cursor.y.toInt())
+
+        // A line that is longer than the pane continues on the next rows. No text goes into the next pane.
+        assertTrue(pane.rect.width.toInt() < 60)
+        assertTrue(rows.joinToString("").contains("[1] Approve (Enter)   [2] Always allow   [3] Cancel (Esc)"))
+    }
+}
+
+/** Returns the text of each row of the pane [paneId] of this frame. Each row has the width of the pane. */
+private fun PaneSurfaceFrame.paneRowTexts(paneId: String): List<String> {
+    val rect = panes.first { it.paneId == paneId }.rect
+    return (0 until rect.height.toInt()).map { row ->
+        (0 until rect.width.toInt()).joinToString("") { col ->
+            frame.cellAt(rect.x.toInt() + col, rect.y.toInt() + row)?.symbol.orEmpty()
+        }
     }
 }
