@@ -1253,7 +1253,7 @@ class FakeHerdrServer(
      * calls it. The repository has no evidence for the focus rule of an upstream Herdr server, so this function
      * uses the most plain rule: when the closed workspace had the focus, the workspace before it gets the focus.
      * When the closed workspace was the first workspace, the workspace after it gets the focus. When no workspace
-     * stays, the snapshot has no focus, and the frame has no pane.
+     * stays, the snapshot has no focus, and the frame has the one pane of [fallbackLayout].
      */
     private fun closeWorkspace(machineId: String, state: SimulatedMachineState, workspaceId: String): Boolean {
         val workspaces = state.snapshot.workspaces
@@ -1414,7 +1414,8 @@ class FakeHerdrServer(
      * Makes the frame of the focused tab with the rules of `RealHerdrSshClient`. The frame shows each pane of the tab
      * in the area that the pane tree gives to it. When the tab has a zoom, the frame shows only the focused pane.
      * Each pane shows its last rows, and its long lines wrap ([layoutPaneRows]). The cursor is in the focused pane.
-     * A tab with no pane gives an empty frame.
+     * When the focused tab has no pane, the frame has the one pane of [fallbackLayout]. Thus each frame has a
+     * minimum of one pane, one pane with the focus, and a cursor.
      */
     private fun buildSurfaceFrame(state: SimulatedMachineState): PaneSurfaceFrame {
         val totalCols = state.cols.toInt().coerceIn(MIN_COLS, MAX_COLS)
@@ -1427,7 +1428,7 @@ class FakeHerdrServer(
         val root = activeTab?.let { layoutFor(state, it.tabId) }
         val focusedPaneId = snapshot.focusedPaneId?.takeIf { root?.paneIds()?.contains(it) == true }
         val layout = when {
-            activeTab == null || root == null -> PaneLayoutSnapshot()
+            activeTab == null || root == null -> fallbackLayout(snapshot, fullRect)
 
             activeTab.zoomed && focusedPaneId != null -> PaneLayoutSnapshot(
                 workspaceId = activeTab.workspaceId,
@@ -1490,18 +1491,36 @@ class FakeHerdrServer(
     }
 
     /**
+     * Returns the layout for a snapshot that has no pane in its focused tab, for example after the close of the
+     * last workspace. `buildCompositeSurfaceFrame` of `RealHerdrSshClient` makes a frame with one pane for such a
+     * snapshot: the pane has the full frame, the focus, and no text. Its id is the focused pane id of the snapshot,
+     * or the id of the first pane, or `w1:p1`. The simulated server gives the same frame.
+     */
+    private fun fallbackLayout(snapshot: ClientShellSnapshot, fullRect: SurfaceRect): PaneLayoutSnapshot =
+        PaneLayoutSnapshot(
+            panes = listOf(
+                PaneLayoutPane(
+                    paneId = snapshot.focusedPaneId ?: snapshot.panes.firstOrNull()?.paneId ?: FALLBACK_PANE_ID,
+                    rect = fullRect,
+                    focused = true,
+                ),
+            ),
+        )
+
+    /**
      * Returns the text of the pane [paneId]: its demo text, or the text of a shell when the pane has no demo text.
-     * The last line is the prompt, with the text that the user typed in this pane and did not send.
+     * The last line is the prompt, with the text that the user typed in this pane and did not send. A pane that
+     * the snapshot does not have shows no text.
      */
     private fun paneLines(state: SimulatedMachineState, paneId: String, focused: Boolean): List<StyledLine> {
-        val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId }
+        val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId } ?: return emptyList()
         val agent = state.snapshot.agents.firstOrNull { it.paneId == paneId }
         val input = state.paneInputs[paneId].orEmpty()
         val extraLines = state.paneExtraLines[paneId].orEmpty().map { StyledLine(it, MAUVE_PURPLE) }
 
         return when (state.paneScripts[paneId]) {
             DemoScript.Claude -> buildList {
-                val workspace = state.snapshot.workspaces.firstOrNull { it.workspaceId == pane?.workspaceId }
+                val workspace = state.snapshot.workspaces.firstOrNull { it.workspaceId == pane.workspaceId }
                 val wsTitle = workspace?.label ?: "herdr-core"
                 val wsBranch = workspace?.branch ?: "main"
                 add(StyledLine("╭─ Claude Code · Pane #1 (${if (focused) "Focused" else "Ready"}) ─ [$wsTitle:$wsBranch] ─╮", ACCENT_GOLD, bold = true))
@@ -1546,9 +1565,9 @@ class FakeHerdrServer(
             }
 
             null -> buildList {
-                add(StyledLine("╭─ ${pane?.label?.takeIf { it.isNotBlank() } ?: paneId} ─╮", DIM_TEXT, bold = true))
+                add(StyledLine("╭─ ${pane.label.takeIf { it.isNotBlank() } ?: paneId} ─╮", DIM_TEXT, bold = true))
                 add(StyledLine("$ pwd", WARM_TEXT))
-                add(StyledLine(pane?.cwd?.takeIf { it.isNotBlank() } ?: "/home/ian", DIM_TEXT))
+                add(StyledLine(pane.cwd.takeIf { it.isNotBlank() } ?: "/home/ian", DIM_TEXT))
                 agent?.title?.let { title -> add(StyledLine("● $title", GREEN_OK)) }
                 addAll(extraLines)
                 add(StyledLine("$ $input", WARM_TEXT, predicted = input.isNotEmpty()))
@@ -1601,6 +1620,9 @@ class FakeHerdrServer(
         private const val MAX_COLS = 300
         private const val MIN_ROWS = 8
         private const val MAX_ROWS = 150
+
+        /** The id of the fallback pane of `RealHerdrSshClient` for a snapshot that has no pane. */
+        private const val FALLBACK_PANE_ID = "w1:p1"
 
         private val ACCENT_GOLD = CellData.rgbColor(0xD7, 0x99, 0x21)
         private val GREEN_OK = CellData.rgbColor(0xB8, 0xBB, 0x26)

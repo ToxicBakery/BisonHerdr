@@ -5,6 +5,7 @@ import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
+import com.toxicbakery.app.bison.protocol.CursorState
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.SurfaceRect
@@ -586,7 +587,7 @@ class FakeHerdrServerTest {
         assertTrue(snapshot.workspaces.single().focused)
         assertEquals(listOf("w3:p1"), fixture.frame().panes.map { it.paneId })
 
-        // The close of the last pane closes its tab and its workspace. The snapshot and the frame are then empty.
+        // The close of the last pane closes its tab and its workspace. The snapshot is then empty.
         fixture.command("pane.close", """{"pane_id":"w3:p1"}""")
         val empty = fixture.snapshot()
         assertTrue(empty.workspaces.isEmpty())
@@ -595,10 +596,21 @@ class FakeHerdrServerTest {
         assertNull(empty.focusedWorkspaceId)
         assertNull(empty.focusedTabId)
         assertNull(empty.focusedPaneId)
+
+        // The frame then has the fallback pane of the real client: one pane with the focus, the full frame, and no
+        // text. The id of the fallback pane is not in the snapshot, so a close of it fails.
         val frame = fixture.frame()
-        assertTrue(frame.panes.isEmpty())
+        val fallback = frame.panes.single()
+        assertEquals("w1:p1", fallback.paneId)
+        assertEquals("w1:p1", fallback.title)
+        assertEquals(SurfaceRect(0u, 0u, frame.cols, frame.rows), fallback.rect)
+        assertTrue(fallback.focused)
+        assertFalse(fallback.zoomed)
+        assertEquals(AgentStatus.Unknown, fallback.agentStatus)
         assertTrue(frame.splits.isEmpty())
-        assertNull(frame.frame.cursor)
+        assertTrue(frame.paneRowTexts("w1:p1").all { it.isBlank() })
+        assertEquals(CursorState(x = 1u, y = 0u), frame.frame.cursor)
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w1:p1"}"""))
 
         // A new workspace does not get the id of a closed workspace.
         val createReq = HerdrRpcBuilder.workspaceCreate(label = "again", cwd = null, focus = true)
