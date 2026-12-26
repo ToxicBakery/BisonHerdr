@@ -45,6 +45,18 @@ class SshStateManager {
     private val _connectionProgress = MutableStateFlow<Map<String, ConnectionProgress>>(emptyMap())
     val connectionProgress: StateFlow<Map<String, ConnectionProgress>> = _connectionProgress.asStateFlow()
 
+    private val _failedConnectSteps = MutableStateFlow<Map<String, ConnectionProgress>>(emptyMap())
+
+    /**
+     * The connect step that failed, by machine id, for each machine whose [connectionProgress] is
+     * [ConnectionProgress.Failed]. A machine has no entry when its connect stopped before the first step. The next
+     * connect step, a connection, or a disconnect removes the entry.
+     */
+    val failedConnectSteps: StateFlow<Map<String, ConnectionProgress>> = _failedConnectSteps.asStateFlow()
+
+    /** The last connect step of the connect attempt of each machine. See [recordConnectStep]. */
+    private val lastConnectSteps = MutableStateFlow<Map<String, ConnectionProgress>>(emptyMap())
+
     private val _roamingState = MutableStateFlow<Map<String, RoamingStatus>>(emptyMap())
     val roamingState: StateFlow<Map<String, RoamingStatus>> = _roamingState.asStateFlow()
 
@@ -108,6 +120,7 @@ class SshStateManager {
     ) {
         _connectedMachines.update { it + machineId }
         _activeTransportBackbone.update { it + (machineId to backbone) }
+        recordConnectStep(machineId, ConnectionProgress.Connected)
         _connectionProgress.update { it + (machineId to ConnectionProgress.Connected) }
         _roamingState.update { it + (machineId to RoamingStatus.Healthy) }
         _needsUser.update { it - machineId }
@@ -120,6 +133,7 @@ class SshStateManager {
     fun markMachineDisconnected(machineId: String) {
         _connectedMachines.update { it - machineId }
         _activeTransportBackbone.update { it - machineId }
+        recordConnectStep(machineId, ConnectionProgress.Idle)
         _connectionProgress.update { it + (machineId to ConnectionProgress.Idle) }
         _roamingState.update { it - machineId }
     }
@@ -155,7 +169,49 @@ class SshStateManager {
     }
 
     fun setConnectionProgress(machineId: String, progress: ConnectionProgress) {
+        // The failed step changes first, so that a reader of a failed progress finds its step.
+        recordConnectStep(machineId, progress)
         _connectionProgress.update { it + (machineId to progress) }
+    }
+
+    /**
+     * Keeps [failedConnectSteps] correct for the new [progress] of [machineId].
+     *
+     * A failed connect sets [ConnectionProgress.Idle] before [ConnectionProgress.Failed], because the transport
+     * marks the machine disconnected first. Thus [connectionProgress] does not have the step that failed. This
+     * function keeps the last connect step of the attempt, and a failure moves it into [failedConnectSteps].
+     */
+    private fun recordConnectStep(machineId: String, progress: ConnectionProgress) {
+        when (progress) {
+            ConnectionProgress.AuthenticatingSsh,
+            ConnectionProgress.BootstrappingMoshOrBridge,
+            ConnectionProgress.VerifyingUdpOrHello,
+            ConnectionProgress.SyncingHerdrSnapshot,
+            -> {
+                lastConnectSteps.update { it + (machineId to progress) }
+                _failedConnectSteps.update { it - machineId }
+            }
+
+            ConnectionProgress.Failed -> {
+                var failedStep: ConnectionProgress? = null
+                lastConnectSteps.update { steps ->
+                    failedStep = steps[machineId]
+                    steps - machineId
+                }
+                // A connect that stopped before its first step has no failed step.
+                _failedConnectSteps.update { steps ->
+                    failedStep?.let { steps + (machineId to it) } ?: (steps - machineId)
+                }
+            }
+
+            ConnectionProgress.Connected -> {
+                lastConnectSteps.update { it - machineId }
+                _failedConnectSteps.update { it - machineId }
+            }
+
+            // The last connect step stays: a failed connect sets Idle before Failed.
+            ConnectionProgress.Idle -> _failedConnectSteps.update { it - machineId }
+        }
     }
 
     fun updateProgress(machineId: String, progress: ConnectionProgress) {

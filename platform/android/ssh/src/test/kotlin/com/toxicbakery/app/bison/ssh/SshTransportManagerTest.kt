@@ -342,6 +342,21 @@ class SshTransportManagerTest {
     }
 
     @Test
+    fun aFailedConnectKeepsTheStepThatFailed() = runTest {
+        val refused = RecordingSshBackend(authResult = SshAuthResult.NetworkError(IOException("Connection refused")))
+        assertFalse(manager(refused).connect(lanBox))
+        assertEquals(ConnectionProgress.AuthenticatingSsh, stateManager.failedConnectSteps.value[lanBox.id])
+
+        val broken = RecordingSshBackend(onOpenSurface = { throw IllegalStateException("The surface broke") })
+        assertFalse(manager(broken).connect(gpuRig))
+        assertEquals(ConnectionProgress.SyncingHerdrSnapshot, stateManager.failedConnectSteps.value[gpuRig.id])
+
+        // This connect stops before its first step.
+        assertFalse(manager(RecordingSshBackend()).connect("unknown-box"))
+        assertNull(stateManager.failedConnectSteps.value["unknown-box"])
+    }
+
+    @Test
     fun aTimeoutInsideAConnectStepIsAFailedConnect() = runTest {
         val backend = RecordingSshBackend(onOpenSurface = { withTimeout(1) { awaitCancellation() } })
 
