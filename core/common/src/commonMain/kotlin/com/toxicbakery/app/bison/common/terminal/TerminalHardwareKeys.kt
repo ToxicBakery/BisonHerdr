@@ -4,6 +4,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onInterceptKeyBeforeSoftKeyboard
 import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
@@ -11,6 +15,8 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
 import com.toxicbakery.app.bison.common.platform.combineAccent
+import com.toxicbakery.app.bison.common.platform.latinLetter
+import com.toxicbakery.app.bison.common.platform.plainCharacter
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 
 /**
@@ -21,17 +27,29 @@ import com.toxicbakery.app.bison.protocol.ClientKeyCode
  * order. Thus the letters of fast input can change places, for example `hoec` for `echo`. With this modifier, all keys
  * go one way.
  *
- * A software keyboard can also send special keys, for example Backspace. These keys do not come from the hardware, so
- * the preview handler gets them.
+ * A software keyboard can also send special keys and chords, for example Backspace or Ctrl and `c`. These keys do not
+ * come from the hardware, so the preview handler gets them.
+ *
+ * [onKeyChord] gets a character key with Ctrl or Alt. On some keyboards, Alt gives a character of its own, for example
+ * `@`. Such a key is text.
  */
 internal fun Modifier.terminalHardwareKeys(
     keyText: HardwareKeyText,
     onTextInput: (text: String) -> Unit,
-    onSpecialKey: (keyCode: ClientKeyCode) -> Unit,
+    onSpecialKey: (keyCode: ClientKeyCode, held: HeldModifiers) -> Unit,
+    onKeyChord: (character: String, held: HeldModifiers) -> Unit,
 ): Modifier {
     fun sendSpecialKey(event: KeyEvent): Boolean {
         val keyCode = terminalSpecialKey(event.key) ?: return false
-        if (event.type == KeyEventType.KeyDown) onSpecialKey(keyCode)
+        if (event.type == KeyEventType.KeyDown) onSpecialKey(keyCode, event.heldModifiers())
+        return true
+    }
+
+    fun sendChord(event: KeyEvent): Boolean {
+        val held = event.heldModifiers()
+        if (event.isMetaPressed || !isChord(event.utf16CodePoint, held)) return false
+        val character = chordCharacter(event.plainCharacter(), event.latinLetter()) ?: return false
+        if (event.type == KeyEventType.KeyDown) onKeyChord(character.lowercase(), chordModifiers(character, held))
         return true
     }
 
@@ -42,9 +60,40 @@ internal fun Modifier.terminalHardwareKeys(
         return true
     }
 
-    return onInterceptKeyBeforeSoftKeyboard { sendSpecialKey(it) || sendText(it) }
-        .onPreviewKeyEvent(::sendSpecialKey)
+    return onInterceptKeyBeforeSoftKeyboard { sendSpecialKey(it) || sendChord(it) || sendText(it) }
+        .onPreviewKeyEvent { sendSpecialKey(it) || sendChord(it) }
 }
+
+private fun KeyEvent.heldModifiers(): HeldModifiers =
+    HeldModifiers(ctrl = isCtrlPressed, alt = isAltPressed, shift = isShiftPressed)
+
+/**
+ * Returns true when a key with the Android value [unicodeChar] and the keys [held] is a chord. Ctrl always makes a chord.
+ * With Alt, a key is a chord only when it gives no text.
+ */
+internal fun isChord(unicodeChar: Int, held: HeldModifiers): Boolean =
+    if (held.alt) !HardwareKeyText.isText(unicodeChar) else held.ctrl
+
+/**
+ * Returns the character of a chord, or null when the key has none, for example the Ctrl key.
+ *
+ * [plainCharacter] is the character of the key with no Ctrl and no Alt. A shell knows only the Latin letters in a chord.
+ * Thus on a keyboard with a different alphabet, the chord uses [latinLetter], the letter at that position.
+ */
+internal fun chordCharacter(plainCharacter: Int, latinLetter: Char?): String? = when {
+    !HardwareKeyText.isText(plainCharacter) -> null
+    latinLetter != null && plainCharacter !in 0..LAST_ASCII -> latinLetter.toString()
+    else -> HardwareKeyText.textOf(plainCharacter)
+}
+
+/**
+ * Returns the modifier keys of a chord with [character]. For a letter, Shift is a part of the chord. For a different
+ * character, Shift already changed the character, for example `-` to `_`.
+ */
+internal fun chordModifiers(character: String, held: HeldModifiers): HeldModifiers =
+    held.copy(shift = held.shift && character.first().isLetter())
+
+private const val LAST_ASCII = 0x7E
 
 /** Gives a key to [onKey] before the children of this element and the software keyboard get it. */
 internal fun Modifier.onFirstKeyEvent(onKey: (KeyEvent) -> Boolean): Modifier =
@@ -106,6 +155,9 @@ internal class HardwareKeyText(
             return character in 1..LAST_CODE_POINT &&
                 (character >= FIRST_SUPPLEMENTARY || !character.toChar().isISOControl())
         }
+
+        /** Returns the text of [unicodeChar] with no accent flag. */
+        fun textOf(unicodeChar: Int): String = codePointText(unicodeChar and CHARACTER_MASK)
 
         private fun codePointText(codePoint: Int): String = if (codePoint < FIRST_SUPPLEMENTARY) {
             codePoint.toChar().toString()

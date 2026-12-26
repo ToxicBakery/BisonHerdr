@@ -67,4 +67,39 @@ class TerminalHardwareKeysTest {
         assertNull(terminalSpecialKey(Key.A))
         assertNull(terminalSpecialKey(Key.Back))
     }
+
+    @Test
+    fun aKeyWithCtrlIsAChordAndAPlainKeyIsText() {
+        assertTrue(isChord(0, HeldModifiers(ctrl = true)))
+        assertTrue(isChord(0, HeldModifiers(ctrl = true, shift = true)))
+        assertFalse(isChord('a'.code, HeldModifiers()))
+        assertFalse(isChord('A'.code, HeldModifiers(shift = true)))
+    }
+
+    @Test
+    fun aKeyWithAltIsAChordOnlyWhenItGivesNoText() {
+        assertTrue(isChord(0, HeldModifiers(alt = true)))
+        // A German keyboard gives "@" for AltGr and Q. Android can report AltGr as Ctrl and Alt.
+        assertFalse(isChord('@'.code, HeldModifiers(alt = true)))
+        assertFalse(isChord('@'.code, HeldModifiers(ctrl = true, alt = true)))
+    }
+
+    @Test
+    fun aChordUsesTheCharacterOfTheKeyAndALatinLetterForADifferentAlphabet() {
+        assertEquals("c", chordCharacter('c'.code, 'c'))
+        // The key of the letter A on a French keyboard is at the position of Q.
+        assertEquals("a", chordCharacter('a'.code, 'q'))
+        assertEquals("[", chordCharacter('['.code, null))
+        assertEquals("c", chordCharacter('с'.code, 'c'))
+        assertEquals("´", chordCharacter(acuteKey, null))
+        // The Ctrl key itself has no character.
+        assertNull(chordCharacter(0, null))
+    }
+
+    @Test
+    fun onlyALetterKeepsShiftInAChord() {
+        val held = HeldModifiers(ctrl = true, shift = true)
+        assertEquals(held, chordModifiers("C", held))
+        assertEquals(HeldModifiers(ctrl = true), chordModifiers("_", held))
+    }
 }

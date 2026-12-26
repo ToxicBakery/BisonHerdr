@@ -24,6 +24,14 @@ enum class ModifierMode {
         get() = this != Off
 }
 
+/** The modifier keys that the user holds on a hardware keyboard during a key press. */
+@Immutable
+data class HeldModifiers(
+    val ctrl: Boolean = false,
+    val alt: Boolean = false,
+    val shift: Boolean = false,
+)
+
 @Immutable
 data class ModifierKeyState(
     val ctrl: ModifierMode = ModifierMode.Off,
@@ -88,6 +96,13 @@ data class ModifierKeyState(
         val recordedTimestamp = if (nextMode == ModifierMode.StickyOneShot) timestampMs else null
         return withMode(key, nextMode, recordedTimestamp)
     }
+
+    /** Returns this state with the keys of [held] also active. It is only for one key press, so do not keep it. */
+    fun with(held: HeldModifiers): ModifierKeyState = copy(
+        ctrl = if (held.ctrl && !ctrl.isActive) ModifierMode.StickyOneShot else ctrl,
+        alt = if (held.alt && !alt.isActive) ModifierMode.StickyOneShot else alt,
+        shift = if (held.shift && !shift.isActive) ModifierMode.StickyOneShot else shift,
+    )
 
     /**
      * Consumes any [ModifierMode.StickyOneShot] modifiers after a key or character is sent,

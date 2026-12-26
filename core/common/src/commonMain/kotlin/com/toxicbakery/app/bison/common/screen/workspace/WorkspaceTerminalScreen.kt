@@ -301,8 +301,11 @@ fun WorkspaceTerminalScreen(
                                 onTextInput = { typedText ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.TypeText(typedText))
                                 },
-                                onSpecialKey = { keyCode ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressSpecialKey(keyCode))
+                                onSpecialKey = { keyCode, held ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressSpecialKey(keyCode, held))
+                                },
+                                onKeyChord = { character, held ->
+                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressKeyChord(character, held))
                                 },
                                 modifier = Modifier.fillMaxSize(),
                             )

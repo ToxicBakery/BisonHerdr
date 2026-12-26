@@ -8,9 +8,12 @@ import com.toxicbakery.app.bison.common.screen.workspace.TerminalOverlay
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel.Event
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptTarget
+import com.toxicbakery.app.bison.common.terminal.HeldModifiers
+import com.toxicbakery.app.bison.common.terminal.TerminalModifierKey
 import com.toxicbakery.app.bison.common.terminal.TerminalSelectionRange
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientKeyEvent
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
@@ -203,6 +206,7 @@ class WorkspaceTerminalViewModelTest {
             Event.TypeText("a"),
             Event.PressEnterKey,
             Event.PressSpecialKey(ClientKeyCode.Up),
+            Event.PressKeyChord("a", HeldModifiers(ctrl = true)),
             Event.PressQuickKey("ESC"),
         )
         for (input in inputs) {
@@ -212,6 +216,53 @@ class WorkspaceTerminalViewModelTest {
 
             assertNull(viewModel.state.value.selectionRange, input.toString())
         }
+    }
+
+    @Test
+    fun aChordOfTheHardwareKeyboardIsAPaneInputAndLeavesTheScreenKeysOff() = testScope.runTest {
+        val viewModel = viewModel()
+        val chords = mapOf(
+            Event.PressKeyChord("c", HeldModifiers(ctrl = true)) to "ctrl+c",
+            Event.PressKeyChord("b", HeldModifiers(alt = true, shift = true)) to "alt+shift+b",
+            Event.PressKeyChord(" ", HeldModifiers(ctrl = true)) to "ctrl+space",
+        )
+        for ((event, chord) in chords) {
+            viewModel.onEvent(event)
+
+            assertEquals(
+                SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.KeyChord(chord)),
+                nextRequest(),
+            )
+            assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
+        }
+    }
+
+    @Test
+    fun aChordAlsoUsesTheScreenKeys() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.TapModifierWithTimestamp(TerminalModifierKey.Alt, timestampMs = 1_000))
+
+        viewModel.onEvent(Event.PressKeyChord("a", HeldModifiers(ctrl = true)))
+
+        assertEquals(
+            SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.KeyChord("ctrl+alt+a")),
+            nextRequest(),
+        )
+        assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
+    }
+
+    @Test
+    fun aSpecialKeyGetsTheModifiersOfTheHardwareKeyboard() = testScope.runTest {
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.PressSpecialKey(ClientKeyCode.Left, HeldModifiers(ctrl = true, shift = true)))
+
+        val key = ClientKeyEvent(code = ClientKeyCode.Left, ctrl = true, shift = true)
+        assertEquals(
+            SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.Key(key)),
+            nextRequest(),
+        )
+        assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
     }
 
     /** Opens the given overlays of [viewModel] and closes the others. */

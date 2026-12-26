@@ -983,7 +983,8 @@ class FakeHerdrServer(
             lower.contains("\"escape\"") ||
                 lower.contains("char_n") ||
                 lower.contains("reject") ||
-                lower.contains("char_c") -> {
+                lower.contains("char_c") ||
+                lower.contains("\"ctrl+c\"") -> {
                 resolveAgentPermissionPrompt(machineId, state, paneId, approved = false)
             }
 
