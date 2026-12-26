@@ -57,6 +57,14 @@ sealed interface ClientPaneInputEvent {
     data class Key(val event: ClientKeyEvent) : ClientPaneInputEvent
 
     /**
+     * A character with modifier keys, as a Herdr key name, for example `ctrl+a`. Use [Key] for a key that has a
+     * [ClientKeyCode]. The SSH client sends the two kinds with `pane.send_keys`, in the typed order with the text.
+     */
+    @Serializable
+    @SerialName("key_chord")
+    data class KeyChord(val chord: String) : ClientPaneInputEvent
+
+    /**
      * Text that the user types, for example with the keyboard or a quick key. The SSH client sends it as raw bytes
      * (`pane.send_text`), so the program in the pane reads it as keys and never as a paste.
      */

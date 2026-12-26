@@ -206,6 +206,25 @@ class PaneKeyInputTest {
     }
 
     @Test
+    fun aChordKeepsItsPlaceInTheTypedOrder() {
+        val unsupported = mutableListOf<ClientPaneInputEvent>()
+        val lines = client(FakeHerdr()).buildCoalescedInputCommands(
+            batch = listOf(text("sleep 9"), keyInput(ClientKeyCode.Enter), chord("ctrl+c"), chord("ctrl++"), text("ls")),
+            onUnsupportedKey = { unsupported += it },
+        )
+        assertEquals(
+            listOf(
+                InputRequest("pane.send_text", text = "sleep 9"),
+                InputRequest("pane.send_keys", keys = listOf("Enter", "ctrl+c")),
+                InputRequest("pane.send_text", text = "ls"),
+            ),
+            lines.map { inputRequest(it.ndjsonLine) },
+        )
+        // An older Herdr does not accept this name, so only this chord stays back.
+        assertEquals(listOf<ClientPaneInputEvent>(ClientPaneInputEvent.KeyChord("ctrl++")), unsupported)
+    }
+
+    @Test
     fun typedTextGoesToPaneSendTextAndNeverToAPaste() {
         // In vim, typed "dd" and then Up must arrive as keys. As a bracketed paste, vim puts "dd" in the text.
         val lines = client(FakeHerdr()).buildCoalescedInputCommands(
@@ -633,6 +652,9 @@ class PaneKeyInputTest {
 
         fun keyInput(code: ClientKeyCode) =
             RealHerdrSshClient.PendingPaneInput(seq = 0L, paneId = PANE, event = ClientPaneInputEvent.Key(key(code)))
+
+        fun chord(chord: String) =
+            RealHerdrSshClient.PendingPaneInput(seq = 0L, paneId = PANE, event = ClientPaneInputEvent.KeyChord(chord))
 
         fun text(text: String) =
             RealHerdrSshClient.PendingPaneInput(seq = 0L, paneId = PANE, event = ClientPaneInputEvent.TextCommit(text))

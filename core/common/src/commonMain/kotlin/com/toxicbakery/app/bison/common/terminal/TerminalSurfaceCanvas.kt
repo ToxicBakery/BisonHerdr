@@ -149,7 +149,8 @@ fun TerminalSurfaceCanvas(
     onSelectionChanged: (TerminalSelectionRange?) -> Unit = {},
     onPasteText: (text: String, paneId: String?) -> Unit = { _, _ -> },
     onTextInput: (text: String) -> Unit = {},
-    onSpecialKey: (keyCode: ClientKeyCode) -> Unit = {},
+    onSpecialKey: (keyCode: ClientKeyCode, held: HeldModifiers) -> Unit = { _, _ -> },
+    onKeyChord: (character: String, held: HeldModifiers) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
@@ -390,6 +391,7 @@ fun TerminalSurfaceCanvas(
             if (isKeyboardPaste(text)) onPasteText(terminalPasteText(text), null) else onTextInput(text)
         }
         val currentOnSpecialKey by rememberUpdatedState(onSpecialKey)
+        val currentOnKeyChord by rememberUpdatedState(onKeyChord)
         val hardwareKeyText = remember { HardwareKeyText() }
 
         // Hidden IME receiver so tapping the terminal or pressing keys types directly into the focused pane
@@ -400,19 +402,19 @@ fun TerminalSurfaceCanvas(
                     val raw = asCharSequence().toString()
                     when {
                         raw.isEmpty() -> {
-                            currentOnSpecialKey(ClientKeyCode.Backspace)
+                            currentOnSpecialKey(ClientKeyCode.Backspace, HeldModifiers())
                         }
                         raw.startsWith(" ") && raw.length > 1 -> {
                             val delta = raw.substring(1)
                             if (delta == "\n" || delta == "\r") {
-                                currentOnSpecialKey(ClientKeyCode.Enter)
+                                currentOnSpecialKey(ClientKeyCode.Enter, HeldModifiers())
                             } else {
                                 currentOnTextInput(delta)
                             }
                         }
                         raw != " " -> {
                             if (raw == "\n" || raw == "\r") {
-                                currentOnSpecialKey(ClientKeyCode.Enter)
+                                currentOnSpecialKey(ClientKeyCode.Enter, HeldModifiers())
                             } else {
                                 currentOnTextInput(raw)
                             }
@@ -428,7 +430,7 @@ fun TerminalSurfaceCanvas(
                     imeAction = ImeAction.Send,
                 ),
                 onKeyboardAction = {
-                    currentOnSpecialKey(ClientKeyCode.Enter)
+                    currentOnSpecialKey(ClientKeyCode.Enter, HeldModifiers())
                 },
                 modifier = Modifier
                     .size(1.dp)
@@ -439,7 +441,8 @@ fun TerminalSurfaceCanvas(
                     .terminalHardwareKeys(
                         keyText = hardwareKeyText,
                         onTextInput = { currentOnTextInput(it) },
-                        onSpecialKey = { currentOnSpecialKey(it) },
+                        onSpecialKey = { keyCode, held -> currentOnSpecialKey(keyCode, held) },
+                        onKeyChord = { character, held -> currentOnKeyChord(character, held) },
                     ),
             )
         }

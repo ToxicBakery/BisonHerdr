@@ -1469,7 +1469,7 @@ internal class RealHerdrSshClient(
             }
         }
 
-        // Fast-path key/input RPCs (e.g., sendKeyChord -> pane.send_keys) onto the Input lane
+        // Fast-path key/input RPCs (e.g., the keys of an alert action) onto the Input lane
         // without running a full topology snapshot.
         val isPaneInputRpc = request.method == "pane.send_keys" ||
             request.method == "pane.send_text" ||
@@ -2015,7 +2015,7 @@ internal class RealHerdrSshClient(
      * - Typed text (`TextCommit`) goes to `pane.send_text`. Herdr writes this text to the pane with no change, as a
      *   terminal writes the keys that the user types. The bytes of a key that Herdr cannot name (see [HerdrKeys]) go
      *   in the same text.
-     * - A key with a Herdr name goes to `pane.send_keys`. Herdr encodes it for the modes of the pane.
+     * - A key with a Herdr name and a `KeyChord` go to `pane.send_keys`. Herdr encodes them for the modes of the pane.
      * - A `Paste` goes to `pane.send_input` with no keys, in a line of its own. Herdr puts this text in a bracketed
      *   paste when the pane has bracketed paste on, as a terminal does for a paste.
      *
@@ -2029,7 +2029,7 @@ internal class RealHerdrSshClient(
      */
     internal fun buildCoalescedInputCommands(
         batch: List<PendingPaneInput>,
-        onUnsupportedKey: (ClientKeyEvent) -> Unit = {},
+        onUnsupportedKey: (ClientPaneInputEvent) -> Unit = {},
         onRefusedPaste: (requestBytes: Int) -> Unit = {},
     ): List<RemoteShellCommand.ApiBridgeLine> {
         val builder = PaneInputLineBuilder()
@@ -2040,8 +2040,15 @@ internal class RealHerdrSshClient(
                 is ClientPaneInputEvent.Key -> when (val key = HerdrKeys.encode(ev.event)) {
                     is HerdrKeyInput.Named -> builder.addKey(item.paneId, key.spec)
                     is HerdrKeyInput.Raw -> builder.addKeyBytes(item.paneId, key.bytes)
-                    null -> onUnsupportedKey(ev.event)
+                    null -> onUnsupportedKey(ev)
                 }
+
+                is ClientPaneInputEvent.KeyChord ->
+                    if (HerdrKeys.isSupportedName(ev.chord)) {
+                        builder.addKey(item.paneId, ev.chord)
+                    } else {
+                        onUnsupportedKey(ev)
+                    }
 
                 is ClientPaneInputEvent.Mouse -> Unit
             }
@@ -2361,7 +2368,7 @@ internal class RealHerdrSshClient(
             }
         }
 
-        is ClientPaneInputEvent.Mouse -> null
+        is ClientPaneInputEvent.KeyChord, is ClientPaneInputEvent.Mouse -> null
     }
 
     /** The kinds of input that change the size of the erase at the end of a pane text. See [recordPaneInput]. */
@@ -2409,6 +2416,7 @@ internal class RealHerdrSshClient(
                     else -> PaneInput.EraseChar
                 },
             )
+            is ClientPaneInputEvent.KeyChord -> listOf(keyNameInput(event.chord))
             is ClientPaneInputEvent.TextCommit -> textInputs(event.text)
             is ClientPaneInputEvent.Paste -> textInputs(event.text)
             is ClientPaneInputEvent.Mouse -> emptyList()
@@ -2428,21 +2436,31 @@ internal class RealHerdrSshClient(
     private fun requestInputs(params: JsonObject): List<PaneInput> {
         val text = (params["text"] as? JsonPrimitive)?.content.orEmpty()
         val keys = (params["keys"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty()
-        return textInputs(text) + keys.map { key ->
-            when (key.lowercase().replace(" ", "")) {
-                "backspace", "ctrl+h" -> PaneInput.EraseChar
-                "ctrl+backspace", "alt+backspace", "ctrl+u", "ctrl+w" -> PaneInput.EraseMore
-                else -> PaneInput.Other
-            }
-        }
+        return textInputs(text) + keys.map(::keyNameInput)
     }
 
+    /** Returns the input of the Herdr key name [key]. */
+    private fun keyNameInput(key: String): PaneInput =
+        when (key.lowercase().replace(" ", "")) {
+            "backspace", "ctrl+h" -> PaneInput.EraseChar
+            "ctrl+backspace", "alt+backspace", "ctrl+u", "ctrl+w" -> PaneInput.EraseMore
+            else -> PaneInput.Other
+        }
+
     private fun isControlInterruptEvent(event: ClientPaneInputEvent): Boolean =
-        event is ClientPaneInputEvent.Key && (event.event.ctrl || event.event.code == ClientKeyCode.Escape)
+        when (event) {
+            is ClientPaneInputEvent.Key -> event.event.ctrl || event.event.code == ClientKeyCode.Escape
+            is ClientPaneInputEvent.KeyChord -> event.hasCtrl
+            else -> false
+        }
+
+    private val ClientPaneInputEvent.KeyChord.hasCtrl: Boolean
+        get() = chord.startsWith("ctrl+", ignoreCase = true)
 
     private fun shouldTriggerTopologyRefresh(event: ClientPaneInputEvent): Boolean =
         when (event) {
             is ClientPaneInputEvent.Key -> event.event.code == ClientKeyCode.Enter || event.event.ctrl
+            is ClientPaneInputEvent.KeyChord -> event.hasCtrl
             is ClientPaneInputEvent.TextCommit -> event.text.contains('\n') || event.text.contains('\r')
             is ClientPaneInputEvent.Paste -> event.text.contains('\n') || event.text.contains('\r')
             is ClientPaneInputEvent.Mouse -> false

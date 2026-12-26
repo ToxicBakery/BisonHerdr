@@ -48,9 +48,14 @@ class TerminalClipboardTest {
         assertEquals(copy, shortcut(Key.Copy, selection = true))
 
         assertNull(shortcut(Key.C, ctrl = true))
-        assertNull(shortcut(Key.C, ctrl = true, shift = true))
         assertNull(shortcut(Key.Insert, ctrl = true))
         assertNull(shortcut(Key.Copy))
+    }
+
+    @Test
+    fun ctrlShiftCNeverGoesToTheTerminal() {
+        // Herdr sends Ctrl+Shift+C as Ctrl+C, which stops the program of the pane.
+        assertEquals(TerminalClipboardShortcut.Copy, shortcut(Key.C, ctrl = true, shift = true))
     }
 
     @Test

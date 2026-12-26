@@ -78,7 +78,7 @@ interface AgentActionDelegate {
     /** Sends one key, with `pane.send_keys` or as the terminal bytes of the key. */
     suspend fun sendKeyEvent(machineId: String, paneId: String, keyEvent: ClientKeyEvent)
 
-    /** Sends the Herdr key name [chord], for example `ctrl+c`, with `pane.send_keys`. */
+    /** Sends the Herdr key name [chord], for example `ctrl+c`. See [ClientPaneInputEvent.KeyChord]. */
     suspend fun sendKeyChord(machineId: String, paneId: String, chord: String)
 
     /** Sends [text] as typed input. See [ClientPaneInputEvent.TextCommit]. */
@@ -199,9 +199,10 @@ class AgentActionDelegateImpl(
 
     override suspend fun sendKeyChord(machineId: String, paneId: String, chord: String) {
         sshRequestManager.emit(
-            SshRequest.SendEndpointCommand(
+            SshRequest.SendPaneInput(
                 machineId = machineId,
-                request = HerdrRpcBuilder.paneSendKeys(paneId = paneId, keys = listOf(chord)),
+                paneId = paneId,
+                event = ClientPaneInputEvent.KeyChord(chord),
             )
         )
     }

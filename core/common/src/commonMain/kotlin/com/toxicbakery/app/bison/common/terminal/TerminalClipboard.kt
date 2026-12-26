@@ -44,7 +44,8 @@ internal enum class TerminalClipboardShortcut { Copy, Paste, CloseSelection }
  *
  * The combinations are those of the desktop terminals: Ctrl+Shift+C or Ctrl+Insert copies, and Ctrl+Shift+V or
  * Shift+Insert pastes. Ctrl+V also pastes. Ctrl+C copies only during a selection. Without a selection, it is not for
- * the clipboard, because a shell uses it to stop a program.
+ * the clipboard, because a shell uses it to stop a program. Ctrl+Shift+C is always for the clipboard: Herdr sends it as
+ * Ctrl+C, so a copy with no selection would stop the program.
  */
 internal fun terminalClipboardShortcut(
     key: Key,
@@ -57,6 +58,7 @@ internal fun terminalClipboardShortcut(
     key == Key.Escape && hasSelection -> TerminalClipboardShortcut.CloseSelection
     key == Key.Paste || (key == Key.V && isCtrlPressed) -> TerminalClipboardShortcut.Paste
     key == Key.Insert && isShiftPressed && !isCtrlPressed -> TerminalClipboardShortcut.Paste
+    key == Key.C && isCtrlPressed && isShiftPressed -> TerminalClipboardShortcut.Copy
     !hasSelection -> null
     key == Key.Copy || (key == Key.C && isCtrlPressed) -> TerminalClipboardShortcut.Copy
     key == Key.Insert && isCtrlPressed && !isShiftPressed -> TerminalClipboardShortcut.Copy

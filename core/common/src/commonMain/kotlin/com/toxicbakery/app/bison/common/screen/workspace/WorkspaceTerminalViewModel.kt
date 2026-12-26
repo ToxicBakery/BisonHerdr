@@ -6,6 +6,7 @@ import com.toxicbakery.app.bison.common.screen.delegate.AgentActionDelegate
 import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
 import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegate
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptTarget
+import com.toxicbakery.app.bison.common.terminal.HeldModifiers
 import com.toxicbakery.app.bison.common.terminal.ModifierKeyState
 import com.toxicbakery.app.bison.common.terminal.TerminalModifierKey
 import com.toxicbakery.app.bison.common.terminal.TerminalSelectionRange
@@ -130,7 +131,10 @@ class WorkspaceTerminalViewModel(
         data class TapModifierWithTimestamp(val key: TerminalModifierKey, val timestampMs: Long) : Event
         data class PressQuickKey(val keyLabel: String) : Event
         data class PressArrowKey(val keyCode: ClientKeyCode) : Event
-        data class PressSpecialKey(val keyCode: ClientKeyCode) : Event
+        data class PressSpecialKey(val keyCode: ClientKeyCode, val held: HeldModifiers = HeldModifiers()) : Event
+
+        /** A press of the key [character] on a hardware keyboard with the keys [held], for example Ctrl and `c`. */
+        data class PressKeyChord(val character: String, val held: HeldModifiers) : Event
         data class TypeText(val text: String) : Event
         data object PressEnterKey : Event
         data object ApproveFocusedAgent : Event
@@ -376,7 +380,11 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.PressSpecialKey -> {
-                handleArrowKeyPress(event.keyCode)
+                handleArrowKeyPress(event.keyCode, event.held)
+            }
+
+            is Event.PressKeyChord -> {
+                handleKeyChord(event.character, event.held)
             }
 
             is Event.TypeText -> {
@@ -678,23 +686,41 @@ class WorkspaceTerminalViewModel(
         }
     }
 
-    private fun handleArrowKeyPress(keyCode: ClientKeyCode) {
+    private fun handleArrowKeyPress(keyCode: ClientKeyCode, held: HeldModifiers = HeldModifiers()) {
         val currentState = state.value
         val targetMachineId = currentState.activeMachineId
         val paneId = focusedPaneId()
         val mods = currentState.modifierKeyState
         updateState { it.copy(modifierKeyState = mods.consumeOneShot(), selectionRange = null) }
+        val active = mods.with(held)
         viewModelScope.launch {
             sendKeyEvent(
                 targetMachineId,
                 paneId,
                 ClientKeyEvent(
                     code = keyCode,
-                    ctrl = mods.ctrl.isActive,
-                    alt = mods.alt.isActive,
-                    shift = mods.shift.isActive,
+                    ctrl = active.ctrl.isActive,
+                    alt = active.alt.isActive,
+                    shift = active.shift.isActive,
                 ),
             )
+        }
+    }
+
+    private fun handleKeyChord(character: String, held: HeldModifiers) {
+        val currentState = state.value
+        val targetMachineId = currentState.activeMachineId
+        val paneId = focusedPaneId()
+        val mods = currentState.modifierKeyState
+        updateState {
+            it.copy(
+                modifierKeyState = mods.consumeOneShot(),
+                selectionRange = null,
+                isTypingHudFaded = appSettings.value.autoFadeHudWhileTyping,
+            )
+        }
+        viewModelScope.launch {
+            sendKeyChord(targetMachineId, paneId, mods.with(held).formatKeyChord(character))
         }
     }
 
