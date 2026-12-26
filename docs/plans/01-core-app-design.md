@@ -921,7 +921,8 @@ The activity draws from edge to edge and applies no window insets. The root of e
 // Inside MainActivity.onCreate:
 setContent {
     val isDarkTheme = systemBarThemeStack.isDark
-    LaunchedEffect(isDarkTheme) { applySystemBarStyle() }
+    val configuration = LocalConfiguration.current
+    LaunchedEffect(isDarkTheme, configuration) { applySystemBarStyle() }
 
     CompositionLocalProvider(LocalSystemBarThemeStack provides systemBarThemeStack) {
         withDI(di) {

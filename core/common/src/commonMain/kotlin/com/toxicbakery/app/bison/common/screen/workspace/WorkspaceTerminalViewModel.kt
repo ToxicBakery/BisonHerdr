@@ -56,7 +56,10 @@ class WorkspaceTerminalViewModel(
         val isAgentDrawerOpen: Boolean = false,
         val isTypingHudFaded: Boolean = false,
         val selectionRange: TerminalSelectionRange? = null,
-        /** True while the expanded card of the prompt composer shows. */
+        /**
+         * True while the expanded card of the prompt composer shows. The card is a part of the split-thumb bottom
+         * bar. Thus the value is always false while `AppSettings.splitThumbLayoutEnabled` is false.
+         */
         val isComposerExpanded: Boolean = false,
         /** The text in the prompt composer. It stays when the card closes, and a sent prompt removes it. */
         val composerDraft: String = "",
@@ -80,6 +83,21 @@ class WorkspaceTerminalViewModel(
             TerminalOverlay.Composer -> copy(isComposerExpanded = false)
             TerminalOverlay.AgentDrawer -> copy(isAgentDrawerOpen = false)
             null -> this
+        }
+
+        /**
+         * Returns this state with [machineId] as the active machine. The selection and a composer target of one
+         * agent hold pane IDs of the machine that was active. Thus a change of the machine removes the selection
+         * and sets the composer target to its default. The composer text stays, so that the user does not lose it.
+         */
+        fun withActiveMachine(machineId: String): State = if (machineId == activeMachineId) {
+            this
+        } else {
+            copy(
+                activeMachineId = machineId,
+                selectionRange = null,
+                composerTarget = PromptTarget.FocusedPane,
+            )
         }
     }
 
@@ -110,7 +128,6 @@ class WorkspaceTerminalViewModel(
         data class PressSpecialKey(val keyCode: ClientKeyCode) : Event
         data class TypeText(val text: String) : Event
         data object PressEnterKey : Event
-        data class SubmitPrompt(val prompt: String, val target: PromptTarget = PromptTarget.FocusedPane) : Event
         data object ApproveFocusedAgent : Event
         data object RejectFocusedAgent : Event
         data class ApproveFederatedAgent(val item: FederatedAgentItem) : Event
@@ -139,13 +156,6 @@ class WorkspaceTerminalViewModel(
         data class SelectionChanged(val selection: TerminalSelectionRange?) : Event
         data class CopySelection(val selection: TerminalSelectionRange) : Event
         data object AcknowledgeReleaseUpdate : Event
-
-        companion object {
-            fun SubmitComposerPrompt(
-                prompt: String,
-                target: PromptTarget = PromptTarget.FocusedPane,
-            ): SubmitPrompt = SubmitPrompt(prompt = prompt, target = target)
-        }
     }
 
     sealed interface Action {
@@ -241,6 +251,16 @@ class WorkspaceTerminalViewModel(
                     if (machineId != null) sendAction(Action.OpenConnectingMachine(machineId))
                 }
         }
+        // The composer card is a part of the bottom bar. When the setting of the bar goes off, close the card.
+        // If not, system Back closes a card that does not show, and the user sees no change.
+        viewModelScope.launch {
+            appSettings
+                .map { it.splitThumbLayoutEnabled }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    if (!enabled) updateState { it.copy(isComposerExpanded = false) }
+                }
+        }
     }
 
     fun focusedPaneId(): String {
@@ -262,7 +282,7 @@ class WorkspaceTerminalViewModel(
         when (event) {
             is Event.SwitchMachine -> {
                 val targetId = event.targetMachineId
-                updateState { it.copy(activeMachineId = targetId, isTypingHudFaded = false) }
+                updateState { it.withActiveMachine(targetId).copy(isTypingHudFaded = false) }
                 // A machine that needs the user does not connect again on its own. The init block opens its
                 // connecting screen, and the user decides there.
                 val needsUser = targetId in sshStateManager.hostKeyPrompts.value ||
@@ -286,7 +306,9 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.SetComposerExpanded -> {
-                updateState { it.copy(isComposerExpanded = event.expanded) }
+                // The card opens only while the bottom bar shows.
+                val expanded = event.expanded && appSettings.value.splitThumbLayoutEnabled
+                updateState { it.copy(isComposerExpanded = expanded) }
             }
 
             is Event.UpdateComposerDraft -> {
@@ -348,10 +370,6 @@ class WorkspaceTerminalViewModel(
                 handleEnterKeyPress()
             }
 
-            is Event.SubmitPrompt -> {
-                handleSubmitPrompt(event.prompt, event.target)
-            }
-
             Event.ApproveFocusedAgent -> {
                 val targetMachineId = state.value.activeMachineId
                 val agent = focusedPaneAgent()
@@ -392,12 +410,7 @@ class WorkspaceTerminalViewModel(
 
             is Event.JumpToFederatedAgent -> {
                 val item = event.item
-                updateState {
-                    it.copy(
-                        activeMachineId = item.machineId,
-                        isAgentDrawerOpen = false,
-                    )
-                }
+                updateState { it.withActiveMachine(item.machineId).copy(isAgentDrawerOpen = false) }
                 viewModelScope.launch {
                     focusAgentPane(
                         machineId = item.machineId,
