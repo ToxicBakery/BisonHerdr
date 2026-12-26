@@ -800,6 +800,46 @@ class FakeHerdrServerTest {
         fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
         assertEquals(listOf("SSH Session · Pane #2", "Gemini CLI"), fixture.frame().panes.map { it.title })
     }
+
+    @Test
+    fun secondCloseOfTheSameIdFailsAndChangesNothing() = runTest {
+        val fixture = FakeServerFixture()
+
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+        val afterPaneClose = fixture.snapshot()
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w1:p2"}"""))
+        assertEquals(afterPaneClose, fixture.snapshot())
+        assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
+
+        fixture.command("tab.close", """{"tab_id":"w1:t2"}""")
+        val afterTabClose = fixture.snapshot()
+        assertEquals("tab_not_found", fixture.errorCode("tab.close", """{"tab_id":"w1:t2"}"""))
+        // The pane of the closed tab closed with it.
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w1:p4"}"""))
+        assertEquals(afterTabClose, fixture.snapshot())
+        assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
+    }
+
+    @Test
+    fun closeOfAPaneThatIsNotInViewStopsTheZoomAndKeepsTheFocus() = runTest {
+        val fixture = FakeServerFixture()
+        val zoomReq = HerdrRpcBuilder.paneZoom(paneId = "w1:p1", mode = "on")
+        fixture.command(zoomReq.method, zoomReq.paramsJson)
+        assertEquals(listOf("w1:p1"), fixture.frame().panes.map { it.paneId })
+
+        // Pane 3 is not in view while pane 1 has the zoom.
+        fixture.command("pane.close", """{"pane_id":"w1:p3"}""")
+
+        val snapshot = fixture.snapshot()
+        assertFalse(snapshot.tabs.first { it.tabId == "w1:t1" }.zoomed)
+        assertEquals("w1:p1", snapshot.focusedPaneId)
+        assertTrue(snapshot.panes.none { it.paneId == "w1:p3" })
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p1", "w1:p2"), frame.panes.map { it.paneId })
+        assertEquals(listOf("w1:p1"), frame.panes.filter { it.focused }.map { it.paneId })
+        assertTrue(frame.panes.none { it.zoomed })
+        assertEquals(listOf("s0:root"), frame.splits.map { it.id })
+    }
 }
 
 /** A simulated server with the seeded demo machines, and the buses that it writes to. */
