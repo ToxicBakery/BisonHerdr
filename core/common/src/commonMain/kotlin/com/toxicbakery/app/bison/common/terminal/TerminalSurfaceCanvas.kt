@@ -580,6 +580,7 @@ fun TerminalSurfaceCanvas(
                             pane = pane,
                             cellWidth = gridCellWidth,
                             cellHeight = gridCellHeight,
+                            scale = gridFit.scale,
                             palette = palette,
                         )
                     }
@@ -1236,10 +1237,15 @@ private fun DrawScope.drawCurlyUnderline(
     drawPath(path = scratchPath, color = color, style = Stroke(width = 1.2.dp.toPx()))
 }
 
+/**
+ * Draws the border and the scrollbar of [pane]. [scale] is the scale of the grid. The border and the scrollbar
+ * become thinner with the cells, so they cover the same part of a cell at each scale.
+ */
 private fun DrawScope.drawPaneChrome(
     pane: PaneSurfacePane,
     cellWidth: Float,
     cellHeight: Float,
+    scale: Float,
     palette: BisonThemePalette,
 ) {
     val left = pane.rect.x.toInt() * cellWidth
@@ -1252,11 +1258,12 @@ private fun DrawScope.drawPaneChrome(
         pane.focused -> palette.accent
         else -> palette.text.copy(alpha = 0.18f)
     }
-    val strokeWidth = if (pane.focused || pane.agentStatus == AgentStatus.Blocked) {
+    val fullStrokeWidth = if (pane.focused || pane.agentStatus == AgentStatus.Blocked) {
         2.dp.toPx()
     } else {
         1.dp.toPx()
     }
+    val strokeWidth = max(1f, fullStrokeWidth * scale)
 
     drawRect(
         color = borderColor,
@@ -1275,10 +1282,10 @@ private fun DrawScope.drawPaneChrome(
         val thumbHeight = height * thumbFraction
         val scrollFraction = (offsetFromBottom.toFloat() / max(1, maxScrollback).toFloat()).coerceIn(0f, 1f)
         val thumbTop = top + (height - thumbHeight) * (1f - scrollFraction)
-        val barWidth = 3.dp.toPx()
+        val barWidth = max(1f, 3.dp.toPx() * scale)
         drawRoundRect(
             color = palette.accent.copy(alpha = 0.65f),
-            topLeft = Offset(left + width - barWidth - 2.dp.toPx(), thumbTop),
+            topLeft = Offset(left + width - barWidth - 2.dp.toPx() * scale, thumbTop),
             size = Size(barWidth, thumbHeight),
             cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f),
         )
