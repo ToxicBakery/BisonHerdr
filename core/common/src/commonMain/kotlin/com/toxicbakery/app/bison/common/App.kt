@@ -18,11 +18,13 @@ import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineConfigure
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
+import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineKeyStep
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyWorkspaceTerminal
 import com.toxicbakery.app.bison.common.navigation.navConfig
 import com.toxicbakery.app.bison.common.screen.machine.ConfigureMachineScreen
 import com.toxicbakery.app.bison.common.screen.machine.ConnectingMachineScreen
 import com.toxicbakery.app.bison.common.screen.machine.HardwareKeyTouchPromptHost
+import com.toxicbakery.app.bison.common.screen.machine.KeyStepScreen
 import com.toxicbakery.app.bison.common.screen.machine.KeyboardInteractivePromptHost
 import com.toxicbakery.app.bison.common.screen.machine.MachineFederationScreen
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalScreen
@@ -106,6 +108,12 @@ fun App(
                         }
                         entry<ScreenKeyMachineConfigure> { screenKey ->
                             ConfigureMachineScreen(
+                                navigationController = navigationController,
+                                machineId = screenKey.machineId,
+                            )
+                        }
+                        entry<ScreenKeyMachineKeyStep> { screenKey ->
+                            KeyStepScreen(
                                 navigationController = navigationController,
                                 machineId = screenKey.machineId,
                             )

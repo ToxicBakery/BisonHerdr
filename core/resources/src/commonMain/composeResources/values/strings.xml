@@ -95,7 +95,7 @@
     <string name="machine_field_herdr_session_invalid">Use only the letters A to Z and a to z, the digits 0 to 9, dots, underscores, and hyphens. Use a maximum of 64 characters. Herdr does not accept the names . and .. alone.</string>
     <string name="machine_field_auth_method_label">Authentication Method</string>
     <string name="machine_auth_keystore">Android Keystore Key</string>
-    <string name="machine_key_error_no_secure_lock_screen">This key needs a secure screen lock. Set a PIN, a pattern, or a password in the device settings. Then show the public key again.</string>
+    <string name="machine_key_error_no_secure_lock_screen">This key needs a secure screen lock. Set a PIN, a pattern, or a password in the device settings. Then try again.</string>
     <string name="machine_key_error_algorithm_not_supported">This device cannot make %1$s keys. Select a different key type.</string>
     <string name="machine_key_error_other">The device key store did not make the key: %1$s</string>
     <string name="machine_key_regenerate_hint">The biometric setting applies only when the app makes a key. To apply a changed setting, or to update a key from an earlier version, make a new key.</string>
@@ -167,6 +167,26 @@
     <string name="needs_user_local_network">The app did not connect to %1$s, because it is on the local network and the app does not have the Nearby devices permission. Connect again to allow the permission. You can also allow Nearby devices in the app settings.</string>
     <string name="needs_user_local_network_timed_out">The connection to %1$s did not complete in the time limit. This host has a private address, and Android can stop such a connection when the app does not have the Nearby devices permission. Connect again to allow the permission. You can also allow Nearby devices in the app settings.</string>
     <string name="needs_user_other">The connection failed: %1$s</string>
+
+    <!-- First connection: the key step, and the actions that open it -->
+    <string name="key_step_title">Set Up the Key</string>
+    <string name="key_step_intro">This device logs in with the key %1$s. The host accepts the login only when it has the public key of this key.</string>
+    <string name="key_step_authorized_keys_hint">Add this line to ~/.ssh/authorized_keys on the host:</string>
+    <string name="key_step_copy">Copy</string>
+    <string name="key_step_copy_public_key">Copy public key</string>
+    <string name="key_step_copied">Copied</string>
+    <string name="key_step_clip_label">SSH public key</string>
+    <string name="key_step_connect_hint">Connect after the host has the line.</string>
+    <string name="key_step_make_key">Make the Key</string>
+    <string name="key_step_set_up_key">Set Up the Key</string>
+    <string name="key_step_show_key">Show the Key</string>
+    <string name="key_step_edit_host">Edit Host</string>
+    <string name="key_step_not_now">Not Now</string>
+    <string name="key_step_biometric_note">The app makes a key that needs your biometric or your screen lock before each connection. To change this, edit the host.</string>
+    <string name="key_step_no_key_login">This host does not log in with a key of this device. Edit the host to change its login.</string>
+    <string name="key_step_host_not_found">The app did not find this host.</string>
+    <string name="key_step_error">The app did not get the public key: %1$s</string>
+    <string name="common_open_terminal">Open Terminal</string>
 
     <!-- Settings & Color Themes (Gruvbox Dark Default + 18 Palettes) -->
     <string name="settings_title">Settings</string>

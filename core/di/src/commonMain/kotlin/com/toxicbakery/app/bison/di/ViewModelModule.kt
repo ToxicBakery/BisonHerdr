@@ -6,6 +6,7 @@ import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegate
 import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegateImpl
 import com.toxicbakery.app.bison.common.screen.machine.ConfigureMachineViewModel
 import com.toxicbakery.app.bison.common.screen.machine.ConnectingMachineViewModel
+import com.toxicbakery.app.bison.common.screen.machine.KeyStepViewModel
 import com.toxicbakery.app.bison.common.screen.machine.KnownHostsViewModel
 import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewModel
 import com.toxicbakery.app.bison.common.version.ReleaseFetcher
@@ -56,6 +57,15 @@ val viewModelModule = DI.Module("viewModelModule") {
             machineViewModelDelegate = instance(),
             sshDebugLog = instance(),
             knownHostsStore = instance(),
+        )
+    }
+    bindFactory<String, KeyStepViewModel> { machineId: String ->
+        KeyStepViewModel(
+            machineId = machineId,
+            machineStore = instance(),
+            machineViewModelDelegate = instance(),
+            // The platform layer binds the provider. Without it, the screen shows no key.
+            sshPublicKeyProvider = instanceOrNull<SshPublicKeyProvider>(),
         )
     }
     bindFactory<String, KnownHostsViewModel> { machineId: String ->
