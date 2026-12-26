@@ -613,6 +613,32 @@ class FakeHerdrServerTest {
         assertEquals(before, fixture.snapshot())
         assertEquals(3, fixture.frame().panes.size)
     }
+
+    @Test
+    fun frameSizeHasTheLimitsOfTheRealClient() = runTest {
+        val fixture = FakeServerFixture()
+
+        assertTrue(fixture.server.handleResizeShell("workbox", cols = 10u, rows = 4u))
+        val small = fixture.frame()
+        assertEquals(20, small.cols.toInt())
+        assertEquals(8, small.rows.toInt())
+        assertEquals(20 * 8, small.frame.cells.size)
+
+        // Each of the three panes has an area in the frame, and the cursor is in the focused pane.
+        assertEquals(3, small.panes.size)
+        small.panes.forEach { pane ->
+            assertTrue(pane.rect.width.toInt() > 0 && pane.rect.height.toInt() > 0)
+            assertTrue(pane.rect.x.toInt() + pane.rect.width.toInt() <= 20)
+            assertTrue(pane.rect.y.toInt() + pane.rect.height.toInt() <= 8)
+        }
+        val cursor = assertNotNull(small.frame.cursor)
+        assertTrue(small.panes.first { it.focused }.rect.contains(cursor.x.toInt(), cursor.y.toInt()))
+
+        assertTrue(fixture.server.handleResizeShell("workbox", cols = 500u, rows = 500u))
+        val large = fixture.frame()
+        assertEquals(300, large.cols.toInt())
+        assertEquals(150, large.rows.toInt())
+    }
 }
 
 /** A simulated server with the seeded demo machines, and the buses that it writes to. */

@@ -968,8 +968,8 @@ class FakeHerdrServer(
     ): Boolean {
         if (!enabled) return false
         val state = machineStates[machineId] ?: return false
-        state.cols = max(40, cols.toInt()).toUShort()
-        state.rows = max(12, rows.toInt()).toUShort()
+        state.cols = cols.toInt().coerceIn(MIN_COLS, MAX_COLS).toUShort()
+        state.rows = rows.toInt().coerceIn(MIN_ROWS, MAX_ROWS).toUShort()
         state.snapshot = state.snapshot.copy(revision = state.snapshot.revision + 1u)
         publishMachineState(machineId, markConnected = false)
         return true
@@ -1413,8 +1413,8 @@ class FakeHerdrServer(
      * A tab with no pane gives an empty frame.
      */
     private fun buildSurfaceFrame(state: SimulatedMachineState): PaneSurfaceFrame {
-        val totalCols = state.cols.toInt().coerceAtLeast(40)
-        val totalRows = state.rows.toInt().coerceAtLeast(12)
+        val totalCols = state.cols.toInt().coerceIn(MIN_COLS, MAX_COLS)
+        val totalRows = state.rows.toInt().coerceIn(MIN_ROWS, MAX_ROWS)
         val cells = MutableList(totalCols * totalRows) { CellData.EMPTY }
         val fullRect = SurfaceRect(0u, 0u, totalCols.toUShort(), totalRows.toUShort())
 
@@ -1591,6 +1591,12 @@ class FakeHerdrServer(
         const val GPU_RIG_ID: String = "gpu-rig"
         val DEFAULT_COLS: UShort = 120u
         val DEFAULT_ROWS: UShort = 36u
+
+        // The limits of the frame size. They are the limits of `resizeShell` in `RealHerdrSshClient`.
+        private const val MIN_COLS = 20
+        private const val MAX_COLS = 300
+        private const val MIN_ROWS = 8
+        private const val MAX_ROWS = 150
 
         private val ACCENT_GOLD = CellData.rgbColor(0xD7, 0x99, 0x21)
         private val GREEN_OK = CellData.rgbColor(0xB8, 0xBB, 0x26)
