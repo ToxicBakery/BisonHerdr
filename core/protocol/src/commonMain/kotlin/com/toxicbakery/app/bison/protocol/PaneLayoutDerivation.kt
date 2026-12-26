@@ -52,6 +52,32 @@ fun parseBspPathFromSplitId(splitId: String): List<Boolean> {
 }
 
 /**
+ * Returns the layout that the tab shows.
+ *
+ * Herdr keeps all panes and their split sizes in the layout of a zoomed tab. Only [PaneLayoutSnapshot.zoomed] tells
+ * that one pane has all of the area. Thus the result for a zoomed tab has one pane with the area of the tab, and no
+ * splits. That pane is [zoomedPaneId], or the pane with the focus when the tab does not have [zoomedPaneId]. The
+ * result for a different tab is this layout.
+ */
+fun PaneLayoutSnapshot.visibleLayout(zoomedPaneId: String?): PaneLayoutSnapshot {
+    if (!zoomed || panes.isEmpty()) return this
+    val zoomedPane = panes.firstOrNull { it.paneId == zoomedPaneId }
+        ?: panes.firstOrNull { it.focused }
+        ?: panes.first()
+    val left = panes.minOf { it.rect.x.toInt() }
+    val top = panes.minOf { it.rect.y.toInt() }
+    val right = panes.maxOf { it.rect.x.toInt() + it.rect.width.toInt() }
+    val bottom = panes.maxOf { it.rect.y.toInt() + it.rect.height.toInt() }
+    val area = SurfaceRect(
+        x = left.toUShort(),
+        y = top.toUShort(),
+        width = (right - left).toUShort(),
+        height = (bottom - top).toUShort(),
+    )
+    return copy(panes = listOf(zoomedPane.copy(rect = area)), splits = emptyList())
+}
+
+/**
  * Pure KMP derivation of [PaneSurfaceSplit] items from a [PaneLayoutSnapshot].
  *
  * - Returns `emptyList()` when [PaneLayoutSnapshot.zoomed] is `true` (since a zoomed tab shows only

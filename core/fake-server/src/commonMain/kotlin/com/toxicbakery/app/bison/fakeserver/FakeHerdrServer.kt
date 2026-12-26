@@ -702,6 +702,40 @@ class FakeHerdrServer(
                 return """{"result":{"type":"tab_info","tab_id":"$targetTabId"}}"""
             }
 
+            "workspace.rename" -> {
+                val wsId = params["workspace_id"]?.jsonPrimitive?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `workspace_id`")
+                val label = params["label"]?.jsonPrimitive?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `label`")
+                if (state.snapshot.workspaces.none { it.workspaceId == wsId }) {
+                    return errorResponse("workspace_not_found", "workspace $wsId not found")
+                }
+                state.snapshot = state.snapshot.copy(
+                    revision = state.snapshot.revision + 1u,
+                    workspaces = state.snapshot.workspaces.map { ws ->
+                        if (ws.workspaceId == wsId) ws.copy(label = label, customLabel = true) else ws
+                    },
+                )
+                publishMachineState(machineId, markConnected = false)
+                return """{"result":{"type":"workspace_info","workspace_id":"$wsId"}}"""
+            }
+
+            "tab.rename" -> {
+                val tabId = params["tab_id"]?.jsonPrimitive?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `tab_id`")
+                val label = params["label"]?.jsonPrimitive?.content
+                    ?: return errorResponse("invalid_request", "invalid request: missing field `label`")
+                if (state.snapshot.tabs.none { it.tabId == tabId }) {
+                    return errorResponse("tab_not_found", "tab $tabId not found")
+                }
+                state.snapshot = state.snapshot.copy(
+                    revision = state.snapshot.revision + 1u,
+                    tabs = state.snapshot.tabs.map { if (it.tabId == tabId) it.copy(label = label) else it },
+                )
+                publishMachineState(machineId, markConnected = false)
+                return """{"result":{"type":"tab_info","tab_id":"$tabId"}}"""
+            }
+
             "tab.create" -> {
                 val wsId = params["workspace_id"]?.jsonPrimitive?.content
                     ?: state.snapshot.focusedWorkspaceId
@@ -754,7 +788,8 @@ class FakeHerdrServer(
             }
 
             "pane.split" -> {
-                val targetPaneId = params["pane_id"]?.jsonPrimitive?.content ?: state.snapshot.focusedPaneId
+                // Herdr reads `target_pane_id` here. It ignores `pane_id`.
+                val targetPaneId = params["target_pane_id"]?.jsonPrimitive?.content ?: state.snapshot.focusedPaneId
                 val target = state.snapshot.panes.firstOrNull { it.paneId == targetPaneId }
                     ?: return errorResponse("pane_not_found", "pane ${targetPaneId.orEmpty()} not found")
                 val newPaneIndex = nextPaneNumber(state, target.workspaceId)
