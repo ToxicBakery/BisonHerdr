@@ -26,7 +26,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,6 +74,9 @@ sealed interface PromptTarget {
  *     dictation, swipe typing, target selector (Focused Pane, Specific Agent, or Broadcast), and
  *     offline roaming queue badge.
  * - **Right Thumb Cluster**: Swipeable directional arrow cluster (`[←]`, `[↓]`, `[↑]`, `[→]`) + `[⏎ Enter]`.
+ *
+ * The view model holds the composer state ([composerExpanded], [composerDraft], and [composerTarget]). Thus system
+ * Back can close the card, and the text stays when the screen layout changes.
  */
 @Composable
 fun SplitThumbBottomBar(
@@ -83,6 +85,9 @@ fun SplitThumbBottomBar(
     focusedPaneAgent: ClientShellAgent?,
     availableAgents: List<ClientShellAgent>,
     queuedPromptCount: Int,
+    composerExpanded: Boolean,
+    composerDraft: String,
+    composerTarget: PromptTarget,
     hudOpacity: Float = 1f,
     onSingleTapModifier: (TerminalModifierKey) -> Unit,
     onDoubleTapModifier: (TerminalModifierKey) -> Unit,
@@ -91,13 +96,13 @@ fun SplitThumbBottomBar(
     onEnterPress: () -> Unit,
     onApproveFocusedAgent: () -> Unit,
     onRejectFocusedAgent: () -> Unit,
-    onSubmitPrompt: (prompt: String, target: PromptTarget) -> Unit,
+    onComposerExpandedChange: (expanded: Boolean) -> Unit,
+    onComposerDraftChange: (text: String) -> Unit,
+    onComposerTargetChange: (target: PromptTarget) -> Unit,
+    onSubmitComposerDraft: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
-    var composerExpanded by remember { mutableStateOf(false) }
-    var promptDraft by remember { mutableStateOf("") }
-    var selectedTarget by remember { mutableStateOf<PromptTarget>(PromptTarget.FocusedPane) }
 
     val isFocusedAgentBlocked = focusedPaneAgent?.agentStatus == com.toxicbakery.app.bison.protocol.AgentStatus.Blocked
 
@@ -139,27 +144,29 @@ fun SplitThumbBottomBar(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             TargetChip(
                                 label = "Focused Pane",
-                                selected = selectedTarget is PromptTarget.FocusedPane,
-                                onClick = { selectedTarget = PromptTarget.FocusedPane },
+                                selected = composerTarget is PromptTarget.FocusedPane,
+                                onClick = { onComposerTargetChange(PromptTarget.FocusedPane) },
                             )
                             availableAgents.firstOrNull()?.let { agent ->
                                 TargetChip(
                                     label = agent.displayAgent.ifBlank { agent.name ?: "Agent" },
-                                    selected = selectedTarget is PromptTarget.SpecificAgent,
+                                    selected = composerTarget is PromptTarget.SpecificAgent,
                                     onClick = {
-                                        selectedTarget = PromptTarget.SpecificAgent(
-                                            paneId = agent.paneId,
-                                            agentName = agent.name,
+                                        onComposerTargetChange(
+                                            PromptTarget.SpecificAgent(
+                                                paneId = agent.paneId,
+                                                agentName = agent.name,
+                                            )
                                         )
                                     },
                                 )
                             }
                             TargetChip(
                                 label = "Broadcast",
-                                selected = selectedTarget is PromptTarget.BroadcastAllPanes,
-                                onClick = { selectedTarget = PromptTarget.BroadcastAllPanes },
+                                selected = composerTarget is PromptTarget.BroadcastAllPanes,
+                                onClick = { onComposerTargetChange(PromptTarget.BroadcastAllPanes) },
                             )
-                            TextButton(onClick = { composerExpanded = false }) {
+                            TextButton(onClick = { onComposerExpandedChange(false) }) {
                                 Text("✕ " + stringResource(Res.string.common_close), color = palette.text)
                             }
                         }
@@ -174,8 +181,8 @@ fun SplitThumbBottomBar(
                     }
 
                     OutlinedTextField(
-                        value = promptDraft,
-                        onValueChange = { promptDraft = it },
+                        value = composerDraft,
+                        onValueChange = onComposerDraftChange,
                         placeholder = { Text(stringResource(Res.string.composer_placeholder)) },
                         minLines = 2,
                         maxLines = 6,
@@ -209,13 +216,8 @@ fun SplitThumbBottomBar(
                         }
 
                         Button(
-                            onClick = {
-                                if (promptDraft.isNotBlank()) {
-                                    onSubmitPrompt(promptDraft.trim(), selectedTarget)
-                                    promptDraft = ""
-                                    composerExpanded = false
-                                }
-                            },
+                            // The view model sends the text, removes it, and closes the card.
+                            onClick = onSubmitComposerDraft,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = palette.accent,
                                 contentColor = palette.terminalBg,
@@ -287,7 +289,7 @@ fun SplitThumbBottomBar(
                     .weight(1f, fill = false)
                     .padding(horizontal = 8.dp)
                     .clip(RoundedCornerShape(22.dp))
-                    .clickable { composerExpanded = !composerExpanded }
+                    .clickable { onComposerExpandedChange(!composerExpanded) }
                     .testTag("centerPromptComposerPill"),
                 shape = RoundedCornerShape(22.dp),
                 color = palette.panelBg.copy(alpha = 0.90f),
@@ -305,9 +307,9 @@ fun SplitThumbBottomBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = if (promptDraft.isNotBlank()) "❯ $promptDraft" else "❯ " + stringResource(Res.string.composer_placeholder),
+                        text = if (composerDraft.isNotBlank()) "❯ $composerDraft" else "❯ " + stringResource(Res.string.composer_placeholder),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (promptDraft.isNotBlank()) palette.text else palette.text.copy(alpha = 0.65f),
+                        color = if (composerDraft.isNotBlank()) palette.text else palette.text.copy(alpha = 0.65f),
                         maxLines = 1,
                         modifier = Modifier.widthIn(max = 220.dp),
                     )

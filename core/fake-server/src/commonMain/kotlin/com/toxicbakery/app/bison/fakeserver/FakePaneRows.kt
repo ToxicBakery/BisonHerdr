@@ -11,14 +11,73 @@ internal data class StyledLine(
     val bold: Boolean = false,
     val predicted: Boolean = false,
 ) {
-    /** Returns one cell for each character of [text], with the color and the modifiers of this line. */
+    /**
+     * Returns the cells of [text], with the color and the modifiers of this line. The cell rules are those of
+     * `renderAnsiIntoRect` of `RealHerdrSshClient`:
+     * - Each Unicode code point gives one cell. Thus a surrogate pair gives one cell.
+     * - A tab gives blanks with no style to the next tab stop. The tab stops are four cells apart.
+     * - A control character gives no cell.
+     * - A zero-width character gives no cell ([isZeroWidth]).
+     * - A line has a maximum of [MAX_LINE_CELLS] cells.
+     *
+     * These rules of the real client are not here, because the text of the simulated server does not use them:
+     * - The real client reads escape sequences (colors and cursor moves). Here, the escape character gives no
+     *   cell, and the other characters of the sequence are text.
+     * - In the real client, a carriage return and a backspace move the write position. Here, they give no cell.
+     * - The real client finds the category of each code point. Here, a code point above U+FFFF has no category.
+     */
     fun toCells(): List<CellData> {
-        var modifier = 0
-        if (bold) modifier = modifier or CellData.MOD_BOLD.toInt()
-        if (predicted) modifier = modifier or CellData.MOD_PREDICTED_ECHO.toInt()
-        return text.map { ch ->
-            CellData(symbol = CellData.symbolForChar(ch), fg = fg, modifier = modifier.toUShort())
+        var modifierBits = 0
+        if (bold) modifierBits = modifierBits or CellData.MOD_BOLD.toInt()
+        if (predicted) modifierBits = modifierBits or CellData.MOD_PREDICTED_ECHO.toInt()
+        val modifier = modifierBits.toUShort()
+
+        val cells = ArrayList<CellData>(min(text.length, MAX_LINE_CELLS))
+        var index = 0
+        while (index < text.length && cells.size < MAX_LINE_CELLS) {
+            val ch = text[index]
+            val low = text.getOrNull(index + 1)
+            val codePoint = if (ch.isHighSurrogate() && low != null && low.isLowSurrogate()) {
+                0x10000 + ((ch.code - 0xD800) shl 10) + (low.code - 0xDC00)
+            } else {
+                ch.code
+            }
+            index += if (codePoint > 0xFFFF) 2 else 1
+            when {
+                ch == '\t' -> {
+                    val nextStop = min((cells.size / TAB_STOP + 1) * TAB_STOP, MAX_LINE_CELLS)
+                    while (cells.size < nextStop) cells.add(CellData.EMPTY)
+                }
+
+                codePoint < 0x20 || codePoint == 0x7F || isZeroWidth(codePoint) -> Unit
+
+                else -> cells.add(
+                    CellData(symbol = CellData.symbolForCodepoint(codePoint), fg = fg, modifier = modifier),
+                )
+            }
         }
+        return cells
+    }
+
+    companion object {
+        /** The maximum number of cells of one line, as in the real client. */
+        const val MAX_LINE_CELLS: Int = 512
+
+        private const val TAB_STOP = 4
+    }
+}
+
+/**
+ * Returns true when [codePoint] has no width: a variation selector (U+FE00 to U+FE0F), a zero-width space or
+ * joiner (U+200B to U+200D), or a character of the categories non-spacing mark, enclosing mark, or format. The
+ * category rule applies only to a code point of a maximum of U+FFFF.
+ */
+internal fun isZeroWidth(codePoint: Int): Boolean {
+    if (codePoint in 0xFE00..0xFE0F || codePoint in 0x200B..0x200D) return true
+    if (codePoint > 0xFFFF) return false
+    return when (codePoint.toChar().category) {
+        CharCategory.NON_SPACING_MARK, CharCategory.ENCLOSING_MARK, CharCategory.FORMAT -> true
+        else -> false
     }
 }
 
@@ -66,8 +125,11 @@ internal fun isHorizontalRule(cells: List<CellData>): Boolean {
 /**
  * Divides the [lines] of a pane into rows of a maximum of [width] cells, and keeps the last [height] rows.
  *
- * This function uses the same rules as `renderAnsiIntoRect` of `RealHerdrSshClient`. Thus the simulated server and a
- * real Herdr server give the same rows for the same text and the same pane size:
+ * This function uses the row rules of `renderAnsiIntoRect` of `RealHerdrSshClient`. The cells of each line come
+ * from [StyledLine.toCells], which gives the cell rules and their limits. The real client can also move the
+ * cursor back after an erase (`eraseSize`). The simulated server does not use that rule.
+ *
+ * The row rules are:
  * - The blanks with no style at the end of a line are not part of the line.
  * - A line that is longer than [width] continues on the next row.
  * - A horizontal rule that is longer than [width] stays on one row. The row has only the first [width] cells.

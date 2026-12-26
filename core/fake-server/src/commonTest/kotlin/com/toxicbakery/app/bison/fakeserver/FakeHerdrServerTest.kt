@@ -5,6 +5,7 @@ import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
+import com.toxicbakery.app.bison.protocol.CursorState
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.SurfaceRect
@@ -370,24 +371,53 @@ class FakeHerdrServerTest {
     }
 
     @Test
-    fun typedTextShowsInThePromptOfTheFocusedPane() = runTest {
+    fun typedTextStaysWithItsPane() = runTest {
         val fixture = FakeServerFixture()
 
         assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
-        assertTrue(fixture.frame().paneRowTexts("w1:p1").any { it.startsWith("Prompt > ls") })
-        assertTrue(fixture.frame().paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
+        assertTrue(fixture.frame().paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
 
+        // The focus moves to pane 2. The text stays in pane 1, and the prompt of pane 2 has no text.
         val focusReq = HerdrRpcBuilder.paneFocus("w1:p2")
         fixture.command(focusReq.method, focusReq.paramsJson)
+        var frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.trimEnd() == "$" })
+        assertTrue(frame.paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
 
-        val frame = fixture.frame()
-        assertTrue(frame.paneRowTexts("w1:p1").none { it.startsWith("Prompt > ls") })
-        assertTrue(frame.paneRowTexts("w1:p2").any { it.startsWith("$ ls") })
-        // The cursor is after the typed text in the focused pane.
+        // The text for pane 2 shows only in pane 2. The cursor is after it.
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p2", """{"type":"text","text":"pwd"}"""))
+        frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.trimEnd() == "$ pwd" })
         val pane = frame.panes.first { it.paneId == "w1:p2" }
         val cursor = assertNotNull(frame.frame.cursor)
-        assertEquals(pane.rect.x.toInt() + "$ ls".length, cursor.x.toInt())
+        assertEquals(pane.rect.x.toInt() + "$ pwd".length, cursor.x.toInt())
         assertTrue(pane.rect.contains(cursor.x.toInt(), cursor.y.toInt()))
+
+        // Backspace removes one character of the pane that gets the input.
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p2", """{"type":"key","code":"backspace"}"""))
+        frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.trimEnd() == "$ pw" })
+    }
+
+    @Test
+    fun closedPaneDoesNotGiveItsTypedTextToADifferentPane() = runTest {
+        val fixture = FakeServerFixture()
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
+
+        fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
+
+        // Pane 2 gets the focus. Its prompt has no text.
+        assertEquals("w1:p2", fixture.snapshot().focusedPaneId)
+        assertTrue(fixture.frame().paneRowTexts("w1:p2").any { it.trimEnd() == "$" })
+        assertTrue(fixture.frame().paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
+
+        // Text for the closed pane shows in no pane.
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"zz"}"""))
+        val frame = fixture.frame()
+        assertTrue(frame.panes.all { pane -> frame.paneRowTexts(pane.paneId).none { it.contains("zz") } })
     }
 
     @Test
@@ -557,7 +587,7 @@ class FakeHerdrServerTest {
         assertTrue(snapshot.workspaces.single().focused)
         assertEquals(listOf("w3:p1"), fixture.frame().panes.map { it.paneId })
 
-        // The close of the last pane closes its tab and its workspace. The snapshot and the frame are then empty.
+        // The close of the last pane closes its tab and its workspace. The snapshot is then empty.
         fixture.command("pane.close", """{"pane_id":"w3:p1"}""")
         val empty = fixture.snapshot()
         assertTrue(empty.workspaces.isEmpty())
@@ -566,10 +596,21 @@ class FakeHerdrServerTest {
         assertNull(empty.focusedWorkspaceId)
         assertNull(empty.focusedTabId)
         assertNull(empty.focusedPaneId)
+
+        // The frame then has the fallback pane of the real client: one pane with the focus, the full frame, and no
+        // text. The id of the fallback pane is not in the snapshot, so a close of it fails.
         val frame = fixture.frame()
-        assertTrue(frame.panes.isEmpty())
+        val fallback = frame.panes.single()
+        assertEquals("w1:p1", fallback.paneId)
+        assertEquals("w1:p1", fallback.title)
+        assertEquals(SurfaceRect(0u, 0u, frame.cols, frame.rows), fallback.rect)
+        assertTrue(fallback.focused)
+        assertFalse(fallback.zoomed)
+        assertEquals(AgentStatus.Unknown, fallback.agentStatus)
         assertTrue(frame.splits.isEmpty())
-        assertNull(frame.frame.cursor)
+        assertTrue(frame.paneRowTexts("w1:p1").all { it.isBlank() })
+        assertEquals(CursorState(x = 1u, y = 0u), frame.frame.cursor)
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w1:p1"}"""))
 
         // A new workspace does not get the id of a closed workspace.
         val createReq = HerdrRpcBuilder.workspaceCreate(label = "again", cwd = null, focus = true)
@@ -639,6 +680,166 @@ class FakeHerdrServerTest {
         assertEquals(300, large.cols.toInt())
         assertEquals(150, large.rows.toInt())
     }
+
+    @Test
+    fun newConnectionGivesAMachineWithNoWorkspaceItsFirstStateAgain() = runTest {
+        val fixture = FakeServerFixture()
+        val gpuRig = FakeHerdrServer.GPU_RIG_ID
+        val firstSnapshot = fixture.snapshot(gpuRig)
+
+        // The gpu-rig machine has one workspace, one tab, and one pane. One pane close gives the empty state.
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""", gpuRig)
+        val empty = fixture.snapshot(gpuRig)
+        assertTrue(empty.workspaces.isEmpty())
+        assertTrue(empty.panes.isEmpty())
+        assertTrue(empty.agents.isEmpty())
+        assertEquals(listOf("w1:p1"), fixture.frame(gpuRig).panes.map { it.paneId })
+
+        // The empty state has no target for a new tab or a new split.
+        val tabReq = HerdrRpcBuilder.tabCreate(workspaceId = null, label = null)
+        assertEquals("workspace_not_found", fixture.errorCode(tabReq.method, tabReq.paramsJson, gpuRig))
+        val splitReq = HerdrRpcBuilder.paneSplit(paneId = null, direction = "right")
+        assertEquals("pane_not_found", fixture.errorCode(splitReq.method, splitReq.paramsJson, gpuRig))
+
+        // A new connection finds the first workspace, tab, pane, and agent of the machine.
+        assertTrue(fixture.server.handleConnect(gpuRig))
+        val restored = fixture.snapshot(gpuRig)
+        assertEquals(firstSnapshot.workspaces, restored.workspaces)
+        assertEquals(firstSnapshot.tabs, restored.tabs)
+        assertEquals(firstSnapshot.panes, restored.panes)
+        assertEquals(firstSnapshot.agents, restored.agents)
+        assertEquals("w1:p2", restored.focusedPaneId)
+        assertTrue(restored.revision > empty.revision)
+        val frame = fixture.frame(gpuRig)
+        assertEquals(listOf("w1:p2"), frame.panes.map { it.paneId })
+        assertEquals(restored.revision, frame.revision)
+
+        // A split has a target again.
+        assertEquals(
+            "w1:p3",
+            fixture.command(splitReq.method, splitReq.paramsJson, gpuRig)
+                .getValue("result").jsonObject
+                .getValue("pane_id").jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun newConnectionDoesNotChangeAMachineThatHasAWorkspace() = runTest {
+        val fixture = FakeServerFixture()
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
+        val before = fixture.snapshot()
+
+        assertTrue(fixture.server.handleConnect(FakeHerdrServer.WORKBOX_ID))
+
+        assertEquals(before, fixture.snapshot())
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p1", "w1:p3"), frame.panes.map { it.paneId })
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > ls" })
+    }
+
+    @Test
+    fun adHocMachineStartsWithTheFirstFrameOfWorkbox() = runTest {
+        val fixture = FakeServerFixture()
+        val firstFrame = fixture.frame()
+        // A change of workbox has no effect on a machine that connects later.
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+
+        assertTrue(fixture.server.handleConnect("demo-adhoc"))
+
+        val snapshot = fixture.snapshot("demo-adhoc")
+        assertEquals("boot-demo-adhoc", snapshot.bootId)
+        assertEquals(6, snapshot.panes.size)
+        val frame = fixture.frame("demo-adhoc")
+        assertEquals("boot-demo-adhoc", frame.bootId)
+        assertEquals(firstFrame.panes.map { it.paneId to it.rect }, frame.panes.map { it.paneId to it.rect })
+        assertEquals(firstFrame.splits, frame.splits)
+        assertEquals(firstFrame.frame.cursor, frame.frame.cursor)
+        // The panes have the demo texts of workbox, with the name of the new machine.
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.contains("Host: demo-adhoc") })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.startsWith("$ herdr api snapshot") })
+
+        // A close on the ad hoc machine has no effect on workbox.
+        fixture.command("pane.close", """{"pane_id":"w1:p3"}""", "demo-adhoc")
+        assertEquals(listOf("w1:p1", "w1:p2"), fixture.frame("demo-adhoc").panes.map { it.paneId })
+        assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
+    }
+
+    @Test
+    fun typedCodePointAboveTheBasicPlaneIsOneCellAndOneBackspace() = runTest {
+        val fixture = FakeServerFixture()
+        // U+1F600 is the surrogate pair D83D DE00.
+        val input = "{\"type\":\"text\",\"text\":\"a\uD83D\uDE00\"}"
+
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", input))
+
+        var frame = fixture.frame()
+        val pane = frame.panes.first { it.paneId == "w1:p1" }
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > a\uD83D\uDE00" })
+        // The prompt has 9 cells, and the typed text has 2 cells.
+        assertEquals(pane.rect.x.toInt() + 11, assertNotNull(frame.frame.cursor).x.toInt())
+
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"key","code":"backspace"}"""))
+        frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").any { it.trimEnd() == "Prompt > a" })
+        assertEquals(pane.rect.x.toInt() + 10, assertNotNull(frame.frame.cursor).x.toInt())
+    }
+
+    @Test
+    fun paneTitleIsTheAgentNameThenThePaneLabel() = runTest {
+        val fixture = FakeServerFixture()
+
+        // Panes 1 and 3 have an agent. Pane 2 has no agent, so its title is its label.
+        assertEquals(
+            listOf("Claude Code", "SSH Session · Pane #2", "Gemini CLI"),
+            fixture.frame().panes.map { it.title },
+        )
+        assertEquals(listOf("Codex CLI"), fixture.frame(FakeHerdrServer.GPU_RIG_ID).panes.map { it.title })
+
+        // After the close of the pane of an agent, no pane has the name of that agent.
+        fixture.command("pane.close", """{"pane_id":"w1:p1"}""")
+        assertEquals(listOf("SSH Session · Pane #2", "Gemini CLI"), fixture.frame().panes.map { it.title })
+    }
+
+    @Test
+    fun secondCloseOfTheSameIdFailsAndChangesNothing() = runTest {
+        val fixture = FakeServerFixture()
+
+        fixture.command("pane.close", """{"pane_id":"w1:p2"}""")
+        val afterPaneClose = fixture.snapshot()
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w1:p2"}"""))
+        assertEquals(afterPaneClose, fixture.snapshot())
+        assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
+
+        fixture.command("tab.close", """{"tab_id":"w1:t2"}""")
+        val afterTabClose = fixture.snapshot()
+        assertEquals("tab_not_found", fixture.errorCode("tab.close", """{"tab_id":"w1:t2"}"""))
+        // The pane of the closed tab closed with it.
+        assertEquals("pane_not_found", fixture.errorCode("pane.close", """{"pane_id":"w1:p4"}"""))
+        assertEquals(afterTabClose, fixture.snapshot())
+        assertEquals(listOf("w1:p1", "w1:p3"), fixture.frame().panes.map { it.paneId })
+    }
+
+    @Test
+    fun closeOfAPaneThatIsNotInViewStopsTheZoomAndKeepsTheFocus() = runTest {
+        val fixture = FakeServerFixture()
+        val zoomReq = HerdrRpcBuilder.paneZoom(paneId = "w1:p1", mode = "on")
+        fixture.command(zoomReq.method, zoomReq.paramsJson)
+        assertEquals(listOf("w1:p1"), fixture.frame().panes.map { it.paneId })
+
+        // Pane 3 is not in view while pane 1 has the zoom.
+        fixture.command("pane.close", """{"pane_id":"w1:p3"}""")
+
+        val snapshot = fixture.snapshot()
+        assertFalse(snapshot.tabs.first { it.tabId == "w1:t1" }.zoomed)
+        assertEquals("w1:p1", snapshot.focusedPaneId)
+        assertTrue(snapshot.panes.none { it.paneId == "w1:p3" })
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p1", "w1:p2"), frame.panes.map { it.paneId })
+        assertEquals(listOf("w1:p1"), frame.panes.filter { it.focused }.map { it.paneId })
+        assertTrue(frame.panes.none { it.zoomed })
+        assertEquals(listOf("s0:root"), frame.splits.map { it.id })
+    }
 }
 
 /** A simulated server with the seeded demo machines, and the buses that it writes to. */
@@ -661,15 +862,23 @@ private class FakeServerFixture {
     fun frame(machineId: String = FakeHerdrServer.WORKBOX_ID): PaneSurfaceFrame =
         assertNotNull(surfaceBus.surfaceFor(machineId))
 
-    /** Sends a command to the workbox machine and returns the answer. */
-    suspend fun command(method: String, paramsJson: String): JsonObject =
+    /** Sends a command to a machine and returns the answer. The default machine is workbox. */
+    suspend fun command(
+        method: String,
+        paramsJson: String,
+        machineId: String = FakeHerdrServer.WORKBOX_ID,
+    ): JsonObject =
         Json.parseToJsonElement(
-            assertNotNull(server.handleEndpointCommand(FakeHerdrServer.WORKBOX_ID, method, paramsJson)),
+            assertNotNull(server.handleEndpointCommand(machineId, method, paramsJson)),
         ).jsonObject
 
-    /** Sends a command to the workbox machine and returns the error code of the answer. */
-    suspend fun errorCode(method: String, paramsJson: String): String =
-        command(method, paramsJson)
+    /** Sends a command to a machine and returns the error code of the answer. The default machine is workbox. */
+    suspend fun errorCode(
+        method: String,
+        paramsJson: String,
+        machineId: String = FakeHerdrServer.WORKBOX_ID,
+    ): String =
+        command(method, paramsJson, machineId)
             .getValue("error").jsonObject
             .getValue("code").jsonPrimitive.content
 }

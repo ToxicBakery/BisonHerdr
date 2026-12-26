@@ -124,6 +124,9 @@ data class TerminalSelectionRange(
  *   (25% / 33% / 50% / 67% / 75%), live preview line, and double-tap 50% equalize
  * - Touch gestures: tap to focus, double-tap to toggle single-pane zoom, two-finger pinch font size,
  *   vertical inertial scrollback, and long-press text selection overlay.
+ *
+ * The caller holds the text selection. The canvas draws [selection] and reports each change with
+ * [onSelectionChanged]. Thus the caller can remove the selection, for example on system Back.
  */
 @Composable
 fun TerminalSurfaceCanvas(
@@ -131,6 +134,7 @@ fun TerminalSurfaceCanvas(
     fontSizeSp: Float,
     predictiveEchoUnderlines: Boolean = true,
     keyboardTriggerCount: Int = 0,
+    selection: TerminalSelectionRange? = null,
     onPaneFocus: (paneId: String) -> Unit = {},
     onPaneZoomToggle: (paneId: String) -> Unit = {},
     onSplitRatioChanged: (path: List<Boolean>, ratio: Float) -> Unit = { _, _ -> },
@@ -197,7 +201,6 @@ fun TerminalSurfaceCanvas(
 
     var activeDragSplit by remember { mutableStateOf<PaneSurfaceSplit?>(null) }
     var activeDragRatio by remember { mutableFloatStateOf(0.5f) }
-    var activeSelection by remember { mutableStateOf<TerminalSelectionRange?>(null) }
     val dragScroll = remember { PaneDragScroll() }
     val dragTarget = remember { PaneDragTarget() }
     var canvasSizePx by remember { mutableStateOf(IntSize.Zero) }
@@ -437,7 +440,6 @@ fun TerminalSurfaceCanvas(
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onTap = { offset ->
-                            activeSelection = null
                             currentOnSelectionChanged(null)
                             val cell = currentGridFit.nearestCellAt(offset.x, offset.y)
                             val tappedPane = cell?.let { tapped ->
@@ -475,15 +477,15 @@ fun TerminalSurfaceCanvas(
                                     (pane.innerRect.x + pane.innerRect.width).toInt() - 1,
                                     cell.col + 8,
                                 )
-                                val selection = TerminalSelectionRange(
-                                    paneId = pane.paneId,
-                                    startCol = startCol,
-                                    startRow = cell.row,
-                                    endCol = max(startCol, endCol),
-                                    endRow = cell.row,
+                                currentOnSelectionChanged(
+                                    TerminalSelectionRange(
+                                        paneId = pane.paneId,
+                                        startCol = startCol,
+                                        startRow = cell.row,
+                                        endCol = max(startCol, endCol),
+                                        endRow = cell.row,
+                                    )
                                 )
-                                activeSelection = selection
-                                currentOnSelectionChanged(selection)
                             }
                         },
                     )
@@ -565,7 +567,6 @@ fun TerminalSurfaceCanvas(
                         predictiveEchoUnderlines = predictiveEchoUnderlines,
                     )
 
-                    val selection = activeSelection
                     if (selection != null) {
                         drawSelectionHighlight(
                             selection = selection,
@@ -804,7 +805,7 @@ fun TerminalSurfaceCanvas(
         }
 
         // Long-press selection action pill ("Copy Selection" / "Clear")
-        val currentSelection = activeSelection
+        val currentSelection = selection
         if (currentSelection != null) {
             Surface(
                 modifier = Modifier
@@ -835,7 +836,6 @@ fun TerminalSurfaceCanvas(
                         modifier = Modifier.pointerInput(currentSelection) {
                             detectTapGestures {
                                 onCopySelectionRequest(currentSelection)
-                                activeSelection = null
                                 onSelectionChanged(null)
                             }
                         }
@@ -846,7 +846,6 @@ fun TerminalSurfaceCanvas(
                         style = baseTextStyle.copy(fontSize = 12.sp, color = palette.red),
                         modifier = Modifier.pointerInput(Unit) {
                             detectTapGestures {
-                                activeSelection = null
                                 onSelectionChanged(null)
                             }
                         }

@@ -81,7 +81,8 @@ class FakeHerdrServer(
         val backbone: ActiveBackbone,
         var cols: UShort = DEFAULT_COLS,
         var rows: UShort = DEFAULT_ROWS,
-        var claudePromptInput: String = "",
+        /** The text that the user typed in each pane and did not send, by pane id. */
+        val paneInputs: MutableMap<String, String> = mutableMapOf(),
         var claudeApprovalNote: String? = null,
         val paneExtraLines: MutableMap<String, MutableList<String>> = mutableMapOf(),
         /** The pane tree of each tab, by tab id. A tab with no tree gets one from [fakeLayoutOf]. */
@@ -96,7 +97,17 @@ class FakeHerdrServer(
     /** The demo texts of the panes of the seeded `workbox` machine. */
     private enum class DemoScript { Claude, SshSession, Gemini }
 
+    /** The first state of a simulated machine: its snapshot, its pane trees, and its demo texts. */
+    private data class MachineSeed(
+        val snapshot: ClientShellSnapshot,
+        val layouts: Map<String, FakeLayoutNode> = emptyMap(),
+        val paneScripts: Map<String, DemoScript> = emptyMap(),
+    )
+
     private val machineStates = mutableMapOf<String, SimulatedMachineState>()
+
+    /** The first state of each machine, by machine id. See [restoreFirstStateIfEmpty]. */
+    private val machineSeeds = mutableMapOf<String, MachineSeed>()
 
     /** The ids of the machines that this server made. The seeded demo machines are always in the set. */
     @Volatile
@@ -416,33 +427,35 @@ class FakeHerdrServer(
             fallbackReason = null,
         )
 
-        machineStates[WORKBOX_ID] = SimulatedMachineState(
+        machineStates[WORKBOX_ID] = newMachineState(
             machine = workboxMachine,
             backbone = workboxBackbone,
-            layouts = mutableMapOf(
-                "w1:t1" to FakeLayoutNode.Split(
-                    direction = PaneSurfaceSplitDirection.Vertical,
-                    ratio = 0.56f,
-                    first = FakeLayoutNode.Leaf("w1:p1"),
-                    second = FakeLayoutNode.Split(
-                        direction = PaneSurfaceSplitDirection.Horizontal,
-                        ratio = 0.52f,
-                        first = FakeLayoutNode.Leaf("w1:p2"),
-                        second = FakeLayoutNode.Leaf("w1:p3"),
+            seed = MachineSeed(
+                snapshot = workboxSnapshot,
+                layouts = mapOf(
+                    "w1:t1" to FakeLayoutNode.Split(
+                        direction = PaneSurfaceSplitDirection.Vertical,
+                        ratio = 0.56f,
+                        first = FakeLayoutNode.Leaf("w1:p1"),
+                        second = FakeLayoutNode.Split(
+                            direction = PaneSurfaceSplitDirection.Horizontal,
+                            ratio = 0.52f,
+                            first = FakeLayoutNode.Leaf("w1:p2"),
+                            second = FakeLayoutNode.Leaf("w1:p3"),
+                        ),
                     ),
                 ),
+                paneScripts = mapOf(
+                    "w1:p1" to DemoScript.Claude,
+                    "w1:p2" to DemoScript.SshSession,
+                    "w1:p3" to DemoScript.Gemini,
+                ),
             ),
-            paneScripts = mutableMapOf(
-                "w1:p1" to DemoScript.Claude,
-                "w1:p2" to DemoScript.SshSession,
-                "w1:p3" to DemoScript.Gemini,
-            ),
-            snapshot = workboxSnapshot,
         )
-        machineStates[GPU_RIG_ID] = SimulatedMachineState(
+        machineStates[GPU_RIG_ID] = newMachineState(
             machine = gpuRigMachine,
             backbone = gpuRigBackbone,
-            snapshot = gpuRigSnapshot,
+            seed = MachineSeed(snapshot = gpuRigSnapshot),
         )
 
         publishMachineState(WORKBOX_ID, markConnected = true)
@@ -489,7 +502,8 @@ class FakeHerdrServer(
 
     override suspend fun handleConnect(machineId: String): Boolean {
         if (!enabled) return false
-        val state = machineStates[machineId] ?: createAdHocMachineState(machineId)
+        val state = machineStates[machineId]?.also { restoreFirstStateIfEmpty(machineId, it) }
+            ?: createAdHocMachineState(machineId)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.AuthenticatingSsh)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.BootstrappingMoshOrBridge)
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.VerifyingUdpOrHello)
@@ -939,8 +953,13 @@ class FakeHerdrServer(
             }
 
             lower.contains("backspace") -> {
-                if (state.claudePromptInput.isNotEmpty()) {
-                    state.claudePromptInput = state.claudePromptInput.dropLast(1)
+                val input = state.paneInputs[paneId].orEmpty()
+                if (input.isNotEmpty()) {
+                    // A surrogate pair is one character for the user, so Backspace removes the two units.
+                    val endsWithPair = input.length >= 2 &&
+                        input.last().isLowSurrogate() &&
+                        input[input.length - 2].isHighSurrogate()
+                    state.paneInputs[paneId] = input.dropLast(if (endsWithPair) 2 else 1)
                 }
             }
 
@@ -949,8 +968,9 @@ class FakeHerdrServer(
                 if (!extractedText.isNullOrEmpty()) {
                     if (extractedText.contains('\n')) {
                         submitPromptToPane(machineId, state, paneId, extractedText.trim())
-                    } else {
-                        state.claudePromptInput += extractedText
+                    } else if (state.snapshot.panes.any { it.paneId == paneId }) {
+                        // The typed text stays with its pane, as on a real server. A closed pane keeps no text.
+                        state.paneInputs[paneId] = state.paneInputs[paneId].orEmpty() + extractedText
                     }
                 }
             }
@@ -1054,7 +1074,7 @@ class FakeHerdrServer(
             "✕ Rejected bash command; awaiting next instruction."
         }
         state.claudeApprovalNote = statusSummary
-        state.claudePromptInput = ""
+        state.paneInputs.remove(paneId)
 
         val updatedAgents = state.snapshot.agents.map { agent ->
             if (agent.paneId == paneId || agent.agentStatus == AgentStatus.Blocked) {
@@ -1096,7 +1116,7 @@ class FakeHerdrServer(
         val lines = state.paneExtraLines.getOrPut(paneId) { mutableListOf() }
         lines.add("❯ $promptText")
         lines.add("● Agent executing: $promptText")
-        state.claudePromptInput = ""
+        state.paneInputs.remove(paneId)
         state.claudeApprovalNote = "✓ Prompt submitted: $promptText"
 
         val updatedAgents = state.snapshot.agents.map { agent ->
@@ -1250,7 +1270,7 @@ class FakeHerdrServer(
      * calls it. The repository has no evidence for the focus rule of an upstream Herdr server, so this function
      * uses the most plain rule: when the closed workspace had the focus, the workspace before it gets the focus.
      * When the closed workspace was the first workspace, the workspace after it gets the focus. When no workspace
-     * stays, the snapshot has no focus, and the frame has no pane.
+     * stays, the snapshot has no focus, and the frame has the one pane of [fallbackLayout].
      */
     private fun closeWorkspace(machineId: String, state: SimulatedMachineState, workspaceId: String): Boolean {
         val workspaces = state.snapshot.workspaces
@@ -1299,6 +1319,7 @@ class FakeHerdrServer(
         )
         paneIds.forEach { paneId ->
             keepClosedIdNumber(state, "$workspaceId:p", paneId)
+            state.paneInputs.remove(paneId)
             state.paneExtraLines.remove(paneId)
             state.paneScripts.remove(paneId)
         }
@@ -1371,17 +1392,55 @@ class FakeHerdrServer(
             username = "ian",
         ).also { fakeMachineIds = fakeMachineIds + machineId }
         val backbone = ActiveBackbone.SshEndpoint(rttMs = 14)
-        // An ad hoc machine starts as a copy of the `workbox` machine: its snapshot, its pane trees, and its demo texts.
-        val workbox = machineStates[WORKBOX_ID]
-        val snapshot = workbox?.snapshot?.copy(bootId = "boot-$machineId")
-            ?: ClientShellSnapshot(bootId = "boot-$machineId", revision = 1u)
+        // An ad hoc machine starts as a copy of the first state of the `workbox` machine: its snapshot, its pane
+        // trees, and its demo texts. A change of `workbox`, for example a pane close, has no effect on the copy.
+        val workboxSeed = machineSeeds[WORKBOX_ID]
+        val seed = workboxSeed?.copy(snapshot = workboxSeed.snapshot.copy(bootId = "boot-$machineId"))
+            ?: MachineSeed(snapshot = ClientShellSnapshot(bootId = "boot-$machineId", revision = 1u))
+        return newMachineState(machine, backbone, seed).also { machineStates[machineId] = it }
+    }
+
+    /** Makes the state of a machine from its [seed], and keeps the [seed] for [restoreFirstStateIfEmpty]. */
+    private fun newMachineState(
+        machine: HostMachine,
+        backbone: ActiveBackbone,
+        seed: MachineSeed,
+    ): SimulatedMachineState {
+        machineSeeds[machine.id] = seed
         return SimulatedMachineState(
             machine = machine,
             backbone = backbone,
-            layouts = workbox?.layouts.orEmpty().toMutableMap(),
-            paneScripts = workbox?.paneScripts.orEmpty().toMutableMap(),
-            snapshot = snapshot,
-        ).also { machineStates[machineId] = it }
+            layouts = seed.layouts.toMutableMap(),
+            paneScripts = seed.paneScripts.toMutableMap(),
+            snapshot = seed.snapshot,
+        )
+    }
+
+    /**
+     * Gives a machine its first state again when its snapshot has no workspace. Each new connection calls it.
+     *
+     * The close of the last workspace gives a snapshot with no workspace. `tab.create` and `pane.split` then have
+     * no target. The repository has no evidence for the behavior of an upstream Herdr server that has no workspace.
+     * Thus the simulated server uses the most plain rule: a new connection to a machine that has no workspace
+     * finds the first workspaces, tabs, panes, and agents of that machine, as after a new start of its server.
+     * The revision continues to increase. A machine that has a workspace does not change.
+     */
+    private fun restoreFirstStateIfEmpty(machineId: String, state: SimulatedMachineState) {
+        if (state.snapshot.workspaces.isNotEmpty()) return
+        val seed = machineSeeds[machineId] ?: return
+        state.snapshot = seed.snapshot.copy(revision = state.snapshot.revision + 1u)
+        state.layouts.clear()
+        state.layouts.putAll(seed.layouts)
+        state.paneScripts.clear()
+        state.paneScripts.putAll(seed.paneScripts)
+        state.paneInputs.clear()
+        state.paneExtraLines.clear()
+        state.closedIdNumbers.clear()
+        state.claudeApprovalNote = null
+        semanticNotificationBus.setAgentsNeedingUser(
+            machineId = machineId,
+            statuses = seed.snapshot.agents.associate { it.paneId to it.agentStatus },
+        )
     }
 
     private fun publishMachineState(machineId: String, markConnected: Boolean) {
@@ -1410,7 +1469,8 @@ class FakeHerdrServer(
      * Makes the frame of the focused tab with the rules of `RealHerdrSshClient`. The frame shows each pane of the tab
      * in the area that the pane tree gives to it. When the tab has a zoom, the frame shows only the focused pane.
      * Each pane shows its last rows, and its long lines wrap ([layoutPaneRows]). The cursor is in the focused pane.
-     * A tab with no pane gives an empty frame.
+     * When the focused tab has no pane, the frame has the one pane of [fallbackLayout]. Thus each frame has a
+     * minimum of one pane, one pane with the focus, and a cursor.
      */
     private fun buildSurfaceFrame(state: SimulatedMachineState): PaneSurfaceFrame {
         val totalCols = state.cols.toInt().coerceIn(MIN_COLS, MAX_COLS)
@@ -1423,7 +1483,7 @@ class FakeHerdrServer(
         val root = activeTab?.let { layoutFor(state, it.tabId) }
         val focusedPaneId = snapshot.focusedPaneId?.takeIf { root?.paneIds()?.contains(it) == true }
         val layout = when {
-            activeTab == null || root == null -> PaneLayoutSnapshot()
+            activeTab == null || root == null -> fallbackLayout(snapshot, fullRect)
 
             activeTab.zoomed && focusedPaneId != null -> PaneLayoutSnapshot(
                 workspaceId = activeTab.workspaceId,
@@ -1438,6 +1498,7 @@ class FakeHerdrServer(
         var cursor: CursorState? = null
         val surfacePanes = layout.panes.map { layoutPane ->
             val rect = layoutPane.rect
+            val agent = snapshot.agents.firstOrNull { it.paneId == layoutPane.paneId }
             val paneRows = writeLinesIntoRect(
                 cells = cells,
                 gridCols = totalCols,
@@ -1465,9 +1526,11 @@ class FakeHerdrServer(
                 ),
                 focused = layoutPane.focused,
                 zoomed = layout.zoomed,
-                title = snapshot.panes.firstOrNull { it.paneId == layoutPane.paneId }?.label ?: layoutPane.paneId,
-                agentStatus = snapshot.agents.firstOrNull { it.paneId == layoutPane.paneId }?.agentStatus
-                    ?: AgentStatus.Unknown,
+                // The title has the order of `RealHerdrSshClient`: the agent name, the pane label, the pane id.
+                title = agent?.displayAgent?.takeIf { it.isNotBlank() }
+                    ?: snapshot.panes.firstOrNull { it.paneId == layoutPane.paneId }?.label
+                    ?: layoutPane.paneId,
+                agentStatus = agent?.agentStatus ?: AgentStatus.Unknown,
             )
         }
 
@@ -1486,18 +1549,36 @@ class FakeHerdrServer(
     }
 
     /**
+     * Returns the layout for a snapshot that has no pane in its focused tab, for example after the close of the
+     * last workspace. `buildCompositeSurfaceFrame` of `RealHerdrSshClient` makes a frame with one pane for such a
+     * snapshot: the pane has the full frame, the focus, and no text. Its id is the focused pane id of the snapshot,
+     * or the id of the first pane, or `w1:p1`. The simulated server gives the same frame.
+     */
+    private fun fallbackLayout(snapshot: ClientShellSnapshot, fullRect: SurfaceRect): PaneLayoutSnapshot =
+        PaneLayoutSnapshot(
+            panes = listOf(
+                PaneLayoutPane(
+                    paneId = snapshot.focusedPaneId ?: snapshot.panes.firstOrNull()?.paneId ?: FALLBACK_PANE_ID,
+                    rect = fullRect,
+                    focused = true,
+                ),
+            ),
+        )
+
+    /**
      * Returns the text of the pane [paneId]: its demo text, or the text of a shell when the pane has no demo text.
-     * The last line is the prompt. The text that the user typed shows only in the prompt of the pane with the focus.
+     * The last line is the prompt, with the text that the user typed in this pane and did not send. A pane that
+     * the snapshot does not have shows no text.
      */
     private fun paneLines(state: SimulatedMachineState, paneId: String, focused: Boolean): List<StyledLine> {
-        val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId }
+        val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId } ?: return emptyList()
         val agent = state.snapshot.agents.firstOrNull { it.paneId == paneId }
-        val input = if (focused) state.claudePromptInput else ""
+        val input = state.paneInputs[paneId].orEmpty()
         val extraLines = state.paneExtraLines[paneId].orEmpty().map { StyledLine(it, MAUVE_PURPLE) }
 
         return when (state.paneScripts[paneId]) {
             DemoScript.Claude -> buildList {
-                val workspace = state.snapshot.workspaces.firstOrNull { it.workspaceId == pane?.workspaceId }
+                val workspace = state.snapshot.workspaces.firstOrNull { it.workspaceId == pane.workspaceId }
                 val wsTitle = workspace?.label ?: "herdr-core"
                 val wsBranch = workspace?.branch ?: "main"
                 add(StyledLine("╭─ Claude Code · Pane #1 (${if (focused) "Focused" else "Ready"}) ─ [$wsTitle:$wsBranch] ─╮", ACCENT_GOLD, bold = true))
@@ -1542,9 +1623,9 @@ class FakeHerdrServer(
             }
 
             null -> buildList {
-                add(StyledLine("╭─ ${pane?.label?.takeIf { it.isNotBlank() } ?: paneId} ─╮", DIM_TEXT, bold = true))
+                add(StyledLine("╭─ ${pane.label.takeIf { it.isNotBlank() } ?: paneId} ─╮", DIM_TEXT, bold = true))
                 add(StyledLine("$ pwd", WARM_TEXT))
-                add(StyledLine(pane?.cwd?.takeIf { it.isNotBlank() } ?: "/home/ian", DIM_TEXT))
+                add(StyledLine(pane.cwd.takeIf { it.isNotBlank() } ?: "/home/ian", DIM_TEXT))
                 agent?.title?.let { title -> add(StyledLine("● $title", GREEN_OK)) }
                 addAll(extraLines)
                 add(StyledLine("$ $input", WARM_TEXT, predicted = input.isNotEmpty()))
@@ -1597,6 +1678,9 @@ class FakeHerdrServer(
         private const val MAX_COLS = 300
         private const val MIN_ROWS = 8
         private const val MAX_ROWS = 150
+
+        /** The id of the fallback pane of `RealHerdrSshClient` for a snapshot that has no pane. */
+        private const val FALLBACK_PANE_ID = "w1:p1"
 
         private val ACCENT_GOLD = CellData.rgbColor(0xD7, 0x99, 0x21)
         private val GREEN_OK = CellData.rgbColor(0xB8, 0xBB, 0x26)
