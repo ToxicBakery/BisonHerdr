@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -60,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.platform.plainTextClipEntry
 import com.toxicbakery.app.bison.common.screen.machine.ConfigureMachineViewModel.StoredPassword
@@ -136,6 +138,7 @@ fun ConfigureMachineScreen(
     Scaffold(
         containerColor = palette.bgDeep,
         contentColor = palette.fgPrimary,
+        contentWindowInsets = ScreenInsets.content,
         topBar = {
             TopAppBar(
                 title = {
@@ -166,6 +169,7 @@ fun ConfigureMachineScreen(
                         }
                     }
                 },
+                windowInsets = ScreenInsets.topBar,
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = palette.bgSurface,
                     titleContentColor = palette.fgPrimary,
@@ -177,7 +181,8 @@ fun ConfigureMachineScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding),
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(
