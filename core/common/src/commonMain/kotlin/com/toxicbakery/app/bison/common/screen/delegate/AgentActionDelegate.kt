@@ -83,6 +83,9 @@ interface AgentActionDelegate {
 
     /** Sends [text] as typed input. See [ClientPaneInputEvent.TextCommit]. */
     suspend fun sendLiteralText(machineId: String, paneId: String, text: String)
+
+    /** Sends [text] as one paste. See [ClientPaneInputEvent.Paste]. */
+    suspend fun pasteText(machineId: String, paneId: String, text: String)
 }
 
 class AgentActionDelegateImpl(
@@ -209,6 +212,16 @@ class AgentActionDelegateImpl(
                 machineId = machineId,
                 paneId = paneId,
                 event = ClientPaneInputEvent.TextCommit(text),
+            )
+        )
+    }
+
+    override suspend fun pasteText(machineId: String, paneId: String, text: String) {
+        sshRequestManager.emit(
+            SshRequest.SendPaneInput(
+                machineId = machineId,
+                paneId = paneId,
+                event = ClientPaneInputEvent.Paste(text),
             )
         )
     }

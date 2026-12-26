@@ -10,6 +10,8 @@ import com.toxicbakery.app.bison.common.screen.workspace.WorkspaceTerminalViewMo
 import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptTarget
 import com.toxicbakery.app.bison.common.terminal.TerminalSelectionRange
 import com.toxicbakery.app.bison.model.ActiveBackbone
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
@@ -163,6 +165,53 @@ class WorkspaceTerminalViewModelTest {
         val state = viewModel.state.value
         assertTrue(state.isComposerExpanded)
         assertEquals("  \n", state.composerDraft)
+    }
+
+    @Test
+    fun aPasteGoesToOnePaneAsOnePasteAndClosesTheSelection() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SelectionChanged(SELECTION))
+
+        viewModel.onEvent(Event.PasteText("echo a\necho b", paneId = "w1:p2"))
+
+        assertNull(viewModel.state.value.selectionRange)
+        assertEquals(
+            SshRequest.SendPaneInput(WORKBOX, "w1:p2", ClientPaneInputEvent.Paste("echo a\necho b")),
+            nextRequest(),
+        )
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun aPasteWithNoPaneGoesToThePaneWithTheFocus() = testScope.runTest {
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.PasteText("text"))
+        viewModel.onEvent(Event.PasteText(""))
+
+        assertEquals(
+            SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.Paste("text")),
+            nextRequest(),
+        )
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun anInputToThePaneClosesTheSelection() = testScope.runTest {
+        val viewModel = viewModel()
+        val inputs = listOf(
+            Event.TypeText("a"),
+            Event.PressEnterKey,
+            Event.PressSpecialKey(ClientKeyCode.Up),
+            Event.PressQuickKey("ESC"),
+        )
+        for (input in inputs) {
+            viewModel.onEvent(Event.SelectionChanged(SELECTION))
+
+            viewModel.onEvent(input)
+
+            assertNull(viewModel.state.value.selectionRange, input.toString())
+        }
     }
 
     /** Opens the given overlays of [viewModel] and closes the others. */

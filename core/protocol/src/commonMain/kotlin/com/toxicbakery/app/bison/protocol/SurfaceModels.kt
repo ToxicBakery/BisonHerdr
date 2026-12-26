@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.protocol
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /**
  * Complete rendered terminal surface for the active Herdr tab (`shell.surface.v1`).
@@ -169,6 +170,12 @@ data class PaneSurfacePane(
     @SerialName("content_revision") val contentRevision: ULong = 0u,
     val title: String = "",
     @SerialName("agent_status") val agentStatus: AgentStatus = AgentStatus.Unknown,
+    /**
+     * The rows whose text line continues on the next row, because the line is longer than the pane. The key is the row
+     * in the grid of the frame. The value is the column after the last cell of the line in that row. The client finds
+     * these rows when it makes the frame, and Herdr does not send them.
+     */
+    @Transient val continuedRows: Map<Int, Int> = emptyMap(),
 )
 
 @Serializable

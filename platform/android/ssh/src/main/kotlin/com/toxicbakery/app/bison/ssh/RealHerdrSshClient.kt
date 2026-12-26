@@ -274,6 +274,13 @@ internal class RealHerdrSshClient(
         @Volatile var focusedPaneId: String? = null,
     )
 
+    /** The guess of the cursor and the [PaneSurfacePane.continuedRows] of a pane that is in the grid. */
+    private class RenderedPane(
+        val cursorCol: Int,
+        val cursorRow: Int,
+        val continuedRows: Map<Int, Int>,
+    )
+
     private class SgrState(
         val fg: UInt,
         val bg: UInt,
@@ -2019,7 +2026,6 @@ internal class RealHerdrSshClient(
      *
      * A paste never splits, so that it stays one paste. When the request line of a paste is over
      * [MAX_PASTE_REQUEST_BYTES], the client does not send the paste, and [onRefusedPaste] gets the size of the line.
-     * No UI of the app makes a `Paste` event yet.
      */
     internal fun buildCoalescedInputCommands(
         batch: List<PendingPaneInput>,
@@ -3853,15 +3859,16 @@ internal class RealHerdrSshClient(
 
         var focusedCursor: CursorState? = null
         val eraseSizes = paneEraseSizes[machineId]
-        val surfacePanes = layoutPanes.map { lp ->
+        val surfacePanes = layoutPanes.mapIndexed { index, lp ->
             val paneMeta = snapshot.panes.firstOrNull { it.paneId == lp.paneId }
             val agentMeta = snapshot.agents.firstOrNull { it.paneId == lp.paneId }
             val ansiText = ansiByPane[lp.paneId].orEmpty()
             val isFocused = lp.paneId == snapshot.focusedPaneId || lp.focused
 
-            val cursorPos = renderAnsiIntoRect(
+            val rendered = renderAnsiIntoRect(
                 ansiText = ansiText,
                 rect = lp.rect,
+                layoutCols = rawLayoutPanes[index].rect.width.toInt(),
                 grid = grid,
                 gridCols = totalCols,
                 gridRows = totalRows,
@@ -3869,8 +3876,8 @@ internal class RealHerdrSshClient(
             )
             if (isFocused) {
                 focusedCursor = CursorState(
-                    x = cursorPos.first.toUShort(),
-                    y = cursorPos.second.toUShort(),
+                    x = rendered.cursorCol.toUShort(),
+                    y = rendered.cursorRow.toUShort(),
                     shape = CursorShape.Block,
                     visible = true,
                 )
@@ -3888,6 +3895,7 @@ internal class RealHerdrSshClient(
                 agentStatus = agentMeta?.agentStatus ?: AgentStatus.Unknown,
                 scroll = paneScrolls[machineId]?.get(lp.paneId)?.copy(viewportRows = lp.rect.height)
                     ?: PaneSurfaceScroll(viewportRows = lp.rect.height),
+                continuedRows = rendered.continuedRows,
             )
         }
 
@@ -3924,7 +3932,11 @@ internal class RealHerdrSshClient(
      * Parses ANSI SGR and cursor escape sequences in [ansiText], wraps lines cleanly to [rect.width]
      * (clamping horizontal box-drawing divider lines to 1 row), and populates [grid] inside [rect].
      *
-     * Returns a guess of the cursor as `(col, row)`. The `pane.read` answer of Herdr has no cursor field
+     * [layoutCols] is the width of the pane in the layout of Herdr, before the client changes it to its own grid. The
+     * result has the rows whose line continues on the next row: the rows that this function breaks, and the rows that
+     * Herdr broke at the width of its pane ([herdrContinuedLines]).
+     *
+     * The result also has a guess of the cursor. The `pane.read` answer of Herdr has no cursor field
      * (`PaneReadResult` in `src/api/schema/panes.rs` of Herdr 0.9.5). The guess is the end of the last row with text,
      * with the blanks after the text: written spaces, for example the space of the prompt `$ `, and blanks with a
      * style. The erase of a shell in cooked mode also writes a space for each erased character. Thus the guess moves
@@ -3949,11 +3961,12 @@ internal class RealHerdrSshClient(
     private fun renderAnsiIntoRect(
         ansiText: String,
         rect: SurfaceRect,
+        layoutCols: Int,
         grid: Array<CellData>,
         gridCols: Int,
         gridRows: Int,
         eraseSize: Int,
-    ): Pair<Int, Int> {
+    ): RenderedPane {
         val startX = rect.x.toInt().coerceIn(0, max(0, gridCols - 1))
         val startY = rect.y.toInt().coerceIn(0, max(0, gridRows - 1))
         val maxW = rect.width.toInt().coerceAtLeast(1)
@@ -3975,6 +3988,11 @@ internal class RealHerdrSshClient(
         // the spaces that a program wrote, for example the space at the end of the prompt "$ ". The cursor of such a
         // prompt is after these spaces. See the cursor at the end of this function.
         val trimmedBlanks = ArrayList<Int>(rawLines.size + 16)
+
+        // The cells of each line of the answer, and the indexes in wrappedRows of the rows that continue on the next row.
+        val lines = ArrayList<List<CellData>>(rawLines.size)
+        val lastRowOfLine = ArrayList<Int>(rawLines.size)
+        val continuedRowIndexes = HashSet<Int>()
 
         for (line in rawLines) {
             val lineCells = ArrayList<CellData>(min(line.length.coerceAtLeast(16), 256))
@@ -4146,11 +4164,15 @@ internal class RealHerdrSshClient(
                         wrappedRows.add(lineCells.subList(offset, end))
                         // Only the last row of the line has the trimmed blanks at its end.
                         trimmedBlanks.add(if (end == lineCells.size) trimmed else 0)
+                        if (end < lineCells.size) continuedRowIndexes.add(wrappedRows.lastIndex)
                         offset = end
                     }
                 }
             }
+            lines.add(lineCells)
+            lastRowOfLine.add(wrappedRows.lastIndex)
         }
+        herdrContinuedLines(lines, layoutCols).mapTo(continuedRowIndexes) { lastRowOfLine[it] }
 
         // Trim trailing empty rows at the very bottom if they exceed usableH, then take the last usableH rows
         while (wrappedRows.size > usableH && wrappedRows.last().isEmpty()) {
@@ -4194,7 +4216,15 @@ internal class RealHerdrSshClient(
             afterText
         }
         val cursorCol = if (eraseSize == ERASE_SIZE_UNKNOWN) afterText else max(afterText, afterBlanks - eraseSize)
-        return min(endX - 1, cursorCol) to lastRow
+        val firstVisibleIndex = wrappedRows.size - visibleRows.size
+        val continuedRows = continuedRowIndexes
+            .filter { it >= firstVisibleIndex && it < wrappedRows.lastIndex }
+            .associate { startY + it - firstVisibleIndex to startX + wrappedRows[it].size }
+        return RenderedPane(
+            cursorCol = min(endX - 1, cursorCol),
+            cursorRow = lastRow,
+            continuedRows = continuedRows,
+        )
     }
 
     private fun codepointToSymbol(cp: Int): String =
@@ -4239,13 +4269,13 @@ internal class RealHerdrSshClient(
                 2 -> mod = mod or 0x0002
                 3 -> mod = mod or 0x0004
                 4 -> mod = mod or 0x0008
-                7 -> mod = mod or 0x0040
-                9 -> mod = mod or 0x0100
+                7 -> mod = mod or CellData.MOD_REVERSE.toInt()
+                9 -> mod = mod or CellData.MOD_STRIKETHROUGH.toInt()
                 22 -> mod = mod and (0x0001 or 0x0002).inv()
                 23 -> mod = mod and 0x0004.inv()
                 24 -> mod = mod and (0x0008 or 0x0010).inv()
-                27 -> mod = mod and 0x0040.inv()
-                29 -> mod = mod and 0x0100.inv()
+                27 -> mod = mod and CellData.MOD_REVERSE.toInt().inv()
+                29 -> mod = mod and CellData.MOD_STRIKETHROUGH.toInt().inv()
                 in 30..37 -> fg = 0x01_00_00_00u or (c - 30).toUInt()
                 39 -> fg = 0u
                 in 40..47 -> bg = 0x01_00_00_00u or (c - 40).toUInt()

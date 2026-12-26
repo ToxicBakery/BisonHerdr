@@ -407,7 +407,15 @@ The app uses the **Design 2 ("Zen Canvas")** architecture: **the full-bleed hard
    - Two-finger pinch adjusts the terminal cell font size (`cell_width_px`, `cell_height_px`), dynamically recalculating `ClientSurfaceSize { cols, rows }` and sending `ClientMessage::ClientShellResize` (and Mosh UDP window resize).
 4. **Inertial Touch Scrollback & Selection:**
    - One-finger vertical swipe scrolls the pane with native Android fling physics via `pane.scroll { pane_id, offset_from_bottom }`.
-   - Long-pressing text enters native touch selection mode backed by `pane.selection.read` and `pane.copy_search`.
+   - A long press selects a word, and the same drag extends the selection. Two handles move its ends. The selection follows the reading order and stays in one pane. `TerminalSelection.kt` in `:core:common` holds the rules.
+   - `Copy` puts the text of the visible cells on the device clipboard. The app does not use `pane.selection.read`: the app wraps the text to its own grid, so the Herdr positions can differ from the screen.
+   - A long line, for example a URL, stays one line in the copied text, and a long press selects all of it. The client marks each row that it breaks (`PaneSurfacePane.continuedRows`). `pane.read` does not mark the rows that Herdr breaks, so the client finds them from the width of the pane (`HerdrLineBreaks.kt`).
+   - `Paste` sends the clipboard text as one `ClientPaneInputEvent.Paste` with no control characters. Herdr then uses a bracketed paste when the pane has it on.
+   - During a selection, the terminal keeps the frame of its start, so that new output does not move the text below the highlight.
+   - Not in this version: a selection past the edge of the screen into the scrollback, and `pane.copy_search`.
+5. **Mouse, Touchpad & Hardware Keyboard:**
+   - A drag with the primary button selects text. The secondary button selects the word and shows the actions. The wheel or a two-finger swipe scrolls the pane below the pointer.
+   - `Ctrl+Shift+C` or `Ctrl+Insert` copies, and `Ctrl+C` copies only during a selection. `Ctrl+V`, `Ctrl+Shift+V`, or `Shift+Insert` pastes. `Esc` closes the selection.
 
 ---
 
