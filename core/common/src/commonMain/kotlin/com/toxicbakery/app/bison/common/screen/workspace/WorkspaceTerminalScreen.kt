@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,7 +19,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.dp
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
@@ -27,6 +33,7 @@ import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
 import com.toxicbakery.app.bison.common.screen.workspace.composable.AgentCommandCenterDrawer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.HostWorkspaceSheet
+import com.toxicbakery.app.bison.common.screen.workspace.composable.PromptComposer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.SplitThumbBottomBar
 import com.toxicbakery.app.bison.common.screen.workspace.composable.ZenCanvasTopHud
 import com.toxicbakery.app.bison.common.terminal.TerminalSurfaceCanvas
@@ -34,8 +41,12 @@ import com.toxicbakery.app.bison.common.theme.BisonTheme
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.common.version.VersionCheck
 import com.toxicbakery.app.bison.model.HostMachine
+import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.version.AppVersion
 import org.kodein.di.compose.viewmodel.rememberViewModel
+
+/** The space between the composer card and the edges of the terminal area. */
+private val ComposerCardMargin = 8.dp
 
 /**
  * Design 2 ("Zen Canvas") workspace terminal screen.
@@ -48,10 +59,12 @@ import org.kodein.di.compose.viewmodel.rememberViewModel
  * the area between them. The design target is 96%+ of the screen for the canvas, and no code measures it.
  *
  * The layout follows the size of the terminal area. The root measures the area after the window insets, so the
- * height decreases when the software keyboard opens. [terminalLayoutSpec] then gives the form of the HUD. On a
- * small height, the HUD becomes smaller or goes away, so that the terminal keeps its rows.
+ * height decreases when the software keyboard opens. [terminalLayoutSpec] then gives the form of the HUD, of the
+ * bottom bar, and of the prompt composer. On a small height, the HUD and the bar become smaller or go away, so
+ * that the terminal keeps its rows.
  *
- * System Back closes the top overlay before it leaves the screen. See [TerminalOverlay] for the order.
+ * The open prompt composer and the agent drawer are overlays. They cover a part of the canvas, and the canvas keeps
+ * its size. System Back closes the top overlay before it leaves the screen. See [TerminalOverlay] for the order.
  */
 @Composable
 fun WorkspaceTerminalScreen(
@@ -131,6 +144,8 @@ fun WorkspaceTerminalScreen(
         // The screen holds this state, and not the HUD: the sheet must stay open while the HUD is hidden. A text
         // field of the sheet opens the software keyboard, and the keyboard can hide the HUD.
         var showHostSheet by remember { mutableStateOf(false) }
+        // The height of the bottom bar. The composer card sits above the bar, and the inline composer covers it.
+        var bottomBarHeightPx by remember { mutableIntStateOf(0) }
 
         BoxWithConstraints(
             modifier = Modifier
@@ -143,6 +158,13 @@ fun WorkspaceTerminalScreen(
         ) {
             // The constraints are the terminal area after the insets, with the software keyboard.
             val layoutSpec = terminalLayoutSpec(width = maxWidth, height = maxHeight)
+            val showBottomBar = appSettings.splitThumbLayoutEnabled
+            val isComposerInline = layoutSpec.composer == TerminalComposerLayout.InlineRow
+            val bottomBarHeight = if (showBottomBar) {
+                with(LocalDensity.current) { bottomBarHeightPx.toDp() }
+            } else {
+                0.dp
+            }
 
             Column(modifier = Modifier.fillMaxSize()) {
                 // 1. Non-Overlapping Top Workspace ("Terminal Group") & Tab Bar
@@ -206,8 +228,8 @@ fun WorkspaceTerminalScreen(
                     )
                 }
 
-                // The terminal and the bottom bar. The terminal has the weight, so it gets all of the height that
-                // the HUD and the bar do not use.
+                // The terminal, the bottom bar, and the composer overlay. The terminal has the weight, so it gets
+                // all of the height that the HUD and the bar do not use.
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -303,17 +325,16 @@ fun WorkspaceTerminalScreen(
                             }
                         }
 
-                        // 3. Non-Overlapping Ergonomic Split-Thumb Bottom Controls & Prompt Composer Bar
-                        if (appSettings.splitThumbLayoutEnabled) {
+                        // 3. Non-Overlapping Ergonomic Split-Thumb Bottom Controls & Prompt Composer Pill
+                        if (showBottomBar) {
                             SplitThumbBottomBar(
+                                layout = layoutSpec.bar,
+                                isDense = layoutSpec.isBarDense,
                                 modifierKeyState = state.modifierKeyState,
                                 leftThumbKeys = appSettings.leftThumbKeys,
                                 focusedPaneAgent = focusedAgent,
-                                availableAgents = activeSnapshot?.agents.orEmpty(),
-                                queuedPromptCount = queuedPrompts.size,
                                 composerExpanded = state.isComposerExpanded,
                                 composerDraft = state.composerDraft,
-                                composerTarget = state.composerTarget,
                                 hudOpacity = hudOpacity,
                                 onSingleTapModifier = { modKey ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
@@ -339,17 +360,65 @@ fun WorkspaceTerminalScreen(
                                 onComposerExpandedChange = { expanded ->
                                     viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(expanded))
                                 },
-                                onComposerDraftChange = { text ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft(text))
-                                },
-                                onComposerTargetChange = { target ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectComposerTarget(target))
-                                },
-                                onSubmitComposerDraft = {
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
-                                },
+                                modifier = Modifier
+                                    .onSizeChanged { bottomBarHeightPx = it.height }
+                                    // The inline composer covers the bar. Then a screen reader must not find
+                                    // the controls of the bar.
+                                    .then(
+                                        if (state.isComposerExpanded && isComposerInline) {
+                                            Modifier.clearAndSetSemantics { }
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
                             )
                         }
+                    }
+
+                    // 4. The open prompt composer. It is an overlay, so the terminal keeps its size. The card sits
+                    // above the bottom bar. The inline row covers the bottom bar and has at least its height.
+                    if (state.isComposerExpanded) {
+                        PromptComposer(
+                            layout = layoutSpec.composer,
+                            isCompactWidth = layoutSpec.isCompactWidth,
+                            draft = state.composerDraft,
+                            target = state.composerTarget,
+                            availableAgents = activeSnapshot?.agents.orEmpty(),
+                            queuedPromptCount = queuedPrompts.size,
+                            isFocusedAgentBlocked = focusedAgent?.agentStatus == AgentStatus.Blocked,
+                            onDraftChange = { text ->
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.UpdateComposerDraft(text))
+                            },
+                            onTargetChange = { target ->
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SelectComposerTarget(target))
+                            },
+                            onSubmit = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SubmitComposerDraft)
+                            },
+                            onClose = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(false))
+                            },
+                            onApproveFocusedAgent = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFocusedAgent)
+                            },
+                            onRejectFocusedAgent = {
+                                viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .then(
+                                    if (isComposerInline) {
+                                        Modifier.heightIn(min = bottomBarHeight)
+                                    } else {
+                                        Modifier.padding(
+                                            start = ComposerCardMargin,
+                                            top = ComposerCardMargin,
+                                            end = ComposerCardMargin,
+                                            bottom = bottomBarHeight + ComposerCardMargin,
+                                        )
+                                    }
+                                ),
+                        )
                     }
                 }
             }
