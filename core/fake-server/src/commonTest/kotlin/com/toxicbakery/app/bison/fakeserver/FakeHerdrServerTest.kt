@@ -500,6 +500,31 @@ class FakeHerdrServerTest {
     }
 
     @Test
+    fun renameChangesOnlyTheLabelOfItsWorkspaceOrTab() = runTest {
+        val fixture = FakeServerFixture()
+        val before = fixture.snapshot()
+
+        val workspaceReq = HerdrRpcBuilder.workspaceRename(workspaceId = "w1", label = "build")
+        fixture.command(workspaceReq.method, workspaceReq.paramsJson)
+        val tabReq = HerdrRpcBuilder.tabRename(tabId = "w1:t1", label = "logs")
+        fixture.command(tabReq.method, tabReq.paramsJson)
+
+        val after = fixture.snapshot()
+        assertEquals(
+            before.workspaces.map { if (it.workspaceId == "w1") "build" else it.label },
+            after.workspaces.map { it.label },
+        )
+        assertEquals(before.tabs.map { if (it.tabId == "w1:t1") "logs" else it.label }, after.tabs.map { it.label })
+        assertEquals(before.focusedPaneId, after.focusedPaneId)
+
+        val noWorkspace = HerdrRpcBuilder.workspaceRename(workspaceId = "w9", label = "x")
+        assertEquals("workspace_not_found", fixture.errorCode(noWorkspace.method, noWorkspace.paramsJson))
+        val noTab = HerdrRpcBuilder.tabRename(tabId = "w9:t1", label = "x")
+        assertEquals("tab_not_found", fixture.errorCode(noTab.method, noTab.paramsJson))
+        assertEquals("invalid_request", fixture.errorCode("tab.rename", """{"tab_id":"w1:t1"}"""))
+    }
+
+    @Test
     fun tabCloseRemovesThePanesOfTheTabAndMovesTheFocus() = runTest {
         val fixture = FakeServerFixture()
 
