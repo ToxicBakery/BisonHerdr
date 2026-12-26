@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.screen.machine.ConfigureMachineViewModel.StoredPassword
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
+import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineKeyStep
 import com.toxicbakery.app.bison.common.theme.BisonThemes
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.model.HardwareKeyTransport
@@ -91,6 +92,9 @@ fun ConfigureMachineScreen(
         onSavedAndConnect = { savedId ->
             navigationController.replaceWith(ScreenKeyConnectingMachine(savedId))
         },
+        onOpenKeyStep = { savedId ->
+            navigationController.replaceWith(ScreenKeyMachineKeyStep(savedId))
+        },
     )
 }
 
@@ -100,6 +104,7 @@ fun ConfigureMachineScreen(
     machineId: String,
     onNavigateBack: () -> Unit,
     onSavedAndConnect: (String) -> Unit,
+    onOpenKeyStep: (String) -> Unit,
 ) {
     val viewModel: ConfigureMachineViewModel by rememberViewModel(arg = machineId)
     val state by viewModel.state.collectAsState()
@@ -115,6 +120,7 @@ fun ConfigureMachineScreen(
                         onNavigateBack()
                     }
                 }
+                is ConfigureMachineViewModel.Action.OpenKeyStep -> onOpenKeyStep(action.machineId)
                 ConfigureMachineViewModel.Action.Deleted -> {
                     onNavigateBack()
                 }
@@ -592,6 +598,20 @@ fun ConfigureMachineScreen(
                     KnownHostsSection(machineId = state.id)
                 }
 
+                // "Save & Connect" stopped, because the device did not give the key of the first connection.
+                if (state.keyErrorAtSave) {
+                    val keyError = state.keyCreationFailure?.let { keyCreationFailureText(it) }
+                        ?: state.publicKeyError
+                    if (keyError != null) {
+                        Text(
+                            text = keyError,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.accentError,
+                            modifier = Modifier.testTag("saveKeyError"),
+                        )
+                    }
+                }
+
                 // Actions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -602,13 +622,13 @@ fun ConfigureMachineScreen(
                     }
                     OutlinedButton(
                         onClick = { viewModel.onEvent(ConfigureMachineViewModel.Event.SaveMachine) },
-                        enabled = state.canSave,
+                        enabled = state.canSave && !state.isSaving,
                     ) {
                         Text("Save Host")
                     }
                     Button(
                         onClick = { viewModel.onEvent(ConfigureMachineViewModel.Event.SaveAndConnect) },
-                        enabled = state.canConnect,
+                        enabled = state.canConnect && !state.isSaving,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = palette.accentPrimary,
                             contentColor = palette.bgDeep,

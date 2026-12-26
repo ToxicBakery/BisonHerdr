@@ -31,6 +31,12 @@ import kotlinx.coroutines.launch
  * - A new password gets a new reference, and the save removes the old secret.
  * - A delete of the machine removes its secret.
  *
+ * "Save & Connect" makes the device key of a key login when the device does not have it (the first connection).
+ * It then sends [Action.OpenKeyStep] and does not connect, because the host does not have the public key yet. A
+ * new machine with a key login also gets the key step when the device has the key. A machine that the user edits
+ * connects at once when the device has the key. [isConnectSimulated] is true when a debug server answers the
+ * connect. Such a connect needs no key, so the view model makes no key and connects at once.
+ *
  * The FIDO2 security key method needs [FeatureFlags.hardwareSecurityKeys] and a [hardwareKeySigner] (issue #23).
  * Without them, the screen does not offer the method, and a loaded machine with a security key can save but cannot
  * connect. With them, [Event.EnrollHardwareKey] makes a credential on the key, and the screen shows its public key.
@@ -44,6 +50,7 @@ class ConfigureMachineViewModel(
     private val sshPublicKeyProvider: SshPublicKeyProvider? = null,
     featureFlags: FeatureFlags = FeatureFlags(),
     private val hardwareKeySigner: HardwareKeySigner? = null,
+    private val isConnectSimulated: () -> Boolean = { false },
 ) : BaseViewModel<ConfigureMachineViewModel.State, ConfigureMachineViewModel.Event, ConfigureMachineViewModel.Action>(
     initialState = createInitialState(
         machineId = machineId,
@@ -92,6 +99,13 @@ class ConfigureMachineViewModel(
         val keyCreationFailure: KeyCreationFailure? = null,
         /** True while the screen shows the warning before [Event.ConfirmRegenerateKey]. */
         val showRegenerateKeyWarning: Boolean = false,
+        /** True while a save runs. "Save & Connect" can wait for the device key store. */
+        val isSaving: Boolean = false,
+        /**
+         * True when "Save & Connect" stopped because the device did not give the key. The screen then shows
+         * [keyCreationFailure] or [publicKeyError] adjacent to the save buttons.
+         */
+        val keyErrorAtSave: Boolean = false,
         val passwordRef: String = "",
         /** Tells if the loaded machine has a stored password. The password field shows a hint for it. */
         val storedPassword: StoredPassword = StoredPassword.None,
@@ -226,6 +240,12 @@ class ConfigureMachineViewModel(
 
     sealed interface Action {
         data class Saved(val machineId: String, val connectImmediately: Boolean) : Action
+
+        /**
+         * "Save & Connect" saved the machine and did not connect. The screen opens the key step of [machineId],
+         * which shows the public key that the host needs before the first connection.
+         */
+        data class OpenKeyStep(val machineId: String) : Action
         data object Deleted : Action
     }
 
@@ -258,7 +278,7 @@ class ConfigureMachineViewModel(
                 }
             }
             is Event.UpdateRequireBiometric -> updateState {
-                it.copy(requireBiometric = event.require, keyCreationFailure = null)
+                it.copy(requireBiometric = event.require, keyCreationFailure = null, keyErrorAtSave = false)
             }
             is Event.ShowPublicKey -> loadPublicKey { alias, algorithm, requireBiometric ->
                 authorizedKeyLine(alias, algorithm, requireBiometric)
@@ -372,7 +392,13 @@ class ConfigureMachineViewModel(
     }
 
     private fun State.withoutPublicKey(): State =
-        copy(publicKeyLine = null, isLoadingPublicKey = false, publicKeyError = null, keyCreationFailure = null)
+        copy(
+            publicKeyLine = null,
+            isLoadingPublicKey = false,
+            publicKeyError = null,
+            keyCreationFailure = null,
+            keyErrorAtSave = false,
+        )
 
     /** Shows the public key that [load] gives for the current key alias, key type, and biometric setting. */
     private fun loadPublicKey(
@@ -383,7 +409,9 @@ class ConfigureMachineViewModel(
         if (request.isLoadingPublicKey) return
         val alias = request.keystoreAlias.trim().ifBlank { request.keyAlgorithm.defaultKeystoreAlias }
         val algorithm = request.keyAlgorithm
-        updateState { it.copy(isLoadingPublicKey = true, publicKeyError = null, keyCreationFailure = null) }
+        updateState {
+            it.copy(isLoadingPublicKey = true, publicKeyError = null, keyCreationFailure = null, keyErrorAtSave = false)
+        }
         viewModelScope.launch {
             val result = runCatching { provider.load(alias, algorithm, request.requireBiometric) }
             val error = result.exceptionOrNull()
@@ -396,12 +424,55 @@ class ConfigureMachineViewModel(
                         isLoadingPublicKey = false,
                         publicKeyLine = result.getOrNull(),
                         keyCreationFailure = (error as? KeyCreationException)?.failure,
-                        publicKeyError = error?.takeIf { it !is KeyCreationException }?.let { err ->
-                            "Could not get the public key: ${err.message ?: err::class.simpleName}"
+                        publicKeyError = error?.takeIf { it !is KeyCreationException }?.let { cause ->
+                            publicKeyErrorText(cause)
                         },
                     )
                 }
             }
+        }
+    }
+
+    /** What "Save & Connect" does after the save. See [firstConnectStep]. */
+    private enum class AfterSave {
+        /** Connect at once. */
+        Connect,
+
+        /** Open the key step. The host does not have the public key yet. */
+        OpenKeyStep,
+    }
+
+    /**
+     * Makes sure that the device has the key of [authMethod] before a connect, and returns what "Save & Connect"
+     * does after the save. Returns null when the device did not give the key. The state then has the cause, and
+     * the caller does not save and does not connect.
+     *
+     * - A login with no device key, a platform with no [sshPublicKeyProvider], and a simulated connect connect at
+     *   once.
+     * - When the device has no key, this function makes it with the biometric setting of the form. The host cannot
+     *   have its public key, so the result is [AfterSave.OpenKeyStep].
+     * - When the device has the key, a new machine gets [AfterSave.OpenKeyStep], because its host possibly does
+     *   not have the public key. A machine that the user edits connects at once.
+     */
+    private suspend fun firstConnectStep(isNewMachine: Boolean, authMethod: SshAuthMethod): AfterSave? {
+        val provider = sshPublicKeyProvider
+        val keyLogin = authMethod as? SshAuthMethod.KeystoreKey
+        if (keyLogin == null || provider == null || isConnectSimulated()) return AfterSave.Connect
+        return try {
+            val hasKey = provider.existingAuthorizedKeyLine(keyLogin.keyAlias, keyLogin.algorithm) != null
+            if (!hasKey) {
+                provider.authorizedKeyLine(keyLogin.keyAlias, keyLogin.algorithm, keyLogin.requireBiometric)
+            }
+            if (hasKey && !isNewMachine) AfterSave.Connect else AfterSave.OpenKeyStep
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val failure = (e as? KeyCreationException)?.failure
+            val errorText = if (failure == null) publicKeyErrorText(e) else null
+            updateState {
+                it.copy(keyErrorAtSave = true, keyCreationFailure = failure, publicKeyError = errorText)
+            }
+            null
         }
     }
 
@@ -460,6 +531,8 @@ class ConfigureMachineViewModel(
 
     private fun saveMachine(connectImmediately: Boolean) {
         val current = state.value
+        // A save can wait for the device key store. A second tap must not start a second save.
+        if (current.isSaving) return
         val port = current.parsedPort
         if (current.hostname.isBlank() || current.username.isBlank() || port == null) {
             updateState {
@@ -527,21 +600,37 @@ class ConfigureMachineViewModel(
             fontSizeSp = current.fontSizeSp,
         )
 
+        updateState { it.copy(isSaving = true, keyErrorAtSave = false) }
         viewModelScope.launch {
-            val saved = if (current.authType == AuthType.Password && typedPassword.isNotEmpty()) {
-                val passwordValue = storePassword(typedPassword) ?: return@launch
-                machine.copy(authMethod = SshAuthMethod.Password(encryptedPasswordRef = passwordValue))
-            } else {
-                machine
+            try {
+                // The key comes before the save. When the device gives no key, the form stays as it is.
+                val afterSave = if (connectImmediately) {
+                    firstConnectStep(isNewMachine = !current.isEditingExisting, authMethod) ?: return@launch
+                } else {
+                    AfterSave.Connect
+                }
+                val saved = if (current.authType == AuthType.Password && typedPassword.isNotEmpty()) {
+                    val passwordValue = storePassword(typedPassword) ?: return@launch
+                    machine.copy(authMethod = SshAuthMethod.Password(encryptedPasswordRef = passwordValue))
+                } else {
+                    machine
+                }
+                upsertMachine(saved)
+                removeReplacedPassword(previous, saved)
+                updateState { it.copy(passwordRef = "", storedPassword = storedPasswordOf(saved)) }
+                if (connectImmediately && afterSave == AfterSave.OpenKeyStep) {
+                    // The key step connects after the user added the public key to the host.
+                    sendAction(Action.OpenKeyStep(machineId = saved.id))
+                    return@launch
+                }
+                if (connectImmediately) {
+                    markPendingConnect(saved.id)
+                    connect(saved.id)
+                }
+                sendAction(Action.Saved(machineId = saved.id, connectImmediately = connectImmediately))
+            } finally {
+                updateState { it.copy(isSaving = false) }
             }
-            upsertMachine(saved)
-            removeReplacedPassword(previous, saved)
-            updateState { it.copy(passwordRef = "", storedPassword = storedPasswordOf(saved)) }
-            if (connectImmediately) {
-                markPendingConnect(saved.id)
-                connect(saved.id)
-            }
-            sendAction(Action.Saved(machineId = saved.id, connectImmediately = connectImmediately))
         }
     }
 
@@ -581,6 +670,10 @@ class ConfigureMachineViewModel(
 
         /** The start of the error when the enrollment of the security key failed. */
         const val ENROLL_ERROR: String = "The security key was not enrolled:"
+
+        /** Returns the text for an error of the device key store that is not a [KeyCreationException]. */
+        private fun publicKeyErrorText(error: Throwable): String =
+            "Could not get the public key: ${error.message ?: error::class.simpleName}"
 
         /** The machine ID of the enrollment prompt of a machine that has no ID yet. */
         internal const val NEW_MACHINE_ID: String = "new-machine"
