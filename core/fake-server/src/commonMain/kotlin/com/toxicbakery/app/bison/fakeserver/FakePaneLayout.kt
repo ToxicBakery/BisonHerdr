@@ -111,23 +111,40 @@ internal fun FakeLayoutNode.withRatio(path: List<Boolean>, ratio: Float): FakeLa
     }
 }
 
+/** Returns the size of [rect] in the direction of a split: the width for a vertical split, or the height. */
+private fun splitAxisSize(rect: SurfaceRect, direction: PaneSurfaceSplitDirection): Int = when (direction) {
+    PaneSurfaceSplitDirection.Vertical -> rect.width.toInt()
+    PaneSurfaceSplitDirection.Horizontal -> rect.height.toInt()
+}
+
 /**
- * Divides [rect] between the two nodes of a split. One column or one row between the two areas stays free for the
- * divider. The divider is at the position that `deriveSplitsFromLayout` calculates from the same [rect] and [ratio],
- * and [ratio] has the same limits of 0.1 and 0.9.
- * Each area has a minimum of one cell. When [rect] is smaller than three cells in the direction of the split, the two
- * areas cannot be separate, and they overlap.
+ * Returns the divider position that `deriveSplitsFromLayout` calculates for a split of [size] cells with [ratio],
+ * before its limit to the cells of the split. [ratio] has the same limits of 0.1 and 0.9.
+ */
+private fun derivedDividerOffset(size: Int, ratio: Float): Int = (size * ratio.coerceIn(0.1f, 0.9f)).roundToInt()
+
+/**
+ * Returns the size of the first area of a split of [size] cells. It is the divider position of
+ * [derivedDividerOffset], with these limits: the first area has a minimum of one cell, and one cell for the divider
+ * and one cell for the second area stay free.
+ */
+private fun firstAreaSize(size: Int, ratio: Float): Int =
+    derivedDividerOffset(size, ratio).coerceAtMost(size - 2).coerceAtLeast(1)
+
+/**
+ * Divides [rect] between the two nodes of a split. Each area has a minimum of one cell. One column or one row
+ * between the two areas stays free for the divider.
+ *
+ * When [rect] has two cells in the direction of the split, the two areas have no free cell between them. When it
+ * has one cell, the two areas are the same cell.
  */
 internal fun splitRect(
     rect: SurfaceRect,
     direction: PaneSurfaceSplitDirection,
     ratio: Float,
 ): Pair<SurfaceRect, SurfaceRect> {
-    val size = when (direction) {
-        PaneSurfaceSplitDirection.Vertical -> rect.width.toInt()
-        PaneSurfaceSplitDirection.Horizontal -> rect.height.toInt()
-    }
-    val firstSize = (size * ratio.coerceIn(0.1f, 0.9f)).roundToInt().coerceAtMost(size - 2).coerceAtLeast(1)
+    val size = splitAxisSize(rect, direction)
+    val firstSize = firstAreaSize(size, ratio)
     val secondOffset = (firstSize + 1).coerceAtMost(size - 1).coerceAtLeast(0)
     val secondSize = (size - secondOffset).coerceAtLeast(1)
     return when (direction) {
@@ -142,9 +159,25 @@ internal fun splitRect(
 }
 
 /**
+ * Returns the ratio that a split of [rect] reports, so that `deriveSplitsFromLayout` puts the divider in the free
+ * cell between the two areas of [splitRect].
+ *
+ * `deriveSplitsFromLayout` calculates the divider position from the area and the ratio of the split. It does not
+ * know the minimum of one cell for each area. Thus this function returns [ratio] only when that minimum did not
+ * change the size of the first area. If the minimum changed the size, this function returns the part of [rect] that
+ * the first area has. That value is in the limits of 0.1 and 0.9 for each [rect] of three cells or more.
+ */
+internal fun reportedSplitRatio(rect: SurfaceRect, direction: PaneSurfaceSplitDirection, ratio: Float): Float {
+    val size = splitAxisSize(rect, direction)
+    val firstSize = firstAreaSize(size, ratio)
+    return if (derivedDividerOffset(size, ratio) == firstSize) ratio else firstSize.toFloat() / size
+}
+
+/**
  * Returns the answer that a Herdr server gives to `pane.layout` for this tree in [bounds]: the area of each pane, and
- * each split with its id and its area. The id of a split has the depth and the path of the split, for example
- * `s0:root` and `s2:rl`, so `parseBspPathFromSplitId` finds the path again. The root split is the first split.
+ * each split with its id, its area, and its ratio ([reportedSplitRatio]). The id of a split has the depth and the
+ * path of the split, for example `s0:root` and `s2:rl`, so `parseBspPathFromSplitId` finds the path again. The root
+ * split is the first split.
  */
 internal fun FakeLayoutNode.toLayoutSnapshot(
     workspaceId: String,
@@ -166,7 +199,7 @@ internal fun FakeLayoutNode.toLayoutSnapshot(
                     PaneLayoutSplit(
                         id = "s${path.length}:${path.ifEmpty { "root" }}",
                         direction = node.direction,
-                        ratio = node.ratio,
+                        ratio = reportedSplitRatio(rect, node.direction, node.ratio),
                         rect = rect,
                     ),
                 )

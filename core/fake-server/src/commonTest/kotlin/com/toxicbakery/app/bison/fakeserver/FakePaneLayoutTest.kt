@@ -164,4 +164,53 @@ class FakePaneLayoutTest {
         assertEquals(listOf(full), layout.panes.map { it.rect })
         assertEquals(emptyList(), layout.splits)
     }
+
+    @Test
+    fun dividerIsInTheFreeCellAtTheRatioLimits() {
+        // 8 columns at 0.85: the areas are columns 0 to 5 and column 7. The divider is column 6.
+        val high = Split(Vertical, 0.85f, Leaf("a"), Leaf("b"))
+            .toLayoutSnapshot("w1", "w1:t1", rect(0, 0, 8, 5), focusedPaneId = null)
+        assertEquals(listOf(rect(0, 0, 6, 5), rect(7, 0, 1, 5)), high.panes.map { it.rect })
+        assertEquals(rect(6, 0, 1, 5), deriveSplitsFromLayout(high).single().hitRect)
+
+        // 3 columns at 0.15: the areas are column 0 and column 2. The divider is column 1.
+        val low = Split(Vertical, 0.15f, Leaf("a"), Leaf("b"))
+            .toLayoutSnapshot("w1", "w1:t1", rect(0, 0, 3, 5), focusedPaneId = null)
+        assertEquals(listOf(rect(0, 0, 1, 5), rect(2, 0, 1, 5)), low.panes.map { it.rect })
+        assertEquals(rect(1, 0, 1, 5), deriveSplitsFromLayout(low).single().hitRect)
+    }
+
+    @Test
+    fun dividerIsBetweenTheTwoAreasForEachSizeAndRatio() {
+        val ratios = listOf(0.1f, 0.15f, 0.3f, 0.5f, 0.56f, 0.7f, 0.85f, 0.9f)
+        for (size in 3..40) {
+            for (ratio in ratios) {
+                val columns = Split(Vertical, ratio, Leaf("a"), Leaf("b"))
+                    .toLayoutSnapshot("w1", "w1:t1", rect(2, 1, size, 5), focusedPaneId = null)
+                val (left, right) = columns.panes.map { it.rect }
+                val columnDivider = deriveSplitsFromLayout(columns).single().hitRect
+                val columnCase = "size $size, ratio $ratio"
+                assertEquals(rect(left.x.toInt() + left.width.toInt(), 1, 1, 5), columnDivider, columnCase)
+                assertEquals(columnDivider.x.toInt() + 1, right.x.toInt(), columnCase)
+                assertEquals(2 + size, right.x.toInt() + right.width.toInt(), columnCase)
+                assertEquals(true, left.width.toInt() >= 1 && right.width.toInt() >= 1, columnCase)
+
+                val rows = Split(Horizontal, ratio, Leaf("a"), Leaf("b"))
+                    .toLayoutSnapshot("w1", "w1:t1", rect(2, 1, 9, size), focusedPaneId = null)
+                val (upper, lower) = rows.panes.map { it.rect }
+                val rowDivider = deriveSplitsFromLayout(rows).single().hitRect
+                val rowCase = "rows: size $size, ratio $ratio"
+                assertEquals(rect(2, upper.y.toInt() + upper.height.toInt(), 9, 1), rowDivider, rowCase)
+                assertEquals(rowDivider.y.toInt() + 1, lower.y.toInt(), rowCase)
+                assertEquals(1 + size, lower.y.toInt() + lower.height.toInt(), rowCase)
+            }
+        }
+    }
+
+    @Test
+    fun reportedRatioChangesOnlyWhenTheMinimumOfOneCellApplies() {
+        assertEquals(0.56f, reportedSplitRatio(rect(0, 0, 120, 36), Vertical, 0.56f))
+        assertEquals(0.52f, reportedSplitRatio(rect(68, 0, 52, 36), Horizontal, 0.52f))
+        assertEquals(0.75f, reportedSplitRatio(rect(0, 0, 8, 5), Vertical, 0.85f))
+    }
 }
