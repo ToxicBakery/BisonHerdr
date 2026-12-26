@@ -4,8 +4,10 @@ import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.protocol.AgentStatus
+import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
+import com.toxicbakery.app.bison.protocol.SurfaceRect
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
@@ -23,6 +25,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -276,6 +279,148 @@ class FakeHerdrServerTest {
         assertTrue(pane.rect.width.toInt() < 60)
         assertTrue(rows.joinToString("").contains("[1] Approve (Enter)   [2] Always allow   [3] Cancel (Esc)"))
     }
+
+    @Test
+    fun frameShowsThePanesOfTheFocusedTab() = runTest {
+        val fixture = FakeServerFixture()
+
+        // The seeded gpu-rig machine has one pane, so its frame has one pane and no split.
+        val gpuRigFrame = fixture.frame(FakeHerdrServer.GPU_RIG_ID)
+        assertEquals(listOf("w1:p2"), gpuRigFrame.panes.map { it.paneId })
+        assertTrue(gpuRigFrame.panes.single().focused)
+        assertTrue(gpuRigFrame.splits.isEmpty())
+
+        // The second tab of workbox has one pane. The pane gets the full frame.
+        val focusTabReq = HerdrRpcBuilder.tabFocus("w1:t2")
+        fixture.command(focusTabReq.method, focusTabReq.paramsJson)
+
+        val frame = fixture.frame()
+        val pane = frame.panes.single()
+        assertEquals("w1:p4", pane.paneId)
+        assertEquals("Gradle Runner", pane.title)
+        assertTrue(pane.focused)
+        assertEquals(SurfaceRect(0u, 0u, frame.cols, frame.rows), pane.rect)
+        assertTrue(frame.splits.isEmpty())
+        assertTrue(frame.paneRowTexts("w1:p4").first().contains("Gradle Runner"))
+        val cursor = assertNotNull(frame.frame.cursor)
+        assertTrue(pane.rect.contains(cursor.x.toInt(), cursor.y.toInt()))
+
+        // The first tab shows its three panes again.
+        val focusFirstTabReq = HerdrRpcBuilder.tabFocus("w1:t1")
+        fixture.command(focusFirstTabReq.method, focusFirstTabReq.paramsJson)
+        assertEquals(listOf("w1:p1", "w1:p2", "w1:p3"), fixture.frame().panes.map { it.paneId })
+    }
+
+    @Test
+    fun splitShowsTheNewPaneInTheAreaOfItsTarget() = runTest {
+        val fixture = FakeServerFixture()
+        val areaBefore = fixture.frame().panes.first { it.paneId == "w1:p2" }.rect
+
+        val splitReq = HerdrRpcBuilder.paneSplit(paneId = "w1:p2", direction = "right")
+        val newPaneId = fixture.command(splitReq.method, splitReq.paramsJson)
+            .getValue("result").jsonObject
+            .getValue("pane_id").jsonPrimitive.content
+
+        val frame = fixture.frame()
+        assertEquals(listOf("w1:p1", "w1:p2", newPaneId, "w1:p3"), frame.panes.map { it.paneId })
+        assertEquals(3, frame.splits.size)
+        assertEquals(newPaneId, fixture.snapshot().focusedPaneId)
+        assertEquals(listOf(newPaneId), frame.panes.filter { it.focused }.map { it.paneId })
+
+        // The target pane and the new pane divide the area of the target pane. One column is the divider.
+        val target = frame.panes.first { it.paneId == "w1:p2" }.rect
+        val created = frame.panes.first { it.paneId == newPaneId }.rect
+        assertEquals(areaBefore.x, target.x)
+        assertEquals(target.x.toInt() + target.width.toInt() + 1, created.x.toInt())
+        assertEquals(areaBefore.width.toInt(), target.width.toInt() + 1 + created.width.toInt())
+        assertEquals(listOf(areaBefore.y, areaBefore.y), listOf(target.y, created.y))
+        assertEquals(listOf(areaBefore.height, areaBefore.height), listOf(target.height, created.height))
+
+        // A split down puts the new pane below its target.
+        val splitDownReq = HerdrRpcBuilder.paneSplit(paneId = "w1:p1", direction = "down")
+        val lowerPaneId = fixture.command(splitDownReq.method, splitDownReq.paramsJson)
+            .getValue("result").jsonObject
+            .getValue("pane_id").jsonPrimitive.content
+        val upper = fixture.frame().panes.first { it.paneId == "w1:p1" }.rect
+        val lower = fixture.frame().panes.first { it.paneId == lowerPaneId }.rect
+        assertEquals(upper.x, lower.x)
+        assertEquals(upper.y.toInt() + upper.height.toInt() + 1, lower.y.toInt())
+
+        // A split of an unknown pane fails and changes nothing.
+        val revisionBefore = fixture.snapshot().revision
+        val missingReq = HerdrRpcBuilder.paneSplit(paneId = "w9:p9", direction = "right")
+        assertEquals("pane_not_found", fixture.errorCode(missingReq.method, missingReq.paramsJson))
+        assertEquals(revisionBefore, fixture.snapshot().revision)
+        assertEquals(5, fixture.frame().panes.size)
+    }
+
+    @Test
+    fun splitRatioChangesTheSplitAtThePath() = runTest {
+        val fixture = FakeServerFixture()
+
+        val ratioReq = HerdrRpcBuilder.layoutSetSplitRatio(path = listOf(true), ratio = 0.3f, tabId = "w1:t1")
+        fixture.command(ratioReq.method, ratioReq.paramsJson)
+
+        val frame = fixture.frame()
+        assertEquals(listOf(0.56f, 0.3f), frame.splits.map { it.ratio })
+        // The frame has 36 rows. The upper right pane gets 30 percent of them.
+        assertEquals(11, frame.panes.first { it.paneId == "w1:p2" }.rect.height.toInt())
+        assertEquals(12, frame.panes.first { it.paneId == "w1:p3" }.rect.y.toInt())
+    }
+
+    @Test
+    fun typedTextShowsInThePromptOfTheFocusedPane() = runTest {
+        val fixture = FakeServerFixture()
+
+        assertTrue(fixture.server.handlePaneInput("workbox", "w1:p1", """{"type":"text","text":"ls"}"""))
+        assertTrue(fixture.frame().paneRowTexts("w1:p1").any { it.startsWith("Prompt > ls") })
+        assertTrue(fixture.frame().paneRowTexts("w1:p2").none { it.startsWith("$ ls") })
+
+        val focusReq = HerdrRpcBuilder.paneFocus("w1:p2")
+        fixture.command(focusReq.method, focusReq.paramsJson)
+
+        val frame = fixture.frame()
+        assertTrue(frame.paneRowTexts("w1:p1").none { it.startsWith("Prompt > ls") })
+        assertTrue(frame.paneRowTexts("w1:p2").any { it.startsWith("$ ls") })
+        // The cursor is after the typed text in the focused pane.
+        val pane = frame.panes.first { it.paneId == "w1:p2" }
+        val cursor = assertNotNull(frame.frame.cursor)
+        assertEquals(pane.rect.x.toInt() + "$ ls".length, cursor.x.toInt())
+        assertTrue(pane.rect.contains(cursor.x.toInt(), cursor.y.toInt()))
+    }
+}
+
+/** A simulated server with the seeded demo machines, and the buses that it writes to. */
+private class FakeServerFixture {
+    val snapshotBus = EndpointSnapshotBus()
+    val surfaceBus = PaneSurfaceBus()
+    val notificationBus = SemanticNotificationBus()
+    val server = FakeHerdrServer(
+        machineStore = null,
+        sshStateManager = SshStateManager(),
+        sshDebugLog = SshDebugLog(),
+        endpointSnapshotBus = snapshotBus,
+        paneSurfaceBus = surfaceBus,
+        semanticNotificationBus = notificationBus,
+    ).also { it.enable() }
+
+    fun snapshot(machineId: String = FakeHerdrServer.WORKBOX_ID): ClientShellSnapshot =
+        assertNotNull(snapshotBus.snapshotFor(machineId))
+
+    fun frame(machineId: String = FakeHerdrServer.WORKBOX_ID): PaneSurfaceFrame =
+        assertNotNull(surfaceBus.surfaceFor(machineId))
+
+    /** Sends a command to the workbox machine and returns the answer. */
+    suspend fun command(method: String, paramsJson: String): JsonObject =
+        Json.parseToJsonElement(
+            assertNotNull(server.handleEndpointCommand(FakeHerdrServer.WORKBOX_ID, method, paramsJson)),
+        ).jsonObject
+
+    /** Sends a command to the workbox machine and returns the error code of the answer. */
+    suspend fun errorCode(method: String, paramsJson: String): String =
+        command(method, paramsJson)
+            .getValue("error").jsonObject
+            .getValue("code").jsonPrimitive.content
 }
 
 /** Returns the text of each row of the pane [paneId] of this frame. Each row has the width of the pane. */

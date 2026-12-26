@@ -20,13 +20,15 @@ import com.toxicbakery.app.bison.protocol.ClientShellWorktreeInfo
 import com.toxicbakery.app.bison.protocol.CursorShape
 import com.toxicbakery.app.bison.protocol.CursorState
 import com.toxicbakery.app.bison.protocol.FrameData
+import com.toxicbakery.app.bison.protocol.PaneLayoutPane
+import com.toxicbakery.app.bison.protocol.PaneLayoutSnapshot
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.PaneSurfacePane
 import com.toxicbakery.app.bison.protocol.PaneSurfaceScroll
-import com.toxicbakery.app.bison.protocol.PaneSurfaceSplit
 import com.toxicbakery.app.bison.protocol.PaneSurfaceSplitDirection
 import com.toxicbakery.app.bison.protocol.SemanticNotification
 import com.toxicbakery.app.bison.protocol.SurfaceRect
+import com.toxicbakery.app.bison.protocol.deriveSplitsFromLayout
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.MoshSessionEngine
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
@@ -36,7 +38,6 @@ import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.store.MachineStore
 import kotlin.concurrent.Volatile
 import kotlin.math.max
-import kotlin.math.roundToInt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -80,13 +81,18 @@ class FakeHerdrServer(
         val backbone: ActiveBackbone,
         var cols: UShort = DEFAULT_COLS,
         var rows: UShort = DEFAULT_ROWS,
-        var rootSplitRatio: Float = 0.56f,
-        var rightSplitRatio: Float = 0.52f,
         var claudePromptInput: String = "",
         var claudeApprovalNote: String? = null,
         val paneExtraLines: MutableMap<String, MutableList<String>> = mutableMapOf(),
+        /** The pane tree of each tab, by tab id. A tab with no tree gets one from [fakeLayoutOf]. */
+        val layouts: MutableMap<String, FakeLayoutNode> = mutableMapOf(),
+        /** The demo text of each pane that has one, by pane id. A pane with no demo text shows a shell. */
+        val paneScripts: MutableMap<String, DemoScript> = mutableMapOf(),
         var snapshot: ClientShellSnapshot,
     )
+
+    /** The demo texts of the panes of the seeded `workbox` machine. */
+    private enum class DemoScript { Claude, SshSession, Gemini }
 
     private val machineStates = mutableMapOf<String, SimulatedMachineState>()
 
@@ -267,6 +273,25 @@ class FakeHerdrServer(
                     foregroundCwd = "/home/ian/workspace/herdr-tablet",
                     focused = false,
                 ),
+                // Each tab of a Herdr server has a minimum of one pane, so the tabs of the other workspaces have one.
+                ClientShellPane(
+                    paneId = "w2:p1",
+                    workspaceId = "w2",
+                    tabId = "w2:t1",
+                    label = "SSP Crypto · Pane #1",
+                    cwd = "/home/ian/workspace/herdr-tablet-mosh",
+                    foregroundCwd = "/home/ian/workspace/herdr-tablet-mosh",
+                    focused = false,
+                ),
+                ClientShellPane(
+                    paneId = "w3:p1",
+                    workspaceId = "w3",
+                    tabId = "w3:t1",
+                    label = "Zig NDK · Pane #1",
+                    cwd = "/home/ian/workspace/herdr-tablet/rust/ghostty-vt",
+                    foregroundCwd = "/home/ian/workspace/herdr-tablet/rust/ghostty-vt",
+                    focused = false,
+                ),
             ),
             agents = listOf(
                 ClientShellAgent(
@@ -392,6 +417,24 @@ class FakeHerdrServer(
         machineStates[WORKBOX_ID] = SimulatedMachineState(
             machine = workboxMachine,
             backbone = workboxBackbone,
+            layouts = mutableMapOf(
+                "w1:t1" to FakeLayoutNode.Split(
+                    direction = PaneSurfaceSplitDirection.Vertical,
+                    ratio = 0.56f,
+                    first = FakeLayoutNode.Leaf("w1:p1"),
+                    second = FakeLayoutNode.Split(
+                        direction = PaneSurfaceSplitDirection.Horizontal,
+                        ratio = 0.52f,
+                        first = FakeLayoutNode.Leaf("w1:p2"),
+                        second = FakeLayoutNode.Leaf("w1:p3"),
+                    ),
+                ),
+            ),
+            paneScripts = mutableMapOf(
+                "w1:p1" to DemoScript.Claude,
+                "w1:p2" to DemoScript.SshSession,
+                "w1:p3" to DemoScript.Gemini,
+            ),
             snapshot = workboxSnapshot,
         )
         machineStates[GPU_RIG_ID] = SimulatedMachineState(
@@ -692,20 +735,36 @@ class FakeHerdrServer(
             }
 
             "pane.split" -> {
-                val activeWsId = state.snapshot.focusedWorkspaceId ?: "w1"
-                val activeTabId = state.snapshot.focusedTabId ?: "w1:t1"
+                val targetPaneId = params["pane_id"]?.jsonPrimitive?.content ?: state.snapshot.focusedPaneId
+                val target = state.snapshot.panes.firstOrNull { it.paneId == targetPaneId }
+                    ?: return errorResponse("pane_not_found", "pane ${targetPaneId.orEmpty()} not found")
                 val newPaneIndex = state.snapshot.panes.size + 1
-                val newPaneId = "$activeWsId:p$newPaneIndex"
+                val newPaneId = "${target.workspaceId}:p$newPaneIndex"
                 val direction = params["direction"]?.jsonPrimitive?.content ?: "right"
+                // The target pane keeps the part `ratio` of its area, and the new pane gets the remainder.
+                val ratio = params["ratio"]?.jsonPrimitive?.floatOrNull?.coerceIn(0.15f, 0.85f) ?: 0.5f
                 val newPane = ClientShellPane(
                     paneId = newPaneId,
-                    workspaceId = activeWsId,
-                    tabId = activeTabId,
+                    workspaceId = target.workspaceId,
+                    tabId = target.tabId,
                     label = "Split ($direction) · Pane #$newPaneIndex",
                     cwd = "/home/ian/workspace/herdr-tablet",
                     foregroundCwd = "/home/ian/workspace/herdr-tablet",
                     focused = true,
                 )
+                // Read the tree before the snapshot gets the new pane: the tree must agree with the snapshot.
+                layoutFor(state, target.tabId)?.let { root ->
+                    state.layouts[target.tabId] = root.withSplit(
+                        paneId = target.paneId,
+                        newPaneId = newPaneId,
+                        direction = if (direction == "down") {
+                            PaneSurfaceSplitDirection.Horizontal
+                        } else {
+                            PaneSurfaceSplitDirection.Vertical
+                        },
+                        ratio = ratio,
+                    )
+                }
                 state.snapshot = state.snapshot.copy(
                     revision = state.snapshot.revision + 1u,
                     panes = state.snapshot.panes + newPane,
@@ -741,10 +800,9 @@ class FakeHerdrServer(
                 val ratio = params["ratio"]?.jsonPrimitive?.floatOrNull?.coerceIn(0.15f, 0.85f) ?: 0.5f
                 val pathArray = params["path"] as? JsonArray
                 val path = pathArray?.mapNotNull { it.jsonPrimitive.booleanOrNull }.orEmpty()
-                if (path.isEmpty()) {
-                    state.rootSplitRatio = ratio
-                } else {
-                    state.rightSplitRatio = ratio
+                val tabId = params["tab_id"]?.jsonPrimitive?.content ?: state.snapshot.focusedTabId
+                if (tabId != null) {
+                    layoutFor(state, tabId)?.let { root -> state.layouts[tabId] = root.withRatio(path, ratio) }
                 }
                 state.snapshot = state.snapshot.copy(revision = state.snapshot.revision + 1u)
                 publishMachineState(machineId, markConnected = false)
@@ -1102,11 +1160,15 @@ class FakeHerdrServer(
             username = "ian",
         ).also { fakeMachineIds = fakeMachineIds + machineId }
         val backbone = ActiveBackbone.SshEndpoint(rttMs = 14)
-        val snapshot = machineStates[WORKBOX_ID]?.snapshot?.copy(bootId = "boot-$machineId")
+        // An ad hoc machine starts as a copy of the `workbox` machine: its snapshot, its pane trees, and its demo texts.
+        val workbox = machineStates[WORKBOX_ID]
+        val snapshot = workbox?.snapshot?.copy(bootId = "boot-$machineId")
             ?: ClientShellSnapshot(bootId = "boot-$machineId", revision = 1u)
         return SimulatedMachineState(
             machine = machine,
             backbone = backbone,
+            layouts = workbox?.layouts.orEmpty().toMutableMap(),
+            paneScripts = workbox?.paneScripts.orEmpty().toMutableMap(),
             snapshot = snapshot,
         ).also { machineStates[machineId] = it }
     }
@@ -1120,186 +1182,163 @@ class FakeHerdrServer(
         paneSurfaceBus.publish(machineId, buildSurfaceFrame(state))
     }
 
+    /**
+     * Returns the pane tree of the tab [tabId], or null when the tab has no pane. When the stored tree does not have
+     * the same panes as the snapshot, a new tree from [fakeLayoutOf] replaces it.
+     */
+    private fun layoutFor(state: SimulatedMachineState, tabId: String): FakeLayoutNode? {
+        val paneIds = state.snapshot.panes.filter { it.tabId == tabId }.map { it.paneId }
+        val stored = state.layouts[tabId]
+        if (stored != null && stored.paneIds().toSet() == paneIds.toSet()) return stored
+        val next = fakeLayoutOf(paneIds)
+        if (next == null) state.layouts.remove(tabId) else state.layouts[tabId] = next
+        return next
+    }
+
+    /**
+     * Makes the frame of the focused tab with the rules of `RealHerdrSshClient`. The frame shows each pane of the tab
+     * in the area that the pane tree gives to it. When the tab has a zoom, the frame shows only the focused pane.
+     * Each pane shows its last rows, and its long lines wrap ([layoutPaneRows]). The cursor is in the focused pane.
+     * A tab with no pane gives an empty frame.
+     */
     private fun buildSurfaceFrame(state: SimulatedMachineState): PaneSurfaceFrame {
         val totalCols = state.cols.toInt().coerceAtLeast(40)
         val totalRows = state.rows.toInt().coerceAtLeast(12)
         val cells = MutableList(totalCols * totalRows) { CellData.EMPTY }
-
-        val activeTab = state.snapshot.tabs.firstOrNull { it.tabId == state.snapshot.focusedTabId }
-        val isZoomed = activeTab?.zoomed == true
-        val focusedPaneId = state.snapshot.focusedPaneId ?: "w1:p1"
-
-        val leftWidth = (totalCols * state.rootSplitRatio).roundToInt().coerceIn(16, totalCols - 16)
-        val rightX = (leftWidth + 1).coerceAtMost(totalCols - 1)
-        val rightWidth = max(1, totalCols - rightX)
-        val topRightHeight = (totalRows * state.rightSplitRatio).roundToInt().coerceIn(4, totalRows - 4)
-        val bottomRightY = (topRightHeight + 1).coerceAtMost(totalRows - 1)
-        val bottomRightHeight = max(1, totalRows - bottomRightY)
-
-        val p1AgentStatus = state.snapshot.agents.firstOrNull { it.paneId == "w1:p1" }?.agentStatus
-            ?: AgentStatus.Blocked
-        val p3AgentStatus = state.snapshot.agents.firstOrNull { it.paneId == "w1:p3" }?.agentStatus
-            ?: AgentStatus.Done
-
         val fullRect = SurfaceRect(0u, 0u, totalCols.toUShort(), totalRows.toUShort())
-        val leftRect = if (isZoomed) fullRect else SurfaceRect(0u, 0u, leftWidth.toUShort(), totalRows.toUShort())
-        val topRightRect = SurfaceRect(rightX.toUShort(), 0u, rightWidth.toUShort(), topRightHeight.toUShort())
-        val bottomRightRect = SurfaceRect(
-            rightX.toUShort(),
-            bottomRightY.toUShort(),
-            rightWidth.toUShort(),
-            bottomRightHeight.toUShort(),
-        )
 
-        val surfacePanes = if (isZoomed) {
-            val zoomedPaneMeta = state.snapshot.panes.firstOrNull { it.paneId == focusedPaneId }
-            listOf(
-                PaneSurfacePane(
-                    paneId = focusedPaneId,
-                    rect = fullRect,
-                    innerRect = fullRect,
-                    scroll = PaneSurfaceScroll(offsetFromBottom = 0u, maxScrollback = 120u, viewportRows = totalRows.toUShort()),
-                    focused = true,
-                    zoomed = true,
-                    title = zoomedPaneMeta?.label ?: "Zoomed Pane ($focusedPaneId)",
-                    agentStatus = state.snapshot.agents.firstOrNull { it.paneId == focusedPaneId }?.agentStatus
-                        ?: AgentStatus.Unknown,
-                ),
+        val snapshot = state.snapshot
+        val activeTab = snapshot.tabs.firstOrNull { it.tabId == snapshot.focusedTabId }
+        val root = activeTab?.let { layoutFor(state, it.tabId) }
+        val focusedPaneId = snapshot.focusedPaneId?.takeIf { root?.paneIds()?.contains(it) == true }
+        val layout = when {
+            activeTab == null || root == null -> PaneLayoutSnapshot()
+
+            activeTab.zoomed && focusedPaneId != null -> PaneLayoutSnapshot(
+                workspaceId = activeTab.workspaceId,
+                tabId = activeTab.tabId,
+                zoomed = true,
+                panes = listOf(PaneLayoutPane(paneId = focusedPaneId, rect = fullRect, focused = true)),
             )
-        } else {
-            listOf(
-                PaneSurfacePane(
-                    paneId = "w1:p1",
-                    rect = leftRect,
-                    innerRect = leftRect,
-                    scroll = PaneSurfaceScroll(offsetFromBottom = 0u, maxScrollback = 240u, viewportRows = totalRows.toUShort()),
-                    focused = focusedPaneId == "w1:p1",
-                    zoomed = false,
-                    title = "Claude Code · Pane #1",
-                    agentStatus = p1AgentStatus,
-                ),
-                PaneSurfacePane(
-                    paneId = "w1:p2",
-                    rect = topRightRect,
-                    innerRect = topRightRect,
-                    scroll = PaneSurfaceScroll(offsetFromBottom = 0u, maxScrollback = 80u, viewportRows = topRightHeight.toUShort()),
-                    focused = focusedPaneId == "w1:p2",
-                    zoomed = false,
-                    title = "SSH Session · Pane #2",
-                    agentStatus = AgentStatus.Idle,
-                ),
-                PaneSurfacePane(
-                    paneId = "w1:p3",
-                    rect = bottomRightRect,
-                    innerRect = bottomRightRect,
-                    scroll = PaneSurfaceScroll(offsetFromBottom = 0u, maxScrollback = 60u, viewportRows = bottomRightHeight.toUShort()),
-                    focused = focusedPaneId == "w1:p3",
-                    zoomed = false,
-                    title = "Gemini CLI · Pane #3",
-                    agentStatus = p3AgentStatus,
-                ),
-            )
+
+            else -> root.toLayoutSnapshot(activeTab.workspaceId, activeTab.tabId, fullRect, focusedPaneId)
         }
 
-        val splits = if (isZoomed) {
-            emptyList()
-        } else {
-            listOf(
-                PaneSurfaceSplit(
-                    id = "s0:root",
-                    direction = PaneSurfaceSplitDirection.Vertical,
-                    ratio = state.rootSplitRatio,
-                    hitRect = SurfaceRect(leftWidth.toUShort(), 0u, 1u, totalRows.toUShort()),
-                    path = emptyList(),
-                    workspaceRect = fullRect,
-                ),
-                PaneSurfaceSplit(
-                    id = "s1:r",
-                    direction = PaneSurfaceSplitDirection.Horizontal,
-                    ratio = state.rightSplitRatio,
-                    hitRect = SurfaceRect(rightX.toUShort(), topRightHeight.toUShort(), rightWidth.toUShort(), 1u),
-                    path = listOf(true),
-                    workspaceRect = SurfaceRect(rightX.toUShort(), 0u, rightWidth.toUShort(), totalRows.toUShort()),
-                ),
+        var cursor: CursorState? = null
+        val surfacePanes = layout.panes.map { layoutPane ->
+            val rect = layoutPane.rect
+            val paneRows = writeLinesIntoRect(
+                cells = cells,
+                gridCols = totalCols,
+                gridRows = totalRows,
+                rect = rect,
+                lines = paneLines(state, layoutPane.paneId, layoutPane.focused),
             )
-        }
-
-        val accentGold = CellData.rgbColor(0xD7, 0x99, 0x21)
-        val greenOk = CellData.rgbColor(0xB8, 0xBB, 0x26)
-        val redAlert = CellData.rgbColor(0xFB, 0x49, 0x34)
-        val mauvePurple = CellData.rgbColor(0xD3, 0x86, 0x9B)
-        val warmText = CellData.rgbColor(0xEB, 0xDB, 0xB2)
-        val dimText = CellData.rgbColor(0xA8, 0x99, 0x84)
-
-        val activeWs = state.snapshot.workspaces.firstOrNull { it.workspaceId == state.snapshot.focusedWorkspaceId }
-        val wsTitle = activeWs?.label ?: "herdr-core"
-        val wsBranch = activeWs?.branch ?: "main"
-
-        // Render Left Pane (or Zoomed Pane)
-        val leftLines = buildList {
-            add(StyledLine("╭─ Claude Code · Pane #1 (${if (focusedPaneId == "w1:p1") "Focused" else "Ready"}) ─ [$wsTitle:$wsBranch] ─╮", accentGold, bold = true))
-            add(StyledLine("│ Host: ${state.machine.name} (simulated SSH session) · poll 11 ms │", dimText))
-            add(StyledLine("╰────────────────────────────────────────────────────────────────────╯", accentGold))
-            add(StyledLine("", warmText))
-            add(StyledLine("● Inspecting platform/android/di/SshModule.kt", greenOk))
-            add(StyledLine("● Verified Kodein bindSingleton wiring for MoshUdpEngine", greenOk))
-            add(StyledLine("● Verified Gruvbox Dark (#1d2021) default theme & 19 Herdr palettes", greenOk))
-            add(StyledLine("", warmText))
-            val approvalNote = state.claudeApprovalNote
-            if (approvalNote != null) {
-                add(StyledLine(approvalNote, greenOk, bold = true))
-            } else {
-                add(StyledLine("⚠ Permission Prompt — Pane #1 (Claude Code Blocked)", redAlert, bold = true))
-                add(StyledLine("  Allow Bash: `./gradlew :app:android:assembleDebug`?", warmText, bold = true))
-                add(StyledLine("  ❯ [1] Approve (Enter)   [2] Always allow   [3] Cancel (Esc)", accentGold, bold = true))
+            if (layoutPane.focused) {
+                cursor = CursorState(
+                    x = (rect.x.toInt() + paneRows.cursorCol).toUShort(),
+                    y = (rect.y.toInt() + paneRows.cursorRow).toUShort(),
+                    shape = CursorShape.Block,
+                    visible = true,
+                )
             }
-            state.paneExtraLines["w1:p1"].orEmpty().forEach { extra ->
-                add(StyledLine(extra, mauvePurple))
-            }
-            add(StyledLine("", warmText))
-            add(StyledLine("Prompt > ${state.claudePromptInput}", accentGold, bold = true, predicted = state.claudePromptInput.isNotEmpty()))
-        }
-        val leftRows = writeLinesIntoRect(cells, totalCols, totalRows, leftRect, leftLines)
-
-        if (!isZoomed) {
-            // Render Top-Right Pane (SSH Session · Pane #2)
-            val topRightLines = listOf(
-                StyledLine("╭─ SSH Session · Pane #2 ──────────────────────────╮", mauvePurple, bold = true),
-                StyledLine("$ herdr api snapshot", warmText),
-                StyledLine("herdr remote-api-bridge: pane.read (visible panes)", accentGold, bold = true),
-                StyledLine("✓ Reconnect after a network change: ready", greenOk),
-                StyledLine("✓ Poll: snapshot + visible panes while the lease is on", greenOk),
-                StyledLine("✓ Background lease: the poll stops in the background", dimText),
+            PaneSurfacePane(
+                paneId = layoutPane.paneId,
+                rect = rect,
+                innerRect = rect,
+                // The simulated server does not apply `pane.scroll`, so the view is always at the last row.
+                scroll = PaneSurfaceScroll(
+                    offsetFromBottom = 0u,
+                    maxScrollback = paneRows.rowsAbove.toUInt(),
+                    viewportRows = rect.height,
+                ),
+                focused = layoutPane.focused,
+                zoomed = layout.zoomed,
+                title = snapshot.panes.firstOrNull { it.paneId == layoutPane.paneId }?.label ?: layoutPane.paneId,
+                agentStatus = snapshot.agents.firstOrNull { it.paneId == layoutPane.paneId }?.agentStatus
+                    ?: AgentStatus.Unknown,
             )
-            writeLinesIntoRect(cells, totalCols, totalRows, topRightRect, topRightLines)
-
-            // Render Bottom-Right Pane (Pane #3: Gemini CLI)
-            val bottomRightLines = listOf(
-                StyledLine("╭─ Gemini CLI · Pane #3 (Done) ────────────────────╮", greenOk, bold = true),
-                StyledLine("✓ 19 Themes registered · Default: Gruvbox Dark", warmText),
-                StyledLine("✓ Split-Thumb Clusters & Native Prompt Composer", warmText),
-                StyledLine("✓ Drag BSP dividers (24.dp) or double-tap to zoom", dimText),
-            )
-            writeLinesIntoRect(cells, totalCols, totalRows, bottomRightRect, bottomRightLines)
         }
 
         return PaneSurfaceFrame(
-            bootId = state.snapshot.bootId,
-            revision = state.snapshot.revision,
+            bootId = snapshot.bootId,
+            revision = snapshot.revision,
             frame = FrameData(
                 width = totalCols.toUShort(),
                 height = totalRows.toUShort(),
                 cells = cells,
-                cursor = CursorState(
-                    x = (leftRect.x.toInt() + leftRows.cursorCol).toUShort(),
-                    y = (leftRect.y.toInt() + leftRows.cursorRow).toUShort(),
-                    shape = CursorShape.Block,
-                    visible = true,
-                ),
+                cursor = cursor,
             ),
             panes = surfacePanes,
-            splits = splits,
+            splits = deriveSplitsFromLayout(layout),
         )
+    }
+
+    /**
+     * Returns the text of the pane [paneId]: its demo text, or the text of a shell when the pane has no demo text.
+     * The last line is the prompt. The text that the user typed shows only in the prompt of the pane with the focus.
+     */
+    private fun paneLines(state: SimulatedMachineState, paneId: String, focused: Boolean): List<StyledLine> {
+        val pane = state.snapshot.panes.firstOrNull { it.paneId == paneId }
+        val agent = state.snapshot.agents.firstOrNull { it.paneId == paneId }
+        val input = if (focused) state.claudePromptInput else ""
+        val extraLines = state.paneExtraLines[paneId].orEmpty().map { StyledLine(it, MAUVE_PURPLE) }
+
+        return when (state.paneScripts[paneId]) {
+            DemoScript.Claude -> buildList {
+                val workspace = state.snapshot.workspaces.firstOrNull { it.workspaceId == pane?.workspaceId }
+                val wsTitle = workspace?.label ?: "herdr-core"
+                val wsBranch = workspace?.branch ?: "main"
+                add(StyledLine("╭─ Claude Code · Pane #1 (${if (focused) "Focused" else "Ready"}) ─ [$wsTitle:$wsBranch] ─╮", ACCENT_GOLD, bold = true))
+                add(StyledLine("│ Host: ${state.machine.name} (simulated SSH session) · poll 11 ms │", DIM_TEXT))
+                add(StyledLine("╰────────────────────────────────────────────────────────────────────╯", ACCENT_GOLD))
+                add(StyledLine("", WARM_TEXT))
+                add(StyledLine("● Inspecting platform/android/di/SshModule.kt", GREEN_OK))
+                add(StyledLine("● Verified Kodein bindSingleton wiring for MoshUdpEngine", GREEN_OK))
+                add(StyledLine("● Verified Gruvbox Dark (#1d2021) default theme & 19 Herdr palettes", GREEN_OK))
+                add(StyledLine("", WARM_TEXT))
+                val approvalNote = state.claudeApprovalNote
+                if (approvalNote != null) {
+                    add(StyledLine(approvalNote, GREEN_OK, bold = true))
+                } else {
+                    add(StyledLine("⚠ Permission Prompt — Pane #1 (Claude Code Blocked)", RED_ALERT, bold = true))
+                    add(StyledLine("  Allow Bash: `./gradlew :app:android:assembleDebug`?", WARM_TEXT, bold = true))
+                    add(StyledLine("  ❯ [1] Approve (Enter)   [2] Always allow   [3] Cancel (Esc)", ACCENT_GOLD, bold = true))
+                }
+                addAll(extraLines)
+                add(StyledLine("", WARM_TEXT))
+                add(StyledLine("Prompt > $input", ACCENT_GOLD, bold = true, predicted = input.isNotEmpty()))
+            }
+
+            DemoScript.SshSession -> buildList {
+                add(StyledLine("╭─ SSH Session · Pane #2 ──────────────────────────╮", MAUVE_PURPLE, bold = true))
+                add(StyledLine("$ herdr api snapshot", WARM_TEXT))
+                add(StyledLine("herdr remote-api-bridge: pane.read (visible panes)", ACCENT_GOLD, bold = true))
+                add(StyledLine("✓ Reconnect after a network change: ready", GREEN_OK))
+                add(StyledLine("✓ Poll: snapshot + visible panes while the lease is on", GREEN_OK))
+                add(StyledLine("✓ Background lease: the poll stops in the background", DIM_TEXT))
+                addAll(extraLines)
+                add(StyledLine("$ $input", WARM_TEXT, predicted = input.isNotEmpty()))
+            }
+
+            DemoScript.Gemini -> buildList {
+                add(StyledLine("╭─ Gemini CLI · Pane #3 (Done) ────────────────────╮", GREEN_OK, bold = true))
+                add(StyledLine("✓ 19 Themes registered · Default: Gruvbox Dark", WARM_TEXT))
+                add(StyledLine("✓ Split-Thumb Clusters & Native Prompt Composer", WARM_TEXT))
+                add(StyledLine("✓ Drag BSP dividers (24.dp) or double-tap to zoom", DIM_TEXT))
+                addAll(extraLines)
+                add(StyledLine("> $input", WARM_TEXT, predicted = input.isNotEmpty()))
+            }
+
+            null -> buildList {
+                add(StyledLine("╭─ ${pane?.label?.takeIf { it.isNotBlank() } ?: paneId} ─╮", DIM_TEXT, bold = true))
+                add(StyledLine("$ pwd", WARM_TEXT))
+                add(StyledLine(pane?.cwd?.takeIf { it.isNotBlank() } ?: "/home/ian", DIM_TEXT))
+                agent?.title?.let { title -> add(StyledLine("● $title", GREEN_OK)) }
+                addAll(extraLines)
+                add(StyledLine("$ $input", WARM_TEXT, predicted = input.isNotEmpty()))
+            }
+        }
     }
 
     /**
@@ -1341,6 +1380,13 @@ class FakeHerdrServer(
         const val GPU_RIG_ID: String = "gpu-rig"
         val DEFAULT_COLS: UShort = 120u
         val DEFAULT_ROWS: UShort = 36u
+
+        private val ACCENT_GOLD = CellData.rgbColor(0xD7, 0x99, 0x21)
+        private val GREEN_OK = CellData.rgbColor(0xB8, 0xBB, 0x26)
+        private val RED_ALERT = CellData.rgbColor(0xFB, 0x49, 0x34)
+        private val MAUVE_PURPLE = CellData.rgbColor(0xD3, 0x86, 0x9B)
+        private val WARM_TEXT = CellData.rgbColor(0xEB, 0xDB, 0xB2)
+        private val DIM_TEXT = CellData.rgbColor(0xA8, 0x99, 0x84)
         private val EMPTY_JSON_OBJECT = JsonObject(emptyMap())
     }
 }
