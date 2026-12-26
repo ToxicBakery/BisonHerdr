@@ -38,6 +38,7 @@ import com.toxicbakery.app.bison.protocol.PaneSurfaceSplitDirection
 import com.toxicbakery.app.bison.protocol.SemanticNotification
 import com.toxicbakery.app.bison.protocol.SurfaceRect
 import com.toxicbakery.app.bison.protocol.deriveSplitsFromLayout
+import com.toxicbakery.app.bison.protocol.visibleLayout
 import com.toxicbakery.app.bison.store.KnownHostsStore
 import com.toxicbakery.app.bison.store.MachineStore
 import java.io.BufferedReader
@@ -1507,6 +1508,7 @@ internal class RealHerdrSshClient(
             }
         }
 
+        val selectionBefore = withFrames(machine.id) { selectionState[machine.id]?.copy() }
         val ndjsonLine = HerdrRpcBuilder.toNdjsonLine(request).trim()
         val response = runCatching {
             executeBatchOnLane(
@@ -1524,6 +1526,8 @@ internal class RealHerdrSshClient(
             )
             null
         }
+
+        if (response != null) followServerFocus(machine.id, request, response, selectionBefore)
 
         // Refresh snapshot and visible pane ANSI buffer after structural/focus RPCs
         val _ = runCatching { refreshSnapshotAndSurface(machine, route) }
@@ -1681,6 +1685,65 @@ internal class RealHerdrSshClient(
             }
         }
     }
+
+    /**
+     * Moves the client selection to the pane that got the focus of Herdr from [request].
+     *
+     * A new workspace, worktree, tab, or split gets the focus of Herdr when the request has `focus`, and a zoom gives
+     * the focus to its pane. Only the [response] tells the ID of that pane. Without this step, the screen and the keys
+     * of the user stay on the old pane, and Herdr shows the new pane.
+     *
+     * [selectionBefore] is the selection at the time of the request. When the user selected something else before the
+     * answer came, that newer selection stays.
+     */
+    private fun followServerFocus(
+        machineId: String,
+        request: ClientShellEndpointRequest,
+        response: String,
+        selectionBefore: ClientSelectionState?,
+    ) {
+        val movesFocus = when (request.method) {
+            in PANE_CREATE_METHODS -> parseParamsObject(request.paramsJson).booleanField("focus") == true
+            else -> request.method == "pane.zoom"
+        }
+        if (!movesFocus) return
+        val target = focusedPaneOfResponse(response) ?: return
+        withFrames(machineId) {
+            val sel = selectionState.computeIfAbsent(machineId) { ClientSelectionState() }
+            if (selectionBefore != null && sel != selectionBefore) return
+            sel.focusedWorkspaceId = target.focusedWorkspaceId
+            sel.focusedTabId = target.focusedTabId
+            sel.focusedPaneId = target.focusedPaneId
+            discardRunningPolls(machineId)
+        }
+    }
+
+    /**
+     * Reads the pane with the focus from the answer of a create, split, or zoom request. Herdr puts it in `root_pane`
+     * for a new workspace, worktree, or tab, in `pane` for a split, and in `zoom.layout` for a zoom. Returns null for
+     * an error answer.
+     */
+    private fun focusedPaneOfResponse(response: String): ClientSelectionState? {
+        val result = response.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("{") && it.endsWith("}") }
+            .firstNotNullOfOrNull { line ->
+                runCatching { json.parseToJsonElement(line).jsonObject["result"] as? JsonObject }.getOrNull()
+            }
+            ?: return null
+        val layout = (result["zoom"] as? JsonObject)?.get("layout") as? JsonObject
+        val pane = layout ?: result["root_pane"] as? JsonObject ?: result["pane"] as? JsonObject ?: return null
+        return ClientSelectionState(
+            focusedWorkspaceId = pane.stringField("workspace_id") ?: return null,
+            focusedTabId = pane.stringField("tab_id") ?: return null,
+            focusedPaneId = pane.stringField(if (layout != null) "focused_pane_id" else "pane_id") ?: return null,
+        )
+    }
+
+    private fun JsonObject.stringField(name: String): String? =
+        (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+    private fun JsonObject.booleanField(name: String): Boolean? = (get(name) as? JsonPrimitive)?.booleanOrNull
 
     private fun applyPaneSelection(
         machineId: String,
@@ -3697,6 +3760,9 @@ internal class RealHerdrSshClient(
                 zoomed = zoomed,
                 panes = lPanes,
                 splits = lSplits,
+            ).visibleLayout(
+                zoomedPaneId = effectivePaneId?.takeIf { id -> lPanes.any { it.paneId == id } }
+                    ?: obj.stringField("focused_pane_id"),
             )
         }
 
@@ -4251,6 +4317,9 @@ internal class RealHerdrSshClient(
         }
 
     companion object {
+        /** The RPC methods that make a pane, and that move the focus of Herdr to it. See [followServerFocus]. */
+        private val PANE_CREATE_METHODS = setOf("workspace.create", "worktree.create", "tab.create", "pane.split")
+
         private const val SOCKET_CONNECT_TIMEOUT_MS = 6_000
 
         /** The text of the question for a missing password. The UI shows its own text for this question. */
