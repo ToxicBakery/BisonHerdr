@@ -26,6 +26,7 @@ internal val navConfig = SavedStateConfiguration {
             subclass(ScreenKeyWorkspaceTerminal::class, ScreenKeyWorkspaceTerminal.serializer())
             subclass(ScreenKeyConnectingMachine::class, ScreenKeyConnectingMachine.serializer())
             subclass(ScreenKeyMachineConfigure::class, ScreenKeyMachineConfigure.serializer())
+            subclass(ScreenKeyMachineKeyStep::class, ScreenKeyMachineKeyStep.serializer())
         }
     }
 }

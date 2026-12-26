@@ -115,9 +115,16 @@ class ConnectingMachineViewModel(
         .map { it[machineId] }
         .stateIn(viewModelScope, SharingStarted.Eagerly, sshStateManager.activeTransportBackbone.value[machineId])
 
-    val steps: StateFlow<List<BootstrapStep>> = progress
-        .map { currentProgress -> buildStepsForProgress(currentProgress) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, buildStepsForProgress(progress.value))
+    /** The connect steps with their status. After a failure, the step that failed has [StepStatus.Failed]. */
+    val steps: StateFlow<List<BootstrapStep>> = combine(
+        progress,
+        sshStateManager.failedConnectSteps.map { it[machineId] }.distinctUntilChanged(),
+    ) { currentProgress, failedStep -> buildStepsForProgress(currentProgress, failedStep) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            buildStepsForProgress(progress.value, sshStateManager.failedConnectSteps.value[machineId]),
+        )
 
     val logs: StateFlow<List<SshLogEntry>> = sshDebugLog.entries
         .map { list -> list.filter { it.machineId == machineId || it.machineId == "*" } }
@@ -265,14 +272,32 @@ class ConnectingMachineViewModel(
                 ),
         )
 
-        fun buildStepsForProgress(progress: ConnectionProgress): List<BootstrapStep> {
+        /**
+         * Returns the index in the step list of the step that failed. [failedStep] is the connect step that the
+         * transport gives for a failed connect ([SshStateManager.failedConnectSteps]). A connect that stopped before
+         * its first step has no failed step. It gives the first step, because the connect did not complete that step.
+         */
+        internal fun failedStepIndex(failedStep: ConnectionProgress?): Int =
+            ORDERED_STAGES.indexOfFirst { it.first == failedStep }.coerceAtLeast(0)
+
+        /**
+         * Returns the connect steps with their status for [progress]. For [ConnectionProgress.Failed], the steps
+         * before [failedStep] are completed, the step [failedStep] is failed, and the steps after it did not start.
+         */
+        fun buildStepsForProgress(
+            progress: ConnectionProgress,
+            failedStep: ConnectionProgress? = null,
+        ): List<BootstrapStep> {
             val activeIndex = ORDERED_STAGES.indexOfFirst { it.first == progress }
+            val failedIndex = failedStepIndex(failedStep)
             return ORDERED_STAGES.mapIndexed { index, (stage, labels) ->
                 val status = when (progress) {
                     ConnectionProgress.Connected -> StepStatus.Completed
                     ConnectionProgress.Idle -> StepStatus.Pending
-                    ConnectionProgress.Failed -> {
-                        if (index == 0) StepStatus.Failed else StepStatus.Pending
+                    ConnectionProgress.Failed -> when {
+                        index < failedIndex -> StepStatus.Completed
+                        index == failedIndex -> StepStatus.Failed
+                        else -> StepStatus.Pending
                     }
                     else -> when {
                         activeIndex < 0 -> StepStatus.Pending

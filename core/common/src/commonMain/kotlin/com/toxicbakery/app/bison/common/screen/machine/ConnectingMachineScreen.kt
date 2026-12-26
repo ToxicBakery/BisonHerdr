@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -52,10 +55,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.toxicbakery.app.bison.common.composable.ScreenInsets
 import com.toxicbakery.app.bison.common.navigation.NavigationController
+import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineConfigure
+import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineKeyStep
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.resources.Res
+import com.toxicbakery.app.bison.resources.common_cancel
+import com.toxicbakery.app.bison.resources.common_open_terminal
+import com.toxicbakery.app.bison.resources.common_retry
+import com.toxicbakery.app.bison.resources.key_step_edit_host
+import com.toxicbakery.app.bison.resources.key_step_set_up_key
+import com.toxicbakery.app.bison.resources.key_step_show_key
 import com.toxicbakery.app.bison.resources.machine_connecting_log_empty
 import com.toxicbakery.app.bison.resources.machine_connecting_progress_title
 import org.jetbrains.compose.resources.stringResource
@@ -77,15 +88,27 @@ fun ConnectingMachineScreen(
         onCancel = {
             navigationController.goBack()
         },
+        // These exits replace the connecting screen, so that a later connect does not put a second one above it.
+        onOpenKeyStep = { navigationController.replaceWith(ScreenKeyMachineKeyStep(machineId)) },
+        onEditHost = { navigationController.replaceWith(ScreenKeyMachineConfigure(machineId)) },
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Shows the connect steps of [machineId] and the debug log. After a failed connect, it shows the cause and the
+ * actions of [connectFailureActions].
+ *
+ * @param onOpenKeyStep Called when the user wants the key step of the machine.
+ * @param onEditHost Called when the user wants to change the machine.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConnectingMachineScreen(
     machineId: String,
     onConnected: (String) -> Unit,
     onCancel: () -> Unit,
+    onOpenKeyStep: () -> Unit,
+    onEditHost: () -> Unit,
 ) {
     val viewModel: ConnectingMachineViewModel by rememberViewModel(arg = machineId)
     val state by viewModel.state.collectAsState()
@@ -229,31 +252,33 @@ fun ConnectingMachineScreen(
                             )
                         }
 
-                        Row(
+                        // The buttons go to a second line when the row is too narrow, for example on a phone.
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
                                 onClick = { viewModel.onEvent(ConnectingMachineViewModel.Event.CancelConnect) },
                             ) {
-                                Text("Cancel")
+                                Text(stringResource(Res.string.common_cancel))
                             }
                             if (progress == ConnectionProgress.Failed) {
-                                Button(
-                                    onClick = { viewModel.onEvent(ConnectingMachineViewModel.Event.RetryConnect) },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.accentWarning,
-                                        contentColor = palette.bgDeep,
-                                    ),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Refresh,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        text = " Retry Bootstrap",
-                                        fontWeight = FontWeight.SemiBold,
+                                val actions = connectFailureActions(needsUser, machine)
+                                actions.forEach { action ->
+                                    ConnectFailureButton(
+                                        action = action,
+                                        isMainAction = action == actions.last(),
+                                        onClick = {
+                                            when (action) {
+                                                ConnectFailureAction.EditHost -> onEditHost()
+                                                ConnectFailureAction.SetUpKey,
+                                                ConnectFailureAction.ShowKey,
+                                                -> onOpenKeyStep()
+                                                ConnectFailureAction.Retry ->
+                                                    viewModel.onEvent(ConnectingMachineViewModel.Event.RetryConnect)
+                                            }
+                                        },
                                     )
                                 }
                             } else if (progress == ConnectionProgress.Connected) {
@@ -264,7 +289,10 @@ fun ConnectingMachineScreen(
                                         contentColor = palette.bgDeep,
                                     ),
                                 ) {
-                                    Text("Open Zen Canvas", fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = stringResource(Res.string.common_open_terminal),
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
                             }
                         }
@@ -356,6 +384,55 @@ fun ConnectingMachineScreen(
         }
     }
 }
+
+/**
+ * The button of [action] on the failure screen. The main action has a filled button, and each other action has
+ * an outlined button.
+ */
+@Composable
+private fun ConnectFailureButton(
+    action: ConnectFailureAction,
+    isMainAction: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    val label = stringResource(
+        when (action) {
+            ConnectFailureAction.EditHost -> Res.string.key_step_edit_host
+            ConnectFailureAction.SetUpKey -> Res.string.key_step_set_up_key
+            ConnectFailureAction.ShowKey -> Res.string.key_step_show_key
+            ConnectFailureAction.Retry -> Res.string.common_retry
+        },
+    )
+    if (!isMainAction) {
+        OutlinedButton(onClick = onClick, modifier = Modifier.testTag(action.testTag)) {
+            Text(label)
+        }
+        return
+    }
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = palette.accentWarning,
+            contentColor = palette.bgDeep,
+        ),
+        modifier = Modifier.testTag(action.testTag),
+    ) {
+        if (action == ConnectFailureAction.Retry) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+        }
+        Text(text = label, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** The test tag of the button of this action on the failure screen. */
+private val ConnectFailureAction.testTag: String
+    get() = "connect-failure-${name.lowercase()}"
 
 @Composable
 private fun BootstrapStepRow(
