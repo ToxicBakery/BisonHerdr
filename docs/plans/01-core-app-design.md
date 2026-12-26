@@ -915,14 +915,19 @@ class Application : android.app.Application(), DIAware {
 
 In `MainActivity.kt`, `closestDI()` resolves the `Application`'s Kodein container, and `withDI(di)` exposes it to the Compose tree so any `@Composable` can use `rememberInstance()` and `rememberViewModel(arg = ...)`.
 
-The activity draws from edge to edge and applies no window insets. The root of each screen draws its background on the full window and then applies `ScreenInsets` (`WindowInsets.safeDrawing`) one time. A child adds no `imePadding()`:
+The activity draws from edge to edge and applies no window insets. The root of each screen draws its background on the full window and then applies `ScreenInsets` (`WindowInsets.safeDrawing`) one time. A child adds no `imePadding()`. Each `BisonTheme` adds its `isDark` value to the `SystemBarThemeStack`, and the activity gives the system bar icons the color for the last entry:
 
 ```kotlin
 // Inside MainActivity.onCreate:
 setContent {
-    withDI(di) {
-        AppTheme {
-            App(onExitRequested = { finish() })
+    val isDarkTheme = systemBarThemeStack.isDark
+    LaunchedEffect(isDarkTheme) { applySystemBarStyle() }
+
+    CompositionLocalProvider(LocalSystemBarThemeStack provides systemBarThemeStack) {
+        withDI(di) {
+            AppTheme {
+                App(onExitRequested = { finish() })
+            }
         }
     }
 }
