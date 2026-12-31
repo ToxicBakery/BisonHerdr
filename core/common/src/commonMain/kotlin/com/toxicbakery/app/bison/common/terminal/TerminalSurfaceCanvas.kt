@@ -87,7 +87,6 @@ import com.toxicbakery.app.bison.common.platform.KeepFocusOnMousePress
 import com.toxicbakery.app.bison.common.platform.TerminalInputMethod
 import com.toxicbakery.app.bison.common.theme.BisonThemePalette
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
-import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.CursorShape
 import com.toxicbakery.app.bison.protocol.FrameData
@@ -113,7 +112,7 @@ import kotlin.math.roundToInt
  * - TrueColor (`0x02_RR_GG_BB`), 256-color (`0x01_00_00_XX`), and 16-ANSI color resolution
  * - Bold, italic, dim, reverse, underline, curly underline, strikethrough, and predictive echo
  * - Block, Underline, and Bar cursors
- * - Crisp `2.dp` accent border on the focused pane and per-pane scrollbars
+ * - Per-pane scrollbars
  * - Interactive `24.dp` BSP split handles (`PaneSurfaceFrame.splits`) with magnetic snapping
  *   (25% / 33% / 50% / 67% / 75%), live preview line, and double-tap 50% equalize
  * - Touch gestures: tap to focus, double-tap to toggle single-pane zoom, two-finger pinch font size,
@@ -593,7 +592,7 @@ fun TerminalSurfaceCanvas(
                     }
 
                     surfaceFrame.panes.forEach { pane ->
-                        drawPaneChrome(
+                        drawPaneScrollbar(
                             pane = pane,
                             cellWidth = gridCellWidth,
                             cellHeight = gridCellHeight,
@@ -906,7 +905,7 @@ private class AsciiGlyphCache(
 
 /**
  * Runs [block] with the origin at the top left corner of the cell (0, 0) of the grid. The clip is the visible part
- * of the grid, so a cell or a pane border that is out of view does not show in the margin.
+ * of the grid, so a cell or a scrollbar that is out of view does not show in the margin.
  */
 private inline fun DrawScope.drawInGrid(gridFit: TerminalGridFit, block: DrawScope.() -> Unit) {
     clipRect(
@@ -1234,58 +1233,37 @@ private fun DrawScope.drawCurlyUnderline(
 }
 
 /**
- * Draws the border and the scrollbar of [pane]. [scale] is the scale of the grid. The border and the scrollbar
- * become thinner with the cells, so they cover the same part of a cell at each scale.
+ * Draws the scrollbar of [pane]. [scale] is the scale of the grid. The scrollbar becomes thinner with the cells,
+ * so it covers the same part of a cell at each scale.
  */
-private fun DrawScope.drawPaneChrome(
+private fun DrawScope.drawPaneScrollbar(
     pane: PaneSurfacePane,
     cellWidth: Float,
     cellHeight: Float,
     scale: Float,
     palette: BisonThemePalette,
 ) {
+    val maxScrollback = pane.scroll.maxScrollback.toInt()
+    val offsetFromBottom = pane.scroll.offsetFromBottom.toInt()
+    if (maxScrollback <= 0 && offsetFromBottom <= 0) return
+
     val left = pane.rect.x.toInt() * cellWidth
     val top = pane.rect.y.toInt() * cellHeight
     val width = pane.rect.width.toInt() * cellWidth
     val height = pane.rect.height.toInt() * cellHeight
-
-    val borderColor = when {
-        pane.agentStatus == AgentStatus.Blocked -> palette.red
-        pane.focused -> palette.accent
-        else -> palette.text.copy(alpha = 0.18f)
-    }
-    val fullStrokeWidth = if (pane.focused || pane.agentStatus == AgentStatus.Blocked) {
-        2.dp.toPx()
-    } else {
-        1.dp.toPx()
-    }
-    val strokeWidth = max(1f, fullStrokeWidth * scale)
-
-    drawRect(
-        color = borderColor,
-        topLeft = Offset(left + strokeWidth / 2f, top + strokeWidth / 2f),
-        size = Size(max(0f, width - strokeWidth), max(0f, height - strokeWidth)),
-        style = Stroke(width = strokeWidth),
+    val viewportRows = max(1, pane.scroll.viewportRows.toInt().takeIf { it > 0 } ?: pane.rect.height.toInt())
+    val totalRows = max(viewportRows + 1, maxScrollback + viewportRows)
+    val thumbFraction = (viewportRows.toFloat() / totalRows.toFloat()).coerceIn(0.1f, 0.9f)
+    val thumbHeight = height * thumbFraction
+    val scrollFraction = (offsetFromBottom.toFloat() / max(1, maxScrollback).toFloat()).coerceIn(0f, 1f)
+    val thumbTop = top + (height - thumbHeight) * (1f - scrollFraction)
+    val barWidth = max(1f, 3.dp.toPx() * scale)
+    drawRoundRect(
+        color = palette.accent.copy(alpha = 0.65f),
+        topLeft = Offset(left + width - barWidth - 2.dp.toPx() * scale, thumbTop),
+        size = Size(barWidth, thumbHeight),
+        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f),
     )
-
-    // Per-pane scrollbar when scrollback exists
-    val maxScrollback = pane.scroll.maxScrollback.toInt()
-    val offsetFromBottom = pane.scroll.offsetFromBottom.toInt()
-    if (maxScrollback > 0 || offsetFromBottom > 0) {
-        val viewportRows = max(1, pane.scroll.viewportRows.toInt().takeIf { it > 0 } ?: pane.rect.height.toInt())
-        val totalRows = max(viewportRows + 1, maxScrollback + viewportRows)
-        val thumbFraction = (viewportRows.toFloat() / totalRows.toFloat()).coerceIn(0.1f, 0.9f)
-        val thumbHeight = height * thumbFraction
-        val scrollFraction = (offsetFromBottom.toFloat() / max(1, maxScrollback).toFloat()).coerceIn(0f, 1f)
-        val thumbTop = top + (height - thumbHeight) * (1f - scrollFraction)
-        val barWidth = max(1f, 3.dp.toPx() * scale)
-        drawRoundRect(
-            color = palette.accent.copy(alpha = 0.65f),
-            topLeft = Offset(left + width - barWidth - 2.dp.toPx() * scale, thumbTop),
-            size = Size(barWidth, thumbHeight),
-            cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f),
-        )
-    }
 }
 
 /**

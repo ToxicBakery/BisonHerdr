@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.common.screen.workspace
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -50,6 +52,10 @@ import org.kodein.di.compose.viewmodel.rememberViewModel
 
 /** The space between the composer card and the edges of the terminal area. */
 private val ComposerCardMargin = 8.dp
+
+internal const val TERMINAL_TOP_DIVIDER_TAG = "terminalTopDivider"
+internal const val TERMINAL_BOTTOM_DIVIDER_TAG = "terminalBottomDivider"
+internal const val TERMINAL_VIEWPORT_TAG = "terminalViewport"
 
 /**
  * Design 2 ("Zen Canvas") workspace terminal screen.
@@ -244,13 +250,9 @@ fun WorkspaceTerminalScreen(
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        // 2. Unobstructed Hardware-Accelerated Terminal Surface Canvas + Slide-Over Agent Drawer
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                        ) {
+                    TerminalViewportFrame(
+                        terminalContent = {
+                            // 2. Unobstructed Hardware-Accelerated Terminal Surface Canvas + Slide-Over Agent Drawer
                             TerminalSurfaceCanvas(
                                 surfaceFrame = rememberSelectionFrame(
                                     liveFrame = activeSurfaceFrame,
@@ -344,57 +346,60 @@ fun WorkspaceTerminalScreen(
                                     )
                                 }
                             }
-                        }
-
-                        // 3. Non-Overlapping Ergonomic Split-Thumb Bottom Controls & Prompt Composer Pill
-                        if (showBottomBar) {
-                            SplitThumbBottomBar(
-                                layout = layoutSpec.bar,
-                                isDense = layoutSpec.isBarDense,
-                                modifierKeyState = state.modifierKeyState,
-                                leftThumbKeys = appSettings.leftThumbKeys,
-                                focusedPaneAgent = focusedAgent,
-                                composerExpanded = state.isComposerExpanded,
-                                composerDraft = state.composerDraft,
-                                hudOpacity = hudOpacity,
-                                onSingleTapModifier = { modKey ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
-                                },
-                                onDoubleTapModifier = { modKey ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.DoubleTapModifier(modKey))
-                                },
-                                onQuickKeyPress = { keyLabel ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressQuickKey(keyLabel))
-                                },
-                                onArrowKeyPress = { arrowCode ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressArrowKey(arrowCode))
-                                },
-                                onEnterPress = {
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressEnterKey)
-                                },
-                                onApproveFocusedAgent = {
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFocusedAgent)
-                                },
-                                onRejectFocusedAgent = {
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
-                                },
-                                onComposerExpandedChange = { expanded ->
-                                    viewModel.onEvent(WorkspaceTerminalViewModel.Event.SetComposerExpanded(expanded))
-                                },
-                                modifier = Modifier
-                                    .onSizeChanged { bottomBarHeightPx = it.height }
-                                    // The inline composer covers the bar. Then a screen reader must not find
-                                    // the controls of the bar.
-                                    .then(
-                                        if (state.isComposerExpanded && isComposerInline) {
-                                            Modifier.clearAndSetSemantics { }
-                                        } else {
-                                            Modifier
-                                        }
-                                    ),
-                            )
-                        }
-                    }
+                        },
+                        bottomBar = {
+                            // 3. Non-Overlapping Ergonomic Split-Thumb Bottom Controls & Prompt Composer Pill
+                            if (showBottomBar) {
+                                SplitThumbBottomBar(
+                                    layout = layoutSpec.bar,
+                                    isDense = layoutSpec.isBarDense,
+                                    modifierKeyState = state.modifierKeyState,
+                                    leftThumbKeys = appSettings.leftThumbKeys,
+                                    focusedPaneAgent = focusedAgent,
+                                    composerExpanded = state.isComposerExpanded,
+                                    composerDraft = state.composerDraft,
+                                    hudOpacity = hudOpacity,
+                                    onSingleTapModifier = { modKey ->
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.SingleTapModifier(modKey))
+                                    },
+                                    onDoubleTapModifier = { modKey ->
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.DoubleTapModifier(modKey))
+                                    },
+                                    onQuickKeyPress = { keyLabel ->
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressQuickKey(keyLabel))
+                                    },
+                                    onArrowKeyPress = { arrowCode ->
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressArrowKey(arrowCode))
+                                    },
+                                    onEnterPress = {
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.PressEnterKey)
+                                    },
+                                    onApproveFocusedAgent = {
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.ApproveFocusedAgent)
+                                    },
+                                    onRejectFocusedAgent = {
+                                        viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
+                                    },
+                                    onComposerExpandedChange = { expanded ->
+                                        viewModel.onEvent(
+                                            WorkspaceTerminalViewModel.Event.SetComposerExpanded(expanded)
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .onSizeChanged { bottomBarHeightPx = it.height }
+                                        // The inline composer covers the bar. Then a screen reader must not find
+                                        // the controls of the bar.
+                                        .then(
+                                            if (state.isComposerExpanded && isComposerInline) {
+                                                Modifier.clearAndSetSemantics { }
+                                            } else {
+                                                Modifier
+                                            }
+                                        ),
+                                )
+                            }
+                        },
+                    )
 
                     // 4. The open prompt composer. It is an overlay, so the terminal keeps its size. The card sits
                     // above the bottom bar. The inline row covers the bottom bar and has at least its height.
@@ -507,5 +512,42 @@ fun WorkspaceTerminalScreen(
                 },
             )
         }
+    }
+}
+
+/**
+ * Places horizontal divider lines above and below the terminal area, with the bottom bar below the bottom divider.
+ * The terminal area uses the weight, so the dividers stay outside it and do not clip terminal text.
+ */
+@Composable
+internal fun TerminalViewportFrame(
+    terminalContent: @Composable BoxScope.() -> Unit,
+    bottomBar: @Composable () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalBisonPalette.current
+    val dividerColor = palette.text.copy(alpha = 0.14f)
+    Column(modifier = modifier.fillMaxSize()) {
+        HorizontalDivider(
+            color = dividerColor,
+            thickness = 1.dp,
+            modifier = Modifier.testTag(TERMINAL_TOP_DIVIDER_TAG),
+        )
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .testTag(TERMINAL_VIEWPORT_TAG),
+            content = terminalContent,
+        )
+
+        HorizontalDivider(
+            color = dividerColor,
+            thickness = 1.dp,
+            modifier = Modifier.testTag(TERMINAL_BOTTOM_DIVIDER_TAG),
+        )
+
+        bottomBar()
     }
 }

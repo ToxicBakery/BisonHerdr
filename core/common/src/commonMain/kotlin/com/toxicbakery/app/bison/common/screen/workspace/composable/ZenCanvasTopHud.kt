@@ -215,8 +215,6 @@ fun ZenCanvasTopHud(
                 onFocusPane = onFocusPane,
             )
         }
-
-        HorizontalDivider(color = palette.text.copy(alpha = 0.14f), thickness = 1.dp)
     }
 }
 
