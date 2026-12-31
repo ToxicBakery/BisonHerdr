@@ -425,7 +425,6 @@ fun WorkspaceTerminalScreen(
                             onRejectFocusedAgent = {
                                 viewModel.onEvent(WorkspaceTerminalViewModel.Event.RejectFocusedAgent)
                             },
-                            takesFocus = hasHardwareKeyboard,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .then(

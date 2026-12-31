@@ -62,5 +62,10 @@ kotlin {
                 implementation(libs.kotlinx.serialization.json)
             }
         }
+        jvmTest {
+            dependencies {
+                implementation(libs.compose.ui.test)
+            }
+        }
     }
 }
