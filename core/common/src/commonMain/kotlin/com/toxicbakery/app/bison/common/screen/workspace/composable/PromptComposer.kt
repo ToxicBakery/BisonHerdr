@@ -43,6 +43,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -117,7 +118,6 @@ fun PromptComposer(
     onClose: () -> Unit,
     onApproveFocusedAgent: () -> Unit,
     onRejectFocusedAgent: () -> Unit,
-    takesFocus: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
@@ -191,7 +191,6 @@ fun PromptComposer(
                     value = draft,
                     onValueChange = onDraftChange,
                     isDense = isInline,
-                    takesFocus = takesFocus,
                     modifier = Modifier.weight(1f),
                 )
                 if (isInline) {
@@ -363,20 +362,21 @@ private fun TargetChip(
  * The view model holds the text ([value]). The text field has its own state, and this function keeps the two the
  * same: each change of the field goes to [onValueChange], and a change that the view model makes goes to the field.
  *
- * With [takesFocus], the field gets the focus when it opens.
+ * When the composer opens, the field gets the focus and opens the software keyboard.
  */
 @Composable
 private fun ComposerTextField(
     value: String,
     onValueChange: (String) -> Unit,
     isDense: Boolean,
-    takesFocus: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(takesFocus) {
-        if (takesFocus) focusRequester.requestFocus()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) {
+        val _ = runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
     }
     val fieldState = rememberTextFieldState(initialText = value)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
