@@ -15,6 +15,7 @@ import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.toxicbakery.app.bison.R
 import com.toxicbakery.app.bison.activity.MainActivity
 import com.toxicbakery.app.bison.activity.StartedActivityCounter
 import com.toxicbakery.app.bison.debug.DebugServer
@@ -484,7 +485,7 @@ class BisonSessionService : Service(), DIAware {
         val text = getString(Res.string.agent_alert_action_failed_text, machineLabel(work.machineId), cause)
         log.w { "The agent alert action ${work.action::class.simpleName} for $paneId failed: $cause" }
         val builder = NotificationCompat.Builder(this, CHANNEL_AGENT_ALERTS_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setSmallIcon(R.drawable.ic_stat_bison)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -579,7 +580,7 @@ class BisonSessionService : Service(), DIAware {
     ): Notification {
         val contentPendingIntent = launchAppPendingIntent()
         val builder = NotificationCompat.Builder(this, CHANNEL_SESSION_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_stat_bison)
             .setContentTitle("BisonHerdr: $connectedCount machines ($transportSummary)")
             .setContentText("$activeAgentCount coding agents active")
             .setContentIntent(contentPendingIntent)
@@ -680,7 +681,7 @@ class BisonSessionService : Service(), DIAware {
         ).addRemoteInput(remoteInput).build()
 
         val builder = NotificationCompat.Builder(this, CHANNEL_AGENT_ALERTS_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(R.drawable.ic_stat_bison)
             .setContentTitle(title)
             .setContentText(notification.body.ifBlank { "$machineLabel · $paneId" })
             .setContentIntent(launchAppPendingIntent())
