@@ -26,7 +26,7 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -47,7 +47,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -66,19 +65,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -89,14 +85,12 @@ import com.toxicbakery.app.bison.common.theme.BisonThemePalette
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.CursorShape
-import com.toxicbakery.app.bison.protocol.FrameData
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.PaneSurfacePane
 import com.toxicbakery.app.bison.protocol.PaneSurfaceSplit
 import com.toxicbakery.app.bison.protocol.PaneSurfaceSplitDirection
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -311,57 +305,10 @@ fun TerminalSurfaceCanvas(
 
         // The glyphs and the cells have the same scale, so the glyphs keep their shape.
         val renderFontSizeSp = liveFontSizeSp * gridFit.scale
-        val renderTextStyle = remember(renderFontSizeSp) {
-            TextStyle(
-                fontFamily = FontFamily.Monospace,
-                fontSize = renderFontSizeSp.sp,
-                color = Color.Unspecified,
-                lineHeight = renderFontSizeSp.sp,
-                textDecoration = TextDecoration.None,
-            )
+        val cellRenderer = rememberTerminalCellRenderer(textMeasurer = textMeasurer)
+        DisposableEffect(cellRenderer) {
+            onDispose { cellRenderer.dispose() }
         }
-        val normalStyle = remember(renderTextStyle) {
-            renderTextStyle.copy(
-                color = Color.Unspecified,
-                fontWeight = FontWeight.Normal,
-                fontStyle = FontStyle.Normal,
-                textDecoration = TextDecoration.None,
-            )
-        }
-        val boldStyle = remember(renderTextStyle) {
-            renderTextStyle.copy(
-                color = Color.Unspecified,
-                fontWeight = FontWeight.Bold,
-                fontStyle = FontStyle.Normal,
-                textDecoration = TextDecoration.None,
-            )
-        }
-        val italicStyle = remember(renderTextStyle) {
-            renderTextStyle.copy(
-                color = Color.Unspecified,
-                fontWeight = FontWeight.Normal,
-                fontStyle = FontStyle.Italic,
-                textDecoration = TextDecoration.None,
-            )
-        }
-        val boldItalicStyle = remember(renderTextStyle) {
-            renderTextStyle.copy(
-                color = Color.Unspecified,
-                fontWeight = FontWeight.Bold,
-                fontStyle = FontStyle.Italic,
-                textDecoration = TextDecoration.None,
-            )
-        }
-        val asciiGlyphCache = remember(normalStyle, boldStyle, italicStyle, boldItalicStyle, textMeasurer, density) {
-            AsciiGlyphCache.build(
-                textMeasurer = textMeasurer,
-                normalStyle = normalStyle,
-                boldStyle = boldStyle,
-                italicStyle = italicStyle,
-                boldItalicStyle = boldItalicStyle,
-            )
-        }
-        val scratchPath = remember { Path() }
 
         val currentSurfaceFrame by rememberUpdatedState(surfaceFrame)
         val currentGridFit by rememberUpdatedState(gridFit)
@@ -568,16 +515,11 @@ fun TerminalSurfaceCanvas(
             // An empty fit has no cell in view: the canvas has no size, or it is smaller than one cell.
             if (surfaceFrame != null && !gridFit.isEmpty) {
                 drawInGrid(gridFit) {
-                    drawFrameCells(
+                    cellRenderer.drawFrameCells(
+                        drawScope = this,
                         frame = surfaceFrame.frame,
                         gridFit = gridFit,
-                        normalStyle = normalStyle,
-                        boldStyle = boldStyle,
-                        italicStyle = italicStyle,
-                        boldItalicStyle = boldItalicStyle,
-                        asciiGlyphCache = asciiGlyphCache,
-                        scratchPath = scratchPath,
-                        textMeasurer = textMeasurer,
+                        renderFontSizeSp = renderFontSizeSp,
                         palette = palette,
                         predictiveEchoUnderlines = predictiveEchoUnderlines,
                     )
@@ -852,57 +794,6 @@ fun TerminalSurfaceCanvas(
     }
 }
 
-@Immutable
-private class AsciiGlyphCache(
-    private val normal: Array<TextLayoutResult>,
-    private val bold: Array<TextLayoutResult>,
-    private val italic: Array<TextLayoutResult>,
-    private val boldItalic: Array<TextLayoutResult>,
-) {
-    fun lookup(
-        code: Int,
-        isBold: Boolean,
-        isItalic: Boolean,
-    ): TextLayoutResult? {
-        if (code !in FIRST_ASCII..LAST_ASCII) return null
-        val index = code - FIRST_ASCII
-        return when {
-            isBold && isItalic -> boldItalic[index]
-            isBold -> bold[index]
-            isItalic -> italic[index]
-            else -> normal[index]
-        }
-    }
-
-    companion object {
-        private const val FIRST_ASCII = 0x21
-        private const val LAST_ASCII = 0x7E
-        private const val COUNT = LAST_ASCII - FIRST_ASCII + 1
-        private val ASCII_STRINGS = Array(COUNT) { (FIRST_ASCII + it).toChar().toString() }
-
-        fun build(
-            textMeasurer: TextMeasurer,
-            normalStyle: TextStyle,
-            boldStyle: TextStyle,
-            italicStyle: TextStyle,
-            boldItalicStyle: TextStyle,
-        ): AsciiGlyphCache = AsciiGlyphCache(
-            normal = Array(COUNT) { i ->
-                textMeasurer.measure(text = ASCII_STRINGS[i], style = normalStyle, softWrap = false, maxLines = 1)
-            },
-            bold = Array(COUNT) { i ->
-                textMeasurer.measure(text = ASCII_STRINGS[i], style = boldStyle, softWrap = false, maxLines = 1)
-            },
-            italic = Array(COUNT) { i ->
-                textMeasurer.measure(text = ASCII_STRINGS[i], style = italicStyle, softWrap = false, maxLines = 1)
-            },
-            boldItalic = Array(COUNT) { i ->
-                textMeasurer.measure(text = ASCII_STRINGS[i], style = boldItalicStyle, softWrap = false, maxLines = 1)
-            },
-        )
-    }
-}
-
 /**
  * Runs [block] with the origin at the top left corner of the cell (0, 0) of the grid. The clip is the visible part
  * of the grid, so a cell or a scrollbar that is out of view does not show in the margin.
@@ -916,320 +807,6 @@ private inline fun DrawScope.drawInGrid(gridFit: TerminalGridFit, block: DrawSco
     ) {
         translate(left = gridFit.originXPx, top = gridFit.originYPx, block = block)
     }
-}
-
-/** Draws the cells of [frame] that [gridFit] has in view. The origin is the top left corner of the cell (0, 0). */
-private fun DrawScope.drawFrameCells(
-    frame: FrameData,
-    gridFit: TerminalGridFit,
-    normalStyle: TextStyle,
-    boldStyle: TextStyle,
-    italicStyle: TextStyle,
-    boldItalicStyle: TextStyle,
-    asciiGlyphCache: AsciiGlyphCache,
-    scratchPath: Path,
-    textMeasurer: TextMeasurer,
-    palette: BisonThemePalette,
-    predictiveEchoUnderlines: Boolean,
-) {
-    val cellWidth = gridFit.cellWidthPx
-    val cellHeight = gridFit.cellHeightPx
-    val firstCol = gridFit.firstVisibleCol
-    val firstRow = gridFit.firstVisibleRow
-    val endCol = min(frame.width.toInt(), firstCol + gridFit.visibleCols)
-    val endRow = min(frame.height.toInt(), firstRow + gridFit.visibleRows)
-    if (endCol <= firstCol || endRow <= firstRow || frame.cells.isEmpty()) return
-
-    // Pass 1: Draw contiguous cell backgrounds and line decorations per row
-    for (row in firstRow until endRow) {
-        val yPx = row * cellHeight
-        var col = firstCol
-        while (col < endCol) {
-            val cell = frame.cellAt(col, row)
-            if (cell == null || cell.skip) {
-                col++
-                continue
-            }
-
-            val rawFg = TerminalColorResolver.resolveForeground(cell.fg, palette, isDim = cell.isDim)
-            val rawBg = TerminalColorResolver.resolveBackground(cell.bg, palette)
-            val fgColor = if (cell.isReverse) rawBg else rawFg
-            val bgColor = if (cell.isReverse) rawFg else rawBg
-
-            var runEnd = col + 1
-            while (runEnd < endCol) {
-                val next = frame.cellAt(runEnd, row) ?: break
-                if (next.skip) break
-                if (next.fg != cell.fg || next.bg != cell.bg || next.modifier != cell.modifier) break
-                runEnd++
-            }
-
-            val runCols = runEnd - col
-            val xPx = col * cellWidth
-            val runWidthPx = runCols * cellWidth
-
-            if (bgColor != palette.terminalBg) {
-                drawRect(
-                    color = bgColor,
-                    topLeft = Offset(xPx, yPx),
-                    size = Size(runWidthPx + 0.5f, cellHeight + 0.5f),
-                )
-            }
-
-            if (cell.isUnderline || (predictiveEchoUnderlines && cell.isPredictedEcho)) {
-                val stroke = max(1f, cellHeight * 0.07f)
-                val lineY = yPx + cellHeight - stroke
-                drawLine(
-                    color = fgColor,
-                    start = Offset(xPx, lineY),
-                    end = Offset(xPx + runWidthPx, lineY),
-                    strokeWidth = stroke,
-                )
-            }
-
-            if (cell.isStrikethrough) {
-                val stroke = max(1f, cellHeight * 0.07f)
-                val lineY = yPx + cellHeight * 0.52f
-                drawLine(
-                    color = fgColor,
-                    start = Offset(xPx, lineY),
-                    end = Offset(xPx + runWidthPx, lineY),
-                    strokeWidth = stroke,
-                )
-            }
-
-            if (cell.isCurlyUnderline) {
-                drawCurlyUnderline(
-                    startX = xPx,
-                    endX = xPx + runWidthPx,
-                    baselineY = yPx + cellHeight - 2.dp.toPx(),
-                    color = palette.red,
-                    scratchPath = scratchPath,
-                )
-            }
-
-            col = runEnd
-        }
-    }
-
-    // Pass 2: Draw each non-blank cell strictly at its exact (col * cellWidth, row * cellHeight) slot
-    // so variable-width fallback glyphs or font rounding can never accumulate drift or overlap across columns.
-    for (row in firstRow until endRow) {
-        val yPx = row * cellHeight
-        for (col in firstCol until endCol) {
-            val cell = frame.cellAt(col, row) ?: continue
-            if (cell.skip) continue
-            val symbol = cell.symbol
-            if (symbol.isEmpty() || symbol == " ") continue
-
-            val rawFg = TerminalColorResolver.resolveForeground(cell.fg, palette, isDim = cell.isDim)
-            val rawBg = TerminalColorResolver.resolveBackground(cell.bg, palette)
-            val fgColor = if (cell.isReverse) rawBg else rawFg
-            val xPx = col * cellWidth
-
-            val firstCode = symbol[0].code
-            if (symbol.length == 1 && firstCode in 0x2500..0x259F) {
-                if (drawBoxOrBlockElement(
-                        code = firstCode,
-                        cellX = xPx,
-                        cellY = yPx,
-                        cellWidth = cellWidth,
-                        cellHeight = cellHeight,
-                        color = fgColor,
-                        isBold = cell.isBold,
-                    )
-                ) {
-                    continue
-                }
-            }
-
-            val layoutResult = if (symbol.length == 1) {
-                asciiGlyphCache.lookup(
-                    code = firstCode,
-                    isBold = cell.isBold,
-                    isItalic = cell.isItalic,
-                )
-            } else {
-                null
-            } ?: run {
-                val glyphStyle = when {
-                    cell.isBold && cell.isItalic -> boldItalicStyle
-                    cell.isBold -> boldStyle
-                    cell.isItalic -> italicStyle
-                    else -> normalStyle
-                }
-                textMeasurer.measure(
-                    text = symbol,
-                    style = glyphStyle,
-                    softWrap = false,
-                    maxLines = 1,
-                )
-            }
-            val offsetX = xPx + max(0f, (cellWidth - layoutResult.size.width) * 0.5f)
-            val offsetY = yPx + (cellHeight - layoutResult.size.height) * 0.5f
-            drawText(
-                textLayoutResult = layoutResult,
-                color = fgColor,
-                topLeft = Offset(offsetX, offsetY),
-            )
-        }
-    }
-}
-
-private fun isHeavyBoxChar(code: Int): Boolean = when (code) {
-    0x2501, 0x2503, 0x250F, 0x2513, 0x2517, 0x251B, 0x2523, 0x252B, 0x2533, 0x253B, 0x254B -> true
-    else -> false
-}
-
-private fun DrawScope.drawBoxOrBlockElement(
-    code: Int,
-    cellX: Float,
-    cellY: Float,
-    cellWidth: Float,
-    cellHeight: Float,
-    color: Color,
-    isBold: Boolean,
-): Boolean {
-    val midX = cellX + cellWidth * 0.5f
-    val midY = cellY + cellHeight * 0.5f
-    val rightX = cellX + cellWidth + 0.5f
-    val bottomY = cellY + cellHeight + 0.5f
-    val stroke = if (isBold || isHeavyBoxChar(code)) {
-        max(1.8f, cellHeight * 0.12f)
-    } else {
-        max(1.1f, cellHeight * 0.07f)
-    }
-
-    fun hLine(x1: Float, x2: Float) {
-        drawLine(color = color, start = Offset(x1, midY), end = Offset(x2, midY), strokeWidth = stroke)
-    }
-    fun vLine(y1: Float, y2: Float) {
-        drawLine(color = color, start = Offset(midX, y1), end = Offset(midX, y2), strokeWidth = stroke)
-    }
-
-    return when (code) {
-        // Horizontal lines
-        0x2500, 0x2501, in 0x2504..0x2509, 0x254C, 0x254D, 0x2550, 0x2574, 0x2576, 0x2578, 0x257A, 0x257C, 0x257E -> {
-            hLine(cellX, rightX)
-            true
-        }
-        // Vertical lines
-        0x2502, 0x2503, 0x2506, 0x2507, 0x250A, 0x250B, 0x254E, 0x254F, 0x2551, 0x2575, 0x2577, 0x2579, 0x257B, 0x257D, 0x257F -> {
-            vLine(cellY, bottomY)
-            true
-        }
-        // Top-left corners (┌ ┏ ╔ ╭)
-        in 0x250C..0x250F, in 0x2552..0x2554, 0x256D -> {
-            hLine(midX, rightX)
-            vLine(midY, bottomY)
-            true
-        }
-        // Top-right corners (┐ ┓ ╗ ╮)
-        in 0x2510..0x2513, in 0x2555..0x2557, 0x256E -> {
-            hLine(cellX, midX)
-            vLine(midY, bottomY)
-            true
-        }
-        // Bottom-left corners (└ ┗ ╚ ╰)
-        in 0x2514..0x2517, in 0x2558..0x255A, 0x2570 -> {
-            vLine(cellY, midY)
-            hLine(midX, rightX)
-            true
-        }
-        // Bottom-right corners (┘ ┛ ╝ ╯)
-        in 0x2518..0x251B, in 0x255B..0x255D, 0x256F -> {
-            vLine(cellY, midY)
-            hLine(cellX, midX)
-            true
-        }
-        // Left tees (├ ┣ ╠)
-        in 0x251C..0x2523, in 0x255E..0x2560 -> {
-            vLine(cellY, bottomY)
-            hLine(midX, rightX)
-            true
-        }
-        // Right tees (┤ ┫ ╣)
-        in 0x2524..0x252B, in 0x2561..0x2563 -> {
-            vLine(cellY, bottomY)
-            hLine(cellX, midX)
-            true
-        }
-        // Top tees (┬ ┳ ╦)
-        in 0x252C..0x2533, in 0x2564..0x2566 -> {
-            hLine(cellX, rightX)
-            vLine(midY, bottomY)
-            true
-        }
-        // Bottom tees (┴ ┻ ╩)
-        in 0x2534..0x253B, in 0x2567..0x2569 -> {
-            hLine(cellX, rightX)
-            vLine(cellY, midY)
-            true
-        }
-        // Crosses (┼ ╋ ╬)
-        in 0x253C..0x254B, in 0x256A..0x256C -> {
-            hLine(cellX, rightX)
-            vLine(cellY, bottomY)
-            true
-        }
-        // Block elements
-        0x2580 -> {
-            drawRect(color = color, topLeft = Offset(cellX, cellY), size = Size(cellWidth + 0.5f, cellHeight * 0.5f))
-            true
-        }
-        in 0x2581..0x2588 -> {
-            val frac = (code - 0x2580).toFloat() / 8f
-            val h = cellHeight * frac
-            drawRect(color = color, topLeft = Offset(cellX, cellY + cellHeight - h), size = Size(cellWidth + 0.5f, h + 0.5f))
-            true
-        }
-        in 0x2589..0x258F -> {
-            val frac = (0x2590 - code).toFloat() / 8f
-            drawRect(color = color, topLeft = Offset(cellX, cellY), size = Size(cellWidth * frac + 0.5f, cellHeight + 0.5f))
-            true
-        }
-        0x2590 -> {
-            drawRect(color = color, topLeft = Offset(midX, cellY), size = Size(cellWidth * 0.5f + 0.5f, cellHeight + 0.5f))
-            true
-        }
-        0x2591 -> {
-            drawRect(color = color.copy(alpha = 0.25f), topLeft = Offset(cellX, cellY), size = Size(cellWidth + 0.5f, cellHeight + 0.5f))
-            true
-        }
-        0x2592 -> {
-            drawRect(color = color.copy(alpha = 0.50f), topLeft = Offset(cellX, cellY), size = Size(cellWidth + 0.5f, cellHeight + 0.5f))
-            true
-        }
-        0x2593 -> {
-            drawRect(color = color.copy(alpha = 0.75f), topLeft = Offset(cellX, cellY), size = Size(cellWidth + 0.5f, cellHeight + 0.5f))
-            true
-        }
-        else -> false
-    }
-}
-
-private fun DrawScope.drawCurlyUnderline(
-    startX: Float,
-    endX: Float,
-    baselineY: Float,
-    color: Color,
-    scratchPath: Path,
-) {
-    val waveLength = 6.dp.toPx().coerceAtLeast(4f)
-    val amplitude = 1.5.dp.toPx()
-    scratchPath.rewind()
-    scratchPath.moveTo(startX, baselineY)
-    var x = startX
-    var up = true
-    while (x < endX) {
-        val nextX = min(x + waveLength / 2f, endX)
-        val midX = (x + nextX) / 2f
-        val controlY = if (up) baselineY - amplitude else baselineY + amplitude
-        scratchPath.quadraticTo(midX, controlY, nextX, baselineY)
-        x = nextX
-        up = !up
-    }
-    drawPath(path = scratchPath, color = color, style = Stroke(width = 1.2.dp.toPx()))
 }
 
 /**
