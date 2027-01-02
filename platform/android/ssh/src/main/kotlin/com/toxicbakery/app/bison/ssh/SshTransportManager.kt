@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.ssh
 
+import android.net.Network
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.FeatureFlags
@@ -95,8 +96,10 @@ class SshTransportManager(
     private val connectLocks = ConcurrentHashMap<String, Mutex>()
     private val presentationEpochCounter = AtomicLong(1L)
 
-    /** The time of the last network check of each machine. See [onNetworkAvailable]. */
-    private val lastNetworkChecks = ConcurrentHashMap<String, TimeMark>()
+    /** The time and network key of the last network check of each machine. See [onNetworkAvailable]. */
+    private data class NetworkCheckMark(val mark: TimeMark, val networkKey: String?)
+
+    private val lastNetworkChecks = ConcurrentHashMap<String, NetworkCheckMark>()
 
     /** Lets one prompt flush at a time run for each machine, so that the prompts go out in order. */
     private val flushLocks = ConcurrentHashMap<String, Mutex>()
@@ -105,7 +108,17 @@ class SshTransportManager(
     private val reconnectEvents = object : SessionEvents {
         override fun onReconnecting(machineId: String, cause: Throwable?) {
             if (!sshStateManager.isMachineConnected(machineId)) return
-            sshStateManager.setRoamingStatus(machineId, RoamingStatus.RoamingReconnect)
+            if (moshUdpEngine.hasMoshMachine(machineId)) {
+                moshUdpEngine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
+                if (!moshUdpEngine.isSessionActive(machineId)) {
+                    sshStateManager.setRoamingStatus(
+                        machineId,
+                        if (isLeaseOn(machineId)) RoamingStatus.RoamingReconnect else RoamingStatus.SurfaceParked,
+                    )
+                }
+            } else {
+                sshStateManager.setRoamingStatus(machineId, RoamingStatus.RoamingReconnect)
+            }
             val reason = cause?.let { ": ${detailOf(it)}" }.orEmpty()
             sshDebugLog.record(
                 machineId = machineId,
@@ -433,6 +446,7 @@ class SshTransportManager(
      *   `endpoint.presentation.ready.v1` in this version.
      */
     private suspend fun applySurfaceLease(machineId: String, active: Boolean) {
+        val wasParked = moshUdpEngine.isParked(machineId)
         surfaceLeaseActive[machineId] = active
         moshUdpEngine.setSuspended(machineId, suspended = !active)
         val leaseRequest = HerdrRpcBuilder.clientShellSurfaceSet(active = active)
@@ -470,6 +484,26 @@ class SshTransportManager(
                 )
             }
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.Healthy)
+            if (wasParked && moshUdpEngine.hasMoshMachine(machineId)) {
+                verifyMoshControlLaneOnForeground(machineId)
+            }
+        }
+    }
+
+    /**
+     * Runs the foreground liveness check once for a Mosh machine returning from background park (decision 6).
+     * When the lane is live, notifies [moshUdpEngine] so long-background fresh starts and D4 checks proceed.
+     */
+    private suspend fun verifyMoshControlLaneOnForeground(machineId: String) {
+        when (val liveness = backend.checkLiveness(machineId, LIVENESS_TIMEOUT)) {
+            LivenessResult.Live -> {
+                moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
+            }
+
+            is LivenessResult.Dead -> {
+                moshUdpEngine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
+                backend.reconnectNow(machineId, liveness.sessionId)
+            }
         }
     }
 
@@ -605,7 +639,12 @@ class SshTransportManager(
     ): Boolean {
         val roaming = sshStateManager.roamingState.value[machineId]
         val connected = sshStateManager.isMachineConnected(machineId)
-        if (!connected || roaming == RoamingStatus.RoamingReconnect) {
+        val moshState = sshStateManager.moshMachineStates.value[machineId]
+        val needsOfflineControlLane = moshState != null &&
+            !agentName.isNullOrBlank() &&
+            !moshUdpEngine.isPaneSessionActive(machineId, paneId) &&
+            moshState.controlLane != MoshControlLaneState.Open
+        if (!connected || roaming == RoamingStatus.RoamingReconnect || needsOfflineControlLane) {
             sshStateManager.enqueuePrompt(
                 machineId = machineId,
                 paneId = paneId,
@@ -693,7 +732,11 @@ class SshTransportManager(
      * - When the check passes, it restores the status and sends the queued prompts in [promptScope]. A command can
      *   wait for a long time on a slow session, and the next network event must not wait for it.
      */
-    suspend fun onNetworkAvailable(machineId: String? = null) {
+    suspend fun onNetworkAvailable(
+        machineId: String? = null,
+        networkBinding: NetworkBinding? = null,
+    ) {
+        moshUdpEngine.updateNetworkBinding(networkBinding)
         val targets = if (machineId != null) {
             setOf(machineId)
         } else {
@@ -702,20 +745,39 @@ class SshTransportManager(
 
         coroutineScope {
             for (id in targets) {
-                if (takeNetworkCheck(id)) launch { checkAfterNetworkChange(id) }
+                if (takeNetworkCheck(id, networkBinding?.networkKey)) {
+                    launch { checkAfterNetworkChange(id, networkBinding) }
+                }
             }
         }
     }
 
+    /** Overload for Android `ConnectivityManager.NetworkCallback` events carrying a [Network] handle. */
+    suspend fun onNetworkAvailable(network: Network) {
+        onNetworkAvailable(machineId = null, networkBinding = NetworkBinding.fromAndroidNetwork(network))
+    }
+
     /** Does the steps of [onNetworkAvailable] for [machineId]. */
-    private suspend fun checkAfterNetworkChange(machineId: String) {
+    private suspend fun checkAfterNetworkChange(machineId: String, networkBinding: NetworkBinding?) {
         val currentBackbone = sshStateManager.activeTransportBackbone.value[machineId]
-        if (currentBackbone is ActiveBackbone.MoshUdp) {
-            val roamedCount = moshUdpEngine.notifyNetworkRoamed(machineId)
-            sshStateManager.setBackbone(
-                machineId = machineId,
-                backbone = currentBackbone.copy(roamedCount = roamedCount),
-            )
+        val isMoshMachine = currentBackbone is ActiveBackbone.MoshUdp || moshUdpEngine.hasMoshMachine(machineId)
+        if (isMoshMachine) {
+            val roamedCount = moshUdpEngine.onNetworkChanged(machineId, networkBinding)
+            if (currentBackbone is ActiveBackbone.MoshUdp) {
+                sshStateManager.setBackbone(
+                    machineId = machineId,
+                    backbone = currentBackbone.copy(roamedCount = roamedCount),
+                )
+            }
+            // Decision 6: in the background, do not run the SSH liveness check or call reconnectNow for a Mosh machine.
+            if (!isLeaseOn(machineId)) {
+                sshDebugLog.record(
+                    machineId = machineId,
+                    tag = "Roaming",
+                    message = "Mosh machine is parked in the background; skipped SSH liveness check.",
+                )
+                return
+            }
         }
         when (val liveness = backend.checkLiveness(machineId, LIVENESS_TIMEOUT)) {
             LivenessResult.Live -> {
@@ -724,6 +786,9 @@ class SshTransportManager(
                     tag = "Roaming",
                     message = "The session works on the new network",
                 )
+                if (isMoshMachine) {
+                    moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
+                }
                 if (sshStateManager.roamingState.value[machineId] == RoamingStatus.RoamingReconnect) {
                     sshStateManager.setRoamingStatus(machineId, statusAfterRoam(machineId))
                 }
@@ -737,7 +802,9 @@ class SshTransportManager(
                     message = "The session did not reply on the new network. The app connects again now.",
                     isError = true,
                 )
-                if (sshStateManager.isMachineConnected(machineId)) {
+                if (isMoshMachine) {
+                    moshUdpEngine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
+                } else if (sshStateManager.isMachineConnected(machineId)) {
                     sshStateManager.setRoamingStatus(machineId, RoamingStatus.RoamingReconnect)
                 }
                 backend.reconnectNow(machineId, liveness.sessionId)
@@ -746,16 +813,26 @@ class SshTransportManager(
     }
 
     /**
-     * Closes the sessions after the device lost its default network. `BisonSessionService` calls it from `onLost`.
+     * Closes the SSH sessions after the device lost its default network. `BisonSessionService` calls it from `onLost`.
      *
-     * For each connected machine, it sets [RoamingStatus.RoamingReconnect] and closes the sockets at once. Thus no
-     * attempt waits for a TCP timeout on the old network. The reconnect loop then makes no attempt until the next
-     * [onNetworkAvailable], which checks each machine at once.
+     * For a Mosh machine, the Mosh sessions stay open and their timers continue while the SSH sockets close.
+     * For an SSH endpoint machine, sets [RoamingStatus.RoamingReconnect] and closes the sockets at once.
      */
-    fun onNetworkLost() {
+    fun onNetworkLost(networkBinding: NetworkBinding? = null) {
+        moshUdpEngine.onNetworkLost(networkBinding)
         for (id in sshStateManager.connectedMachines.value) {
             lastNetworkChecks.remove(id)
-            sshStateManager.setRoamingStatus(id, RoamingStatus.RoamingReconnect)
+            if (moshUdpEngine.hasMoshMachine(id)) {
+                moshUdpEngine.onControlLaneOffline(id, MoshControlLaneState.Offline)
+                if (!moshUdpEngine.isSessionActive(id)) {
+                    sshStateManager.setRoamingStatus(
+                        id,
+                        if (isLeaseOn(id)) RoamingStatus.RoamingReconnect else RoamingStatus.SurfaceParked,
+                    )
+                }
+            } else {
+                sshStateManager.setRoamingStatus(id, RoamingStatus.RoamingReconnect)
+            }
             sshDebugLog.record(
                 machineId = id,
                 tag = "Roaming",
@@ -766,20 +843,27 @@ class SshTransportManager(
         }
     }
 
+    /** Overload for Android `ConnectivityManager.NetworkCallback.onLost` events carrying a [Network] handle. */
+    fun onNetworkLost(network: Network) {
+        onNetworkLost(networkBinding = NetworkBinding.fromAndroidNetwork(network))
+    }
+
     suspend fun triggerNetworkRoam(machineId: String? = null) {
         onNetworkAvailable(machineId)
     }
 
     /**
-     * Returns true and records the time when [machineId] had no network check in the last [NETWORK_CHECK_INTERVAL].
-     * Returns false when a check is too recent.
+     * Returns true and records the time when [machineId] had no network check in the last [NETWORK_CHECK_INTERVAL],
+     * or when [networkKey] changed to a different network handle. Returns false when a check is too recent on the
+     * same network.
      */
-    private fun takeNetworkCheck(machineId: String): Boolean {
+    private fun takeNetworkCheck(machineId: String, networkKey: String?): Boolean {
         var taken = false
         lastNetworkChecks.compute(machineId) { _, last ->
-            if (last == null || last.elapsedNow() >= NETWORK_CHECK_INTERVAL) {
+            val networkChanged = networkKey != null && last?.networkKey != null && last.networkKey != networkKey
+            if (last == null || networkChanged || last.mark.elapsedNow() >= NETWORK_CHECK_INTERVAL) {
                 taken = true
-                timeSource.markNow()
+                NetworkCheckMark(timeSource.markNow(), networkKey)
             } else {
                 last
             }
@@ -816,11 +900,18 @@ class SshTransportManager(
      */
     private suspend fun restoreAfterReconnect(machineId: String) {
         val machine = activeMachines[machineId] ?: return
+        val isMoshMachine = moshUdpEngine.hasMoshMachine(machineId)
         if (!isLeaseOn(machineId)) {
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.SurfaceParked)
+            if (isMoshMachine) {
+                moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
+            }
         } else {
             // This also sets RoamingStatus.Healthy, so that the queued prompts do not go back into the queue.
             setSurfaceLease(machineId, active = true)
+            if (isMoshMachine) {
+                moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
+            }
             refreshSurfaceAfterReconnect(machine)
         }
         flushOfflinePrompts(machineId)

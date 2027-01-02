@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.di
 
+import android.os.SystemClock
 import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.KeystoreKeySupport
 import com.toxicbakery.app.bison.ssh.AndroidKeystoreKeyManager
@@ -56,6 +57,7 @@ internal val sshModule = DI.Module("sshModule") {
             sshDebugLog = instance(),
             paneSurfaceBus = instance(),
             sshStateManager = instance(),
+            elapsedRealtimeMs = SystemClock::elapsedRealtime,
         )
     }
     bindSingleton<MoshSessionEngine> {

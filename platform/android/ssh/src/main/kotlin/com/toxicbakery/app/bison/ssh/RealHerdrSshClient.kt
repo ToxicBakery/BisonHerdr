@@ -236,6 +236,7 @@ internal class RealHerdrSshClient(
     internal interface MoshControlSink {
         fun isMoshActive(machineId: String): Boolean
         fun activePaneIds(machineId: String): Set<String>
+        fun paneReadSkippedIds(machineId: String): Set<String> = activePaneIds(machineId)
         fun paneScreenText(machineId: String, paneId: String): String?
         fun onControlSnapshot(
             machineId: String,
@@ -467,7 +468,7 @@ internal class RealHerdrSshClient(
 
     /** Returns the pane IDs of [machineId] that currently have active Mosh sessions. */
     private fun activeMoshPaneIds(machineId: String): Set<String> =
-        moshControlSink?.activePaneIds(machineId).orEmpty()
+        moshControlSink?.paneReadSkippedIds(machineId).orEmpty()
 
     /** Records one measured Mosh RTT [sample] for [machineId] through the shared [roundTripMeter]. */
     internal fun recordMoshRoundTrip(machineId: String, sample: Duration) {

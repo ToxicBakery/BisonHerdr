@@ -4,6 +4,10 @@ import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.service.ServiceStopPolicy.Companion.CONNECT_STEP_LIMIT
 import com.toxicbakery.app.bison.service.ServiceStopPolicy.Companion.IDLE_TIMEOUT
 import com.toxicbakery.app.bison.service.ServiceStopPolicy.Companion.isConnectStep
+import com.toxicbakery.app.bison.ssh.MoshControlLaneState
+import com.toxicbakery.app.bison.ssh.MoshMachineState
+import com.toxicbakery.app.bison.ssh.MoshPaneState
+import com.toxicbakery.app.bison.ssh.MoshPaneStatusMark
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -31,6 +35,7 @@ class ServiceStopPolicyTest {
     private val connectedMachines = MutableStateFlow<Set<String>>(emptySet())
     private val connectionProgress = MutableStateFlow<Map<String, ConnectionProgress>>(emptyMap())
     private val anyActivityStarted = MutableStateFlow(false)
+    private val moshMachineStates = MutableStateFlow<Map<String, MoshMachineState>>(emptyMap())
 
     @Test
     fun idleTimeoutIsThirtySeconds() {
@@ -224,6 +229,56 @@ class ServiceStopPolicyTest {
         assertEquals(210.seconds.inWholeMilliseconds, currentTime)
     }
 
+    @Test
+    fun moshMachineWithClosedControlLaneStaysActiveWhileMoshSessionExists() = runTest {
+        connectedMachines.value = setOf("workbox")
+        moshMachineStates.value = mapOf(
+            "workbox" to MoshMachineState(
+                controlLane = MoshControlLaneState.Offline,
+                paneStates = mapOf("w1:p1" to MoshPaneState(MoshPaneStatusMark.Mosh)),
+            ),
+        )
+        val stop = startPolicy()
+
+        advanceAndRun(10.minutes)
+        assertFalse(stop.isCompleted)
+
+        // Background detach removes active Mosh sessions; the closed-lane machine stays in connectedMachines
+        // but is no longer active, so the service stops after 30 s (decision 6).
+        moshMachineStates.value = mapOf(
+            "workbox" to MoshMachineState(
+                controlLane = MoshControlLaneState.Offline,
+                paneStates = emptyMap(),
+            ),
+        )
+        runCurrent()
+        assertStopsAfter(stop, IDLE_TIMEOUT)
+    }
+
+    @Test
+    fun moshMachineWithOpenControlLaneStaysActiveAfterBackgroundDetach() = runTest {
+        connectedMachines.value = setOf("workbox")
+        moshMachineStates.value = mapOf(
+            "workbox" to MoshMachineState(
+                controlLane = MoshControlLaneState.Open,
+                paneStates = emptyMap(),
+            ),
+        )
+        val stop = startPolicy()
+
+        advanceAndRun(10.minutes)
+        assertFalse(stop.isCompleted)
+
+        moshMachineStates.value = mapOf(
+            "workbox" to MoshMachineState(
+                controlLane = MoshControlLaneState.NeedsLogin,
+                paneStates = emptyMap(),
+            ),
+        )
+        runCurrent()
+        assertStopsAfter(stop, IDLE_TIMEOUT)
+    }
+
     private fun TestScope.startPolicy(): Job {
         // The virtual time source of the test scheduler agrees with the virtual delays.
         val policy = ServiceStopPolicy(timeSource = testScheduler.timeSource)
@@ -232,6 +287,7 @@ class ServiceStopPolicyTest {
                 connectedMachines = connectedMachines,
                 connectionProgress = connectionProgress,
                 anyActivityStarted = anyActivityStarted,
+                moshMachineStates = moshMachineStates,
             )
         }
         runCurrent()

@@ -618,4 +618,8 @@ data class MoshMachineState(
     /** Returns the most recent authentic reply mark across all active Mosh sessions of the machine, or null. */
     val newestReplyMark: TimeMark?
         get() = lastReplyByPane.values.minByOrNull { mark -> mark.elapsedNow() }
+
+    /** True when the machine holds at least one active Mosh pane session. */
+    val hasActiveSession: Boolean
+        get() = paneStates.values.any { pane -> pane.mark == MoshPaneStatusMark.Mosh }
 }

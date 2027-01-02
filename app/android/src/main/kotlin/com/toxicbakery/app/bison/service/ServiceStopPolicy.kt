@@ -1,6 +1,8 @@
 package com.toxicbakery.app.bison.service
 
 import com.toxicbakery.app.bison.model.ConnectionProgress
+import com.toxicbakery.app.bison.ssh.MoshControlLaneState
+import com.toxicbakery.app.bison.ssh.MoshMachineState
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -14,19 +16,20 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.transformLatest
 
 /**
  * Decides when [BisonSessionService] stops itself.
  *
- * The service is idle when no machine is connected, no connection is in progress, and no activity
- * is started. The service stops when it stays idle for [idleTimeout]. A connection, a connect step,
- * or a started activity before the end of the timeout cancels the stop. The next idle period
- * starts a new timeout.
+ * The service is idle when no active machine exists, no connection is in progress, and no activity is started. A
+ * connected machine with a [MoshMachineState] counts as active only when its control lane is
+ * [MoshControlLaneState.Open] or it holds at least one active Mosh session (decision 6). Thus a Mosh machine with a
+ * closed control lane stays in `connectedMachines` for foreground reconnect, and becomes inactive after its
+ * background detach so the service can stop after [idleTimeout].
  *
- * A connect step counts as busy for [connectStepLimit] from the start of that step. After that
- * time, the policy ignores the step. A connect that fails with no `Failed` progress thus cannot
- * keep the service open.
+ * A connect step counts as busy for [connectStepLimit] from the start of that step. After that time, the policy
+ * ignores the step.
  */
 class ServiceStopPolicy(
     private val idleTimeout: Duration = IDLE_TIMEOUT,
@@ -38,22 +41,29 @@ class ServiceStopPolicy(
      * Suspends until the service stays idle for [idleTimeout].
      *
      * @param connectedMachines The IDs of the connected machines.
-     * @param connectionProgress The connection progress of each machine. A machine at a connect
-     *   step keeps the service busy, because a stop cancels the connect.
+     * @param connectionProgress The connection progress of each machine. A machine at a connect step keeps the
+     *   service busy, because a stop cancels the connect.
      * @param anyActivityStarted Is true while one or more activities are started.
+     * @param moshMachineStates The per-machine Mosh states. A Mosh machine with a closed lane and no active Mosh
+     *   session does not keep the service busy.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun awaitIdleTimeout(
         connectedMachines: Flow<Set<String>>,
         connectionProgress: Flow<Map<String, ConnectionProgress>>,
         anyActivityStarted: Flow<Boolean>,
+        moshMachineStates: Flow<Map<String, MoshMachineState>> = flowOf(emptyMap()),
     ) {
         combine(
             connectedMachines,
             connectStepBusy(connectionProgress),
             anyActivityStarted,
-        ) { connected, connecting, started ->
-            connected.isEmpty() && !connecting && !started
+            moshMachineStates,
+        ) { connected, connecting, started, moshStates ->
+            val hasActiveMachine = connected.any { machineId ->
+                isMachineActive(moshStates[machineId])
+            }
+            !hasActiveMachine && !connecting && !started
         }
             .distinctUntilChanged()
             .transformLatest { idle ->
@@ -66,13 +76,10 @@ class ServiceStopPolicy(
     }
 
     /**
-     * Emits true while one or more machines are at a connect step that started less than
-     * [connectStepLimit] ago.
+     * Emits true while one or more machines are at a connect step that started less than [connectStepLimit] ago.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun connectStepBusy(connectionProgress: Flow<Map<String, ConnectionProgress>>): Flow<Boolean> = flow {
-        // The start of the current connect step of each machine. Only this collection uses the map,
-        // and transformLatest runs one block at a time.
         val stepStarts = HashMap<String, StepStart>()
         emitAll(
             connectionProgress.transformLatest { progress ->
@@ -110,8 +117,19 @@ class ServiceStopPolicy(
         val CONNECT_STEP_LIMIT: Duration = 2.minutes
 
         /**
-         * Is true for a step between the start and the end of a connect. The `when` has no `else`
-         * branch, so a new [ConnectionProgress] value needs a decision here.
+         * Returns true when a connected machine with [moshState] counts as active for the service stop policy.
+         *
+         * A machine without Mosh state (SSH endpoint) is always active while connected. A Mosh machine is active
+         * only when its SSH control lane is [MoshControlLaneState.Open] or it has an active Mosh session.
+         */
+        internal fun isMachineActive(moshState: MoshMachineState?): Boolean =
+            moshState == null ||
+                moshState.controlLane == MoshControlLaneState.Open ||
+                moshState.hasActiveSession
+
+        /**
+         * Is true for a step between the start and the end of a connect. The `when` has no `else` branch, so a new
+         * [ConnectionProgress] value needs a decision here.
          */
         internal fun ConnectionProgress.isConnectStep(): Boolean = when (this) {
             ConnectionProgress.AuthenticatingSsh,
