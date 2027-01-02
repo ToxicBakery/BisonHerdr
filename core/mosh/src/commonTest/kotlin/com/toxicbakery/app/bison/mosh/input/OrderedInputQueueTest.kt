@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -538,6 +539,52 @@ class OrderedInputQueueTest {
             ssh2.fallbackInputs,
         )
         queue2.close()
+    }
+
+    @Test
+    fun enqueueDetachAndWaitAndComposerSubmitAndWaitReportOutcomesAndInvokeOnEvent() = runTest {
+        val sink = FakeMoshSink()
+        val ssh = FakeSshCaller()
+        val syncEvents = mutableListOf<OrderedInputEvent>()
+        val queue = OrderedInputQueue(
+            paneId = "w1:p1",
+            sshCaller = ssh,
+            scope = backgroundScope,
+            initialSink = sink,
+            timeSource = testScheduler.timeSource,
+            composerEnterLimitMs = 2_000L,
+            onEvent = { syncEvents += it },
+        )
+
+        val submitResult = async { queue.enqueueComposerSubmitAndWait("hello") }
+        runCurrent()
+        sink.echo(1L)
+        advanceTimeBy(OrderedInputQueue.COMPOSER_ENTER_DELAY_MS)
+        runCurrent()
+        assertEquals(ComposerSubmitOutcome.Sent, submitResult.await())
+
+        val detachResult = async { queue.enqueueDetachAndWait(2_000L) }
+        runCurrent()
+        queue.enqueue(ClientPaneInputEvent.TextCommit("after-detach"))
+        runCurrent()
+        assertTrue(ssh.fallbackInputs.isEmpty(), "Input after detach must wait for end state")
+
+        sink.end()
+        runCurrent()
+        assertEquals(true, detachResult.await())
+        assertEquals(listOf<ClientPaneInputEvent>(ClientPaneInputEvent.TextCommit("after-detach")), ssh.fallbackInputs)
+
+        // Wake timeout reports WakeTimedOut and invokes synchronous onEvent.
+        val sink2 = FakeMoshSink()
+        queue.onAttached(sink2)
+        runCurrent()
+        val wakeSubmit = async { queue.enqueueComposerSubmitAndWait("timed-out") }
+        runCurrent()
+        queue.onWakeTimedOut()
+        runCurrent()
+        assertEquals(ComposerSubmitOutcome.WakeTimedOut, wakeSubmit.await())
+        assertTrue(syncEvents.any { it is OrderedInputEvent.PromptNotSent && it.countedUnconfirmed })
+        queue.close()
     }
 
     private fun key(

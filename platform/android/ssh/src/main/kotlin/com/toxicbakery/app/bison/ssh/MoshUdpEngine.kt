@@ -3,13 +3,32 @@ package com.toxicbakery.app.bison.ssh
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.TransportMode
+import com.toxicbakery.app.bison.mosh.input.ComposerSubmitOutcome
+import com.toxicbakery.app.bison.mosh.input.InputDeliveryOutcome
+import com.toxicbakery.app.bison.mosh.input.MoshInputSink
+import com.toxicbakery.app.bison.mosh.input.MoshKeyEncoder
+import com.toxicbakery.app.bison.mosh.input.OrderedInputEvent
+import com.toxicbakery.app.bison.mosh.input.OrderedInputQueue
+import com.toxicbakery.app.bison.mosh.input.SshCallResult
+import com.toxicbakery.app.bison.mosh.input.SshInputCaller
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.mosh.ssp.MoshConnection
 import com.toxicbakery.app.bison.mosh.surface.MoshPaneMark
 import com.toxicbakery.app.bison.mosh.surface.MoshPaneMarkInfo
 import com.toxicbakery.app.bison.mosh.surface.MoshSurfaceComposer
 import com.toxicbakery.app.bison.mosh.term.MoshScreen
+import com.toxicbakery.app.bison.mosh.term.MouseEncoding
+import com.toxicbakery.app.bison.mosh.term.MouseTracking
 import com.toxicbakery.app.bison.mosh.term.ScreenModes
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientKeyEvent
+import com.toxicbakery.app.bison.protocol.ClientMouseButton
+import com.toxicbakery.app.bison.protocol.ClientMouseEvent
+import com.toxicbakery.app.bison.protocol.ClientMouseKind
+import com.toxicbakery.app.bison.protocol.ClientMousePosition
+import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
+import com.toxicbakery.app.bison.protocol.HerdrLimits
 import com.toxicbakery.app.bison.protocol.PaneLayoutSnapshot
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.PaneSurfaceScroll
@@ -17,6 +36,7 @@ import com.toxicbakery.logging.Arbor
 import java.net.DatagramSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -31,6 +51,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -85,6 +106,47 @@ internal interface MoshHostOperations {
 
     /** Returns true when the SSH control session of [machineId] is currently live. */
     fun isControlLaneLive(machineId: String): Boolean
+
+    /** Requests a control-lane reconnect (called only when an SSH key meets [SshLaneState.Dormant]). */
+    fun requestControlLaneReconnect(machineId: String) = Unit
+
+    /**
+     * Closes the input worker after a post-write reply deadline, and starts a control-lane liveness check when
+     * [inLiveState] is true (decision 5).
+     */
+    fun onInputWriteDeadlineExceeded(machineId: String, inLiveState: Boolean) = Unit
+
+    /** Single-shot `pane.send_keys` on the input lane (no retry, no `pane.read`). */
+    suspend fun sendKeysSingleShot(
+        machineId: String,
+        paneId: String,
+        keys: List<String>,
+        lockWaitDeadlineMs: Long,
+        replyDeadlineMs: Long,
+    ): SshCallResult = SshCallResult.FailedBeforeWrite("No SSH input handler configured")
+
+    /** Single-shot `pane.send_input` with `keys: []` on the input lane (no retry, no `pane.read`). */
+    suspend fun sendLargePasteSingleShot(
+        machineId: String,
+        paneId: String,
+        text: String,
+        lockWaitDeadlineMs: Long,
+        replyDeadlineMs: Long,
+    ): SshCallResult = SshCallResult.FailedBeforeWrite("No SSH input handler configured")
+
+    /** Single-shot held input event over SSH when a pane falls back from Mosh (no retry). */
+    suspend fun sendFallbackInputSingleShot(
+        machineId: String,
+        paneId: String,
+        event: ClientPaneInputEvent,
+    ): SshCallResult = SshCallResult.FailedBeforeWrite("No SSH input handler configured")
+
+    /** Single-shot held composer prompt over SSH when a pane falls back from Mosh (no retry). */
+    suspend fun sendFallbackComposerPromptSingleShot(
+        machineId: String,
+        paneId: String,
+        text: String,
+    ): SshCallResult = SshCallResult.FailedBeforeWrite("No SSH input handler configured")
 }
 
 /**
@@ -132,6 +194,7 @@ class MoshUdpEngine(
     private val restartFailureWindow: Duration = RESTART_FAILURE_WINDOW,
     private val maxFailedStartsInWindow: Int = MAX_FAILED_STARTS_IN_WINDOW,
     private val wakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
+    private val composerEnterLimitMs: Long = OrderedInputQueue.COMPOSER_ENTER_LIMIT_MS,
 ) : MoshSessionEngine, RealHerdrSshClient.MoshControlSink {
 
     internal val sessionScope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -228,6 +291,7 @@ class MoshUdpEngine(
         var detaching: Boolean = false,
         var r10Poisoned: Boolean = false,
         var roamedDuringSilence: Boolean = false,
+        var wakeStartMark: TimeMark? = null,
         val pendingInputEventIndices: ArrayDeque<Long> = ArrayDeque(),
     ) {
         fun recordInputEvent(eventIndex: Long) {
@@ -260,6 +324,8 @@ class MoshUdpEngine(
         val hiddenDetachJobs: MutableMap<String, Job> = LinkedHashMap(),
         val restartJobs: MutableMap<String, Job> = LinkedHashMap(),
         val startingPanes: MutableSet<String> = LinkedHashSet(),
+        val detachingPanes: MutableSet<String> = LinkedHashSet(),
+        val inputQueues: MutableMap<String, OrderedInputQueue> = LinkedHashMap(),
         val restartHistoryByPane: MutableMap<String, PaneRestartHistory> = LinkedHashMap(),
         val inUsePanesOnScreen: MutableSet<String> = LinkedHashSet(),
         val r10PoisonedPanes: MutableSet<String> = LinkedHashSet(),
@@ -281,13 +347,16 @@ class MoshUdpEngine(
         var freshStartJob: Job? = null,
         var roamedCount: Int = 0,
         var controlLane: MoshControlLaneState = MoshControlLaneState.Open,
+        var sshLaneState: SshLaneState = SshLaneState.Live,
         var controlLaneCause: String? = null,
         val controlLaneFlow: MutableStateFlow<MoshControlLaneState> = MutableStateFlow(MoshControlLaneState.Open),
         val revision: AtomicLong = AtomicLong(1L),
         var lastPublishMark: TimeMark? = null,
         val frameSignal: Channel<Unit> = Channel(Channel.CONFLATED),
         var framePublishJob: Job? = null,
-    )
+    ) {
+        lateinit var sshInputCaller: SshInputCaller
+    }
 
     private data class ComposeInputs(
         val snapshot: ClientShellSnapshot,
@@ -378,6 +447,7 @@ class MoshUdpEngine(
             viewportCols = viewportSize?.first,
             viewportRows = viewportSize?.second,
         )
+        state.sshInputCaller = createSshInputCaller(state)
         state.paneMarks.putAll(paneMarks)
         state.fallbackAnsiByPane.putAll(initialFallbackAnsi)
         for ((paneId, info) in paneMarks) {
@@ -420,6 +490,8 @@ class MoshUdpEngine(
                 lastReplyMark = contactMark,
             )
             state.sessions[attached.paneId] = session
+            val queue = getOrCreateQueueLocked(state, attached.paneId, initialSink = createInputSink(state, session))
+            queue.onAttached(createInputSink(state, session))
             session.collectorJob = startSessionCollector(state, session)
             session.silenceJob = startSilenceWatchdog(state, session)
         }
@@ -506,6 +578,457 @@ class MoshUdpEngine(
     internal fun isPanePoisonedByR10(machineId: String, paneId: String): Boolean {
         val state = machines[machineId] ?: return false
         return synchronized(state) { paneId in state.r10PoisonedPanes }
+    }
+
+    /**
+     * Returns true when [paneId] on [machineId] should route input and prompts through its [OrderedInputQueue]:
+     * active Mosh session, starting/restarting/attach-check transition, detach in flight, or non-idle draining queue.
+     */
+    internal fun handlesPaneInput(machineId: String, paneId: String): Boolean {
+        val state = machines[machineId] ?: return false
+        return synchronized(state) { handlesPaneInputLocked(state, paneId) }
+    }
+
+    /**
+     * Enqueues a semantic pane [event] into the per-pane [OrderedInputQueue] of [paneId] on [machineId] (decision 5).
+     *
+     * Returns false when [paneId] is not managed by the Mosh engine (so the caller uses the SSH path) or when a paste
+     * exceeds [HerdrLimits.MAX_REQUEST_BYTES] (refused before send, emitting [TransportFeedback.PasteTooLarge]).
+     */
+    internal fun enqueuePaneInput(
+        machineId: String,
+        paneId: String,
+        event: ClientPaneInputEvent,
+    ): Boolean {
+        val state = machines[machineId] ?: return false
+        if (event is ClientPaneInputEvent.Paste) {
+            val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, event.text)
+            if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+                sshStateManager.emitTransportFeedback(TransportFeedback.PasteTooLarge(machineId, paneId))
+                sshDebugLog.record(
+                    machineId = machineId,
+                    tag = LOG_TAG,
+                    message = "Refused paste to $paneId ($requestBytes bytes > ${HerdrLimits.MAX_REQUEST_BYTES}).",
+                    isError = true,
+                )
+                return false
+            }
+        }
+        val queue = synchronized(state) {
+            if (!handlesPaneInputLocked(state, paneId)) return false
+            getOrCreateQueueLocked(state, paneId, initialSink = state.sessions[paneId]?.let { createInputSink(state, it) })
+        }
+        return queue.enqueue(event)
+    }
+
+    /**
+     * Enqueues a composer prompt [text] for [paneId] on [machineId] using rule R2 (paste + held Enter as a queue item).
+     *
+     * Returns false when [paneId] is not managed by the Mosh engine or when [text] exceeds
+     * [HerdrLimits.MAX_REQUEST_BYTES] (emitting [TransportFeedback.PromptNotSent]).
+     */
+    internal fun enqueueComposerSubmit(
+        machineId: String,
+        paneId: String,
+        text: String,
+    ): Boolean {
+        val state = machines[machineId] ?: return false
+        if (text.isEmpty()) return true
+        val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, text)
+        if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+            sshStateManager.emitTransportFeedback(TransportFeedback.PromptNotSent(machineId, paneId))
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = LOG_TAG,
+                message = "Refused prompt to $paneId ($requestBytes bytes > ${HerdrLimits.MAX_REQUEST_BYTES}).",
+                isError = true,
+            )
+            return false
+        }
+        val queue = synchronized(state) {
+            if (!handlesPaneInputLocked(state, paneId)) return false
+            getOrCreateQueueLocked(state, paneId, initialSink = state.sessions[paneId]?.let { createInputSink(state, it) })
+        }
+        return queue.enqueueComposerSubmit(text)
+    }
+
+    /**
+     * Converts a scroll request for [paneId] to [offsetFromBottom] into SGR mouse wheel events in the pane's
+     * [OrderedInputQueue] when the Mosh screen shows a mouse mode and `?1006` (decision 5).
+     *
+     * Returns true when handled over Mosh, or false so the caller keeps the SSH `pane.scroll` RPC.
+     */
+    internal fun tryScrollPane(
+        machineId: String,
+        paneId: String,
+        offsetFromBottom: Int,
+    ): Boolean {
+        val state = machines[machineId] ?: return false
+        val wheelEvents: List<ClientPaneInputEvent.Mouse>
+        val queue: OrderedInputQueue
+        synchronized(state) {
+            val session = state.sessions[paneId] ?: return false
+            val modes = session.connection.hostState.value.modes
+            if (modes.mouseTracking == MouseTracking.Off || modes.mouseEncoding != MouseEncoding.Sgr) {
+                return false
+            }
+            val currentOffset = state.paneScrolls[paneId]?.offsetFromBottom?.toInt() ?: 0
+            val targetOffset = offsetFromBottom.coerceAtLeast(0)
+            val deltaLines = targetOffset - currentOffset
+            if (deltaLines == 0) return true
+            val steps = ((abs(deltaLines) + MoshKeyEncoder.DEFAULT_WHEEL_LINES - 1) / MoshKeyEncoder.DEFAULT_WHEEL_LINES)
+                .coerceAtLeast(1)
+            val kind = if (deltaLines > 0) ClientMouseKind.ScrollUp else ClientMouseKind.ScrollDown
+            val col = (session.sentCols / 2).coerceAtLeast(0).toUShort()
+            val row = (session.sentRows / 2).coerceAtLeast(0).toUShort()
+            val existingScroll = state.paneScrolls[paneId] ?: PaneSurfaceScroll()
+            state.paneScrolls = state.paneScrolls + (
+                paneId to existingScroll.copy(offsetFromBottom = targetOffset.toUInt())
+                )
+            wheelEvents = List(steps) {
+                ClientPaneInputEvent.Mouse(
+                    ClientMouseEvent(
+                        kind = kind,
+                        button = ClientMouseButton.None,
+                        position = ClientMousePosition(col = col, row = row),
+                    ),
+                )
+            }
+            queue = getOrCreateQueueLocked(state, paneId, initialSink = createInputSink(state, session))
+        }
+        for (ev in wheelEvents) {
+            queue.enqueue(ev)
+        }
+        return true
+    }
+
+    /**
+     * Sends a notification action key ([ClientKeyCode.Enter] for Approve, [ClientKeyCode.Escape] for Reject) to a Mosh
+     * pane, waking a parked session when in the background (decision 5, decision 6, R10).
+     *
+     * Returns null when [paneId] has no Mosh session (so the caller uses SSH).
+     */
+    internal suspend fun sendNotificationKey(
+        machineId: String,
+        paneId: String,
+        keyCode: ClientKeyCode,
+    ): NotificationInputResult? {
+        val state = machines[machineId] ?: return null
+        val queue: OrderedInputQueue = synchronized(state) {
+            if (paneId in state.r10PoisonedPanes) return NotificationInputResult.OpenAppToAnswer
+            val session = state.sessions[paneId] ?: return null
+            if (state.parked) session.wakeStartMark = timeSource.markNow()
+            getOrCreateQueueLocked(state, paneId, initialSink = createInputSink(state, session))
+        }
+        return when (queue.enqueueInputAndWait(ClientPaneInputEvent.Key(ClientKeyEvent(code = keyCode)))) {
+            InputDeliveryOutcome.Sent -> NotificationInputResult.Sent
+            InputDeliveryOutcome.WakeTimedOut -> NotificationInputResult.OpenAppToAnswer
+            InputDeliveryOutcome.Refused -> NotificationInputResult.Failed("Refused")
+            InputDeliveryOutcome.Failed -> NotificationInputResult.Failed(null)
+        }
+    }
+
+    /**
+     * Sends a notification inline reply ([text] as paste + held Enter) to a Mosh pane, waking a parked session when in
+     * the background (decision 5, decision 6, R2, R9, R10).
+     *
+     * Returns null when [paneId] has no Mosh session (so the caller uses SSH).
+     */
+    internal suspend fun sendNotificationReply(
+        machineId: String,
+        paneId: String,
+        text: String,
+    ): NotificationInputResult? {
+        val state = machines[machineId] ?: return null
+        val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, text)
+        if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+            sshStateManager.emitTransportFeedback(TransportFeedback.PromptNotSent(machineId, paneId))
+            return NotificationInputResult.PromptNotSent
+        }
+        val queue: OrderedInputQueue = synchronized(state) {
+            if (paneId in state.r10PoisonedPanes) return NotificationInputResult.OpenAppToAnswer
+            val session = state.sessions[paneId] ?: return null
+            if (state.parked) session.wakeStartMark = timeSource.markNow()
+            getOrCreateQueueLocked(state, paneId, initialSink = createInputSink(state, session))
+        }
+        return when (queue.enqueueComposerSubmitAndWait(text)) {
+            ComposerSubmitOutcome.Sent -> NotificationInputResult.Sent
+            ComposerSubmitOutcome.WakeTimedOut -> NotificationInputResult.OpenAppToAnswer
+            ComposerSubmitOutcome.PromptNotSent -> NotificationInputResult.PromptNotSent
+        }
+    }
+
+    /**
+     * Initiates a queued detach (`0x02 q`) of [paneId] on [machineId] and waits up to [detachWaitTimeout] for the end
+     * state. Any input enqueued after this call waits behind the detach item until the end state and then drains over
+     * SSH (decision 5, test 17).
+     */
+    internal suspend fun detachPaneSession(machineId: String, paneId: String): Boolean {
+        val state = machines[machineId] ?: return false
+        val session = synchronized(state) {
+            state.hiddenDetachJobs.remove(paneId)?.cancel()
+            val existing = state.sessions[paneId] ?: return false
+            existing.detaching = true
+            existing.silenceJob?.cancel()
+            existing.silenceJob = null
+            state.detachingPanes += paneId
+            existing
+        }
+        detachSessionAndRemove(state, session)
+        return true
+    }
+
+    /** Suspends until [paneId]'s [OrderedInputQueue] has drained all queued and in-flight items. */
+    internal suspend fun awaitPaneQueueIdle(machineId: String, paneId: String) {
+        val state = machines[machineId] ?: return
+        val queue = synchronized(state) { state.inputQueues[paneId] } ?: return
+        queue.awaitIdle()
+    }
+
+    /** Marks [paneId] as starting so input arriving before its attach check passes stays queued (test 16). */
+    internal fun markPaneStartingForInput(machineId: String, paneId: String) {
+        val state = machines[machineId] ?: return
+        synchronized(state) {
+            state.startingPanes += paneId
+            val queue = getOrCreateQueueLocked(state, paneId, initialSink = null)
+            queue.onSessionRestarting()
+        }
+    }
+
+    /**
+     * Sets the [SshLaneState] for [machineId] directly (used by tests and PR 13's lazy control lane states).
+     */
+    internal fun setSshLaneState(machineId: String, laneState: SshLaneState) {
+        val state = machines[machineId] ?: return
+        val queues: List<OrderedInputQueue>
+        synchronized(state) {
+            state.sshLaneState = laneState
+            queues = if (laneState == SshLaneState.Live) state.inputQueues.values.toList() else emptyList()
+        }
+        for (queue in queues) {
+            queue.onControlLaneVerified()
+        }
+    }
+
+    private fun handlesPaneInputLocked(state: MachineMoshState, paneId: String): Boolean {
+        if (paneId in state.sessions ||
+            paneId in state.startingPanes ||
+            paneId in state.restartJobs ||
+            paneId in state.detachingPanes ||
+            paneId in state.r10PoisonedPanes
+        ) {
+            return true
+        }
+        val queue = state.inputQueues[paneId]
+        return queue != null && !queue.isIdle.value
+    }
+
+    private fun getOrCreateQueueLocked(
+        state: MachineMoshState,
+        paneId: String,
+        initialSink: MoshInputSink?,
+        startInSshFallback: Boolean = false,
+    ): OrderedInputQueue = state.inputQueues.getOrPut(paneId) {
+        OrderedInputQueue(
+            paneId = paneId,
+            sshCaller = state.sshInputCaller,
+            scope = sessionScope,
+            initialSink = initialSink,
+            startInSshFallback = startInSshFallback,
+            timeSource = timeSource,
+            composerEnterLimitMs = composerEnterLimitMs,
+            onEvent = { event -> handleOrderedInputEvent(state, event) },
+        )
+    }
+
+    private fun handleOrderedInputEvent(state: MachineMoshState, event: OrderedInputEvent) {
+        when (event) {
+            is OrderedInputEvent.PasteRefused -> {
+                sshStateManager.emitTransportFeedback(TransportFeedback.PasteTooLarge(state.machineId, event.paneId))
+                sshDebugLog.record(
+                    machineId = state.machineId,
+                    tag = LOG_TAG,
+                    message = "Refused paste to ${event.paneId}: ${event.reason}",
+                    isError = true,
+                )
+            }
+
+            is OrderedInputEvent.PasteFailed -> {
+                sshStateManager.emitTransportFeedback(TransportFeedback.PasteDidNotArrive(state.machineId, event.paneId))
+                sshDebugLog.record(
+                    machineId = state.machineId,
+                    tag = LOG_TAG,
+                    message = "Large paste to ${event.paneId} failed: ${event.reason}",
+                    isError = true,
+                )
+            }
+
+            is OrderedInputEvent.PromptNotSent -> {
+                if (event.countedUnconfirmed) {
+                    var updated = false
+                    synchronized(state) {
+                        if (machines[state.machineId] === state) {
+                            val existing = state.paneMarks[event.paneId]
+                            val nextMark = when {
+                                existing == null || existing.mark == MoshPaneMark.Mosh -> MoshPaneMark.NotConfirmed
+                                else -> existing.mark
+                            }
+                            state.paneMarks[event.paneId] = MoshPaneMarkInfo(
+                                mark = nextMark,
+                                unconfirmedCount = (existing?.unconfirmedCount ?: 0) + 1,
+                                reason = existing?.reason ?: PROMPT_NOT_SENT_REASON,
+                            )
+                            updated = true
+                        }
+                    }
+                    if (updated) {
+                        publishMachineState(state)
+                    }
+                }
+                sshStateManager.emitTransportFeedback(TransportFeedback.PromptNotSent(state.machineId, event.paneId))
+                sshDebugLog.record(
+                    machineId = state.machineId,
+                    tag = LOG_TAG,
+                    message = "Prompt not sent to ${event.paneId}: ${event.reason}",
+                    isError = true,
+                )
+            }
+        }
+    }
+
+    private fun createSshInputCaller(state: MachineMoshState): SshInputCaller = object : SshInputCaller {
+        override fun laneState(): SshLaneState {
+            val recorded = synchronized(state) { state.sshLaneState }
+            if (recorded != SshLaneState.Live) return recorded
+            val ops = hostOps ?: return SshLaneState.Live
+            return if (ops.isControlLaneLive(state.machineId)) SshLaneState.Live else SshLaneState.Dormant
+        }
+
+        override fun requestReconnect() {
+            hostOps?.requestControlLaneReconnect(state.machineId)
+        }
+
+        override fun onWriteDeadlineExceeded(inLiveState: Boolean) {
+            hostOps?.onInputWriteDeadlineExceeded(state.machineId, inLiveState)
+        }
+
+        override suspend fun sendKeys(
+            paneId: String,
+            keys: List<String>,
+            lockWaitDeadlineMs: Long,
+            replyDeadlineMs: Long,
+        ): SshCallResult {
+            val ops = hostOps ?: return SshCallResult.FailedBeforeWrite("No SSH host operations")
+            return ops.sendKeysSingleShot(state.machineId, paneId, keys, lockWaitDeadlineMs, replyDeadlineMs)
+        }
+
+        override suspend fun sendLargePaste(
+            paneId: String,
+            text: String,
+            lockWaitDeadlineMs: Long,
+            replyDeadlineMs: Long,
+        ): SshCallResult {
+            val ops = hostOps ?: return SshCallResult.FailedBeforeWrite("No SSH host operations")
+            return ops.sendLargePasteSingleShot(state.machineId, paneId, text, lockWaitDeadlineMs, replyDeadlineMs)
+        }
+
+        override suspend fun sendFallbackInput(
+            paneId: String,
+            event: ClientPaneInputEvent,
+        ): SshCallResult {
+            val ops = hostOps ?: return SshCallResult.FailedBeforeWrite("No SSH host operations")
+            return ops.sendFallbackInputSingleShot(state.machineId, paneId, event)
+        }
+
+        override suspend fun sendFallbackComposerPrompt(
+            paneId: String,
+            text: String,
+        ): SshCallResult {
+            val ops = hostOps ?: return SshCallResult.FailedBeforeWrite("No SSH host operations")
+            return ops.sendFallbackComposerPromptSingleShot(state.machineId, paneId, text)
+        }
+    }
+
+    private fun createInputSink(state: MachineMoshState, session: PaneSession): MoshInputSink =
+        object : MoshInputSink {
+            override val screenModes: ScreenModes get() = session.connection.hostState.value.modes
+            override val smoothedRttMs: Long? get() = session.connection.smoothedRttMs.value
+            override val acknowledgedEventCount: StateFlow<Long> get() = session.connection.acknowledgedEventCount
+            override val echoedEventCount: StateFlow<Long> get() = session.connection.echoedEventCount
+            override val isEnded: StateFlow<Boolean> get() = session.connection.isEnded
+
+            override suspend fun sendKeys(bytes: ByteArray, waitForEchoAck: Boolean): Long? {
+                val (isParked, poisoned) = synchronized(state) {
+                    val isP = state.parked
+                    val pois = session.r10Poisoned || session.paneId in state.r10PoisonedPanes
+                    if (isP && !pois && session.wakeStartMark == null) {
+                        session.wakeStartMark = timeSource.markNow()
+                    }
+                    isP to pois
+                }
+                if (poisoned) return null
+                if (isParked && !_networkAvailable.value) {
+                    val remaining = remainingWakeBudget(state, session)
+                    val cameBack = if (remaining > Duration.ZERO) {
+                        withTimeoutOrNull(remaining) {
+                            _networkAvailable.first { available -> available }
+                        }
+                    } else {
+                        null
+                    }
+                    if (cameBack == null) {
+                        poisonSessionForR10(state, session, extraUnconfirmed = 1)
+                        return null
+                    }
+                }
+                if (isParked && remainingWakeBudget(state, session) <= Duration.ZERO) {
+                    poisonSessionForR10(state, session, extraUnconfirmed = 1)
+                    return null
+                }
+                val index = session.connection.sendKeys(bytes, waitForEchoAck = waitForEchoAck) ?: return null
+                synchronized(state) {
+                    session.recordInputEvent(index)
+                }
+                return index
+            }
+
+            override suspend fun awaitDeliveredIfParked(eventIndex: Long): Boolean {
+                val isParked = synchronized(state) { state.parked }
+                if (!isParked) return true
+                if (session.r10Poisoned) return false
+                val remaining = remainingWakeBudget(state, session)
+                val outcome = if (remaining > Duration.ZERO) {
+                    withTimeoutOrNull(remaining) {
+                        combine(
+                            session.connection.acknowledgedEventCount,
+                            session.connection.wakeTimedOut,
+                            session.connection.isEnded,
+                        ) { acked, timedOut, ended ->
+                            when {
+                                acked >= eventIndex -> true
+                                timedOut || ended || session.connection.isClosed -> false
+                                else -> null
+                            }
+                        }.first { value -> value != null }
+                    }
+                } else {
+                    null
+                }
+                if (outcome == true) {
+                    synchronized(state) {
+                        session.pruneAcknowledgedInputs(session.connection.acknowledgedEventCount.value)
+                        session.wakeStartMark = null
+                    }
+                    return true
+                }
+                poisonSessionForR10(state, session, extraUnconfirmed = 0)
+                return false
+            }
+        }
+
+    private fun remainingWakeBudget(state: MachineMoshState, session: PaneSession): Duration {
+        val start = synchronized(state) { session.wakeStartMark } ?: return wakeTimeout
+        return (wakeTimeout - start.elapsedNow()).coerceAtLeast(Duration.ZERO)
     }
 
     override suspend fun sendInput(machineId: String, paneId: String, bytes: ByteArray): Boolean =
@@ -755,6 +1278,7 @@ class MoshUdpEngine(
                     }
                     plannedCount++
                     state.startingPanes += paneId
+                    getOrCreateQueueLocked(state, paneId, initialSink = null).onSessionRestarting()
                     newPanesToStart += MoshPaneTarget(
                         paneId = paneId,
                         terminalId = terminalId,
@@ -1052,11 +1576,14 @@ class MoshUdpEngine(
         val watchToEvaluate: D4Watch?
         val shouldStartFresh: Boolean
         val isMoshOnlyRetry: Boolean
+        val queuesToVerify: List<OrderedInputQueue>
 
         synchronized(state) {
             state.controlLane = MoshControlLaneState.Open
+            state.sshLaneState = SshLaneState.Live
             state.controlLaneCause = null
             state.controlLaneFlow.value = MoshControlLaneState.Open
+            queuesToVerify = state.inputQueues.values.toList()
 
             pendingStops = state.pendingStopProcesses.toList()
 
@@ -1084,6 +1611,9 @@ class MoshUdpEngine(
         }
 
         publishMachineState(state)
+        for (queue in queuesToVerify) {
+            queue.onControlLaneVerified()
+        }
 
         if (pendingStops.isNotEmpty()) {
             val stopped = stopHostProcessesChecked(machineId, pendingStops)
@@ -1111,10 +1641,17 @@ class MoshUdpEngine(
         machineId: String,
         laneState: MoshControlLaneState = MoshControlLaneState.Offline,
         cause: String? = null,
+        sshLaneState: SshLaneState = when (laneState) {
+            MoshControlLaneState.Open -> SshLaneState.Live
+            MoshControlLaneState.Offline -> if (cause != null) SshLaneState.Failed else SshLaneState.Dormant
+            MoshControlLaneState.NeedsLogin -> SshLaneState.NeedsLogin
+            MoshControlLaneState.Stopped -> SshLaneState.Stopped
+        },
     ) {
         val state = machines[machineId] ?: return
         synchronized(state) {
             state.controlLane = laneState
+            state.sshLaneState = sshLaneState
             state.controlLaneCause = cause
             state.controlLaneFlow.value = laneState
         }
@@ -1134,6 +1671,8 @@ class MoshUdpEngine(
         val removed = synchronized(state) {
             state.hiddenDetachJobs.remove(paneId)?.cancel()
             state.restartJobs.remove(paneId)?.cancel()
+            val queue = state.inputQueues.remove(paneId)
+            queue?.onSessionStopped()
             val session = state.sessions.remove(paneId) ?: return@synchronized null
             session.detaching = true
             session.silenceJob?.cancel()
@@ -1175,6 +1714,7 @@ class MoshUdpEngine(
     internal fun closeLocalSessions(machineId: String): List<MoshServerProcess> {
         val state = machines.remove(machineId) ?: return emptyList()
         val sessions: List<PaneSession>
+        val queues: List<OrderedInputQueue>
         val pending: List<MoshServerProcess>
         synchronized(state) {
             cancelD4WatchLocked(state)
@@ -1189,6 +1729,9 @@ class MoshUdpEngine(
             state.framePublishJob?.cancel()
             state.framePublishJob = null
             state.frameSignal.close()
+            queues = state.inputQueues.values.toList()
+            state.inputQueues.clear()
+            state.detachingPanes.clear()
             sessions = state.sessions.values.toList()
             for (session in sessions) {
                 session.detaching = true
@@ -1199,6 +1742,9 @@ class MoshUdpEngine(
             state.lastReplyByPane.clear()
             pending = state.pendingStopProcesses.toList()
             state.pendingStopProcesses.clear()
+        }
+        for (queue in queues) {
+            queue.close()
         }
         val processes = LinkedHashSet<MoshServerProcess>(sessions.size + pending.size)
         for (session in sessions) {
@@ -1281,6 +1827,18 @@ class MoshUdpEngine(
             connection.isEnded.first { ended -> ended }
             sessionScope.launch {
                 handleSessionEnded(state, session)
+            }
+        }
+        launch {
+            connection.wakeTimedOut.first { timedOut -> timedOut }
+            val shouldPoison = synchronized(state) {
+                machines[state.machineId] === state &&
+                    state.sessions[paneId] === session &&
+                    !session.r10Poisoned &&
+                    !session.detaching
+            }
+            if (shouldPoison) {
+                poisonSessionForR10(state, session, extraUnconfirmed = 0)
             }
         }
     }
@@ -1406,6 +1964,7 @@ class MoshUdpEngine(
                 existing.detaching = true
                 existing.silenceJob?.cancel()
                 existing.silenceJob = null
+                state.detachingPanes += paneId
                 existing
             }
             detachSessionAndRemove(state, session)
@@ -1417,14 +1976,19 @@ class MoshUdpEngine(
     }
 
     private suspend fun detachSessionAndRemove(state: MachineMoshState, session: PaneSession) {
-        val endedCleanly = if (!session.r10Poisoned) {
-            sendDetachAndWait(session.connection)
-        } else {
-            false
+        val queue = synchronized(state) {
+            state.detachingPanes += session.paneId
+            state.inputQueues[session.paneId]
+        }
+        val endedCleanly = when {
+            session.r10Poisoned -> false
+            queue != null -> queue.enqueueDetachAndWait(detachWaitTimeout.inWholeMilliseconds)
+            else -> sendDetachAndWait(session.connection)
         }
         session.collectorJob?.cancel()
         session.connection.close()
         synchronized(state) {
+            state.detachingPanes.remove(session.paneId)
             if (state.sessions[session.paneId] === session) {
                 state.sessions.remove(session.paneId)
                 state.lastReplyByPane.remove(session.paneId)
@@ -1476,7 +2040,12 @@ class MoshUdpEngine(
 
         for (session in sessionsToDetach) {
             if (!session.r10Poisoned) {
-                sendDetachAndWait(session.connection)
+                val queue = synchronized(state) { state.inputQueues[session.paneId] }
+                if (queue != null) {
+                    queue.enqueueDetachAndWait(detachWaitTimeout.inWholeMilliseconds)
+                } else {
+                    sendDetachAndWait(session.connection)
+                }
             }
             session.collectorJob?.cancel()
             session.connection.close()
@@ -1516,11 +2085,14 @@ class MoshUdpEngine(
     ) {
         val process = MoshServerProcess(session.terminalId, session.pid)
         val unconfirmed: Int
+        val queue: OrderedInputQueue?
         synchronized(state) {
             session.r10Poisoned = true
             session.detaching = true
+            session.wakeStartMark = null
             session.silenceJob?.cancel()
             session.silenceJob = null
+            queue = state.inputQueues[session.paneId]
             unconfirmed = (session.unconfirmedInputCount() + extraUnconfirmed).coerceAtLeast(1)
             if (state.sessions[session.paneId] === session) {
                 state.sessions.remove(session.paneId)
@@ -1538,6 +2110,7 @@ class MoshUdpEngine(
                 reason = WAKE_NOT_CONFIRMED_REASON,
             )
         }
+        queue?.onWakeTimedOut()
         session.collectorJob?.cancel()
         session.connection.close()
         updateBackboneSessionCount(state)
@@ -1618,6 +2191,14 @@ class MoshUdpEngine(
 
         session.collectorJob?.cancel()
         session.connection.close()
+        val queue = synchronized(state) { state.inputQueues[session.paneId] }
+        if (shouldRestart) {
+            queue?.onSessionRestarting()
+        } else if (state.transportMode != TransportMode.MoshOnly) {
+            queue?.onFallbackToSsh()
+        } else {
+            queue?.onSessionRestarting()
+        }
         updateBackboneSessionCount(state)
         publishMachineState(state)
         state.frameSignal.trySend(Unit)
@@ -1658,6 +2239,7 @@ class MoshUdpEngine(
         }
         session.collectorJob?.cancel()
         session.connection.close()
+        synchronized(state) { state.inputQueues[session.paneId] }?.onSessionRestarting()
         stopProcessesOrQueue(state, listOf(MoshServerProcess(session.terminalId, session.pid)))
         updateBackboneSessionCount(state)
         publishMachineState(state)
@@ -1679,6 +2261,9 @@ class MoshUdpEngine(
             val history = state.restartHistoryByPane.getOrPut(paneId) { PaneRestartHistory() }
             if (history.hasReachedFailureLimit(restartFailureWindow, maxFailedStartsInWindow)) {
                 markPaneRestartExhaustedLocked(state, paneId, MoshBootstrap.MOSH_FAILED_REASON)
+                if (state.transportMode != TransportMode.MoshOnly) {
+                    state.inputQueues[paneId]?.onFallbackToSsh()
+                }
                 publishMachineState(state)
                 state.frameSignal.trySend(Unit)
                 return
@@ -1782,11 +2367,17 @@ class MoshUdpEngine(
                         mark = MoshPaneMark.InUseElsewhere,
                         reason = outcome.reason,
                     )
+                    if (state.transportMode != TransportMode.MoshOnly) {
+                        state.inputQueues[paneId]?.onFallbackToSsh()
+                    }
                     refreshFallback = state.transportMode != TransportMode.MoshOnly
                 }
 
                 is MoshPaneAttachResult.OverLimit -> {
                     state.paneMarks[paneId] = MoshPaneMarkInfo(MoshPaneMark.OverLimit)
+                    if (state.transportMode != TransportMode.MoshOnly) {
+                        state.inputQueues[paneId]?.onFallbackToSsh()
+                    }
                     refreshFallback = state.transportMode != TransportMode.MoshOnly
                 }
 
@@ -1803,6 +2394,9 @@ class MoshUdpEngine(
                     history.recordFailure(timeSource.markNow(), restartFailureWindow)
                     if (history.hasReachedFailureLimit(restartFailureWindow, maxFailedStartsInWindow)) {
                         markPaneRestartExhaustedLocked(state, paneId, reason)
+                        if (state.transportMode != TransportMode.MoshOnly) {
+                            state.inputQueues[paneId]?.onFallbackToSsh()
+                        }
                         refreshFallback = state.transportMode != TransportMode.MoshOnly
                     } else {
                         reschedule = true
@@ -2024,16 +2618,24 @@ class MoshUdpEngine(
                 is MoshPaneAttachResult.InUseElsewhere -> {
                     state.inUsePanesOnScreen += paneId
                     state.paneMarks[paneId] = MoshPaneMarkInfo(MoshPaneMark.InUseElsewhere, reason = outcome.reason)
+                    if (state.transportMode != TransportMode.MoshOnly) {
+                        state.inputQueues[paneId]?.onFallbackToSsh()
+                    }
                 }
 
                 is MoshPaneAttachResult.OverLimit -> {
                     state.paneMarks[paneId] = MoshPaneMarkInfo(MoshPaneMark.OverLimit)
+                    if (state.transportMode != TransportMode.MoshOnly) {
+                        state.inputQueues[paneId]?.onFallbackToSsh()
+                    }
                 }
 
                 is MoshPaneAttachResult.UdpBlocked -> {
                     state.paneMarks[paneId] = MoshPaneMarkInfo(MoshPaneMark.UdpBlocked, reason = outcome.reason)
                     if (state.transportMode == TransportMode.MoshOnly) {
                         state.moshOnlyRetryPending = true
+                    } else {
+                        state.inputQueues[paneId]?.onFallbackToSsh()
                     }
                 }
 
@@ -2041,6 +2643,8 @@ class MoshUdpEngine(
                     state.paneMarks[paneId] = MoshPaneMarkInfo(MoshPaneMark.Failed, reason = outcome.reason)
                     if (state.transportMode == TransportMode.MoshOnly) {
                         state.moshOnlyRetryPending = true
+                    } else {
+                        state.inputQueues[paneId]?.onFallbackToSsh()
                     }
                 }
             }
@@ -2073,6 +2677,9 @@ class MoshUdpEngine(
         state.paneMarks[attached.paneId] = MoshPaneMarkInfo(MoshPaneMark.Mosh)
         state.frozenScreensByPane.remove(attached.paneId)
         state.lastReplyByPane[attached.paneId] = contactMark
+        val sink = createInputSink(state, session)
+        val queue = getOrCreateQueueLocked(state, attached.paneId, initialSink = sink)
+        queue.onAttached(sink)
         attached.firstRttMs?.let { sampleMs ->
             rttListener?.invoke(state.machineId, sampleMs.milliseconds)
         }
@@ -2216,6 +2823,7 @@ class MoshUdpEngine(
         // Alive server PIDs with no UDP reply -> D4 steps 1 to 4.
         val allToClose = aliveSessions + deadSessions
         val aliveProcesses = aliveSessions.map { session -> MoshServerProcess(session.terminalId, session.pid) }
+        val queuesToSwitch: List<OrderedInputQueue>
         synchronized(state) {
             for (session in allToClose) {
                 session.detaching = true
@@ -2233,6 +2841,7 @@ class MoshUdpEngine(
             }
             state.sessions.clear()
             state.lastReplyByPane.clear()
+            queuesToSwitch = state.inputQueues.values.toList()
             if (isMoshOnly) {
                 state.moshOnlyRetryPending = true
             } else {
@@ -2243,6 +2852,13 @@ class MoshUdpEngine(
         for (session in allToClose) {
             session.collectorJob?.cancel()
             session.connection.close()
+        }
+        for (queue in queuesToSwitch) {
+            if (isMoshOnly) {
+                queue.onSessionRestarting()
+            } else {
+                queue.onD4Switch()
+            }
         }
 
         // Step 1: Stop alive servers by PID over SSH; if stop fails, repeat at next Live.
@@ -2515,6 +3131,9 @@ class MoshUdpEngine(
 
         /** The reason text recorded on a pane when a parked wake passes its 10 s limit (decision 6, R10). */
         const val WAKE_NOT_CONFIRMED_REASON: String = "Open the app to answer"
+
+        /** The reason text recorded when a held composer Enter drops (decision 5, R9). */
+        const val PROMPT_NOT_SENT_REASON: String = "The prompt was not sent"
 
         /** The attach-client detach prefix sequence (`Ctrl+B q`, decision 6). */
         internal val DETACH_BYTES: ByteArray = byteArrayOf(0x02, 'q'.code.toByte())

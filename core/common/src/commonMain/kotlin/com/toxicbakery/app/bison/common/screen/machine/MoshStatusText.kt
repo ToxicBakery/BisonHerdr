@@ -16,11 +16,16 @@ import com.toxicbakery.app.bison.resources.mosh_pane_mark_not_confirmed_some
 import com.toxicbakery.app.bison.resources.mosh_pane_mark_over_limit
 import com.toxicbakery.app.bison.resources.mosh_pane_mark_udp_blocked
 import com.toxicbakery.app.bison.resources.mosh_pane_size_lock
+import com.toxicbakery.app.bison.resources.mosh_paste_did_not_arrive
+import com.toxicbakery.app.bison.resources.mosh_paste_too_large
+import com.toxicbakery.app.bison.resources.mosh_prompt_not_sent
 import com.toxicbakery.app.bison.ssh.MoshControlLaneState
 import com.toxicbakery.app.bison.ssh.MoshMachineState
 import com.toxicbakery.app.bison.ssh.MoshPaneState
 import com.toxicbakery.app.bison.ssh.MoshPaneStatusMark
 import com.toxicbakery.app.bison.ssh.MoshSessionEngine
+import com.toxicbakery.app.bison.ssh.TransportFeedback
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -207,4 +212,11 @@ fun moshPaneMarkText(display: MoshPaneMarkDisplay): String = when (display) {
         display.count > 1 -> stringResource(Res.string.mosh_pane_mark_not_confirmed, display.count)
         else -> stringResource(Res.string.mosh_pane_mark_not_confirmed_some)
     }
+}
+
+/** Returns the localized string resource for a [TransportFeedback] event (decision 5, R7, R9). */
+fun transportFeedbackResource(feedback: TransportFeedback): StringResource = when (feedback) {
+    is TransportFeedback.PasteTooLarge -> Res.string.mosh_paste_too_large
+    is TransportFeedback.PasteDidNotArrive -> Res.string.mosh_paste_did_not_arrive
+    is TransportFeedback.PromptNotSent -> Res.string.mosh_prompt_not_sent
 }

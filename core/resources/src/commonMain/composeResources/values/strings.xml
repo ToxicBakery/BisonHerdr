@@ -58,6 +58,9 @@
     <string name="mosh_pane_mark_not_confirmed_one">1 key was not confirmed</string>
     <string name="mosh_pane_mark_not_confirmed">%1$d keys were not confirmed</string>
     <string name="mosh_pane_mark_not_confirmed_some">keys were not confirmed</string>
+    <string name="mosh_prompt_not_sent">The prompt was not sent</string>
+    <string name="mosh_paste_too_large">The paste is too large</string>
+    <string name="mosh_paste_did_not_arrive">The paste did not arrive</string>
     <string name="hud_pane_refresh">Refresh pane</string>
 
     <!-- Slide-Over Federated Agent Command Center -->
@@ -250,6 +253,7 @@
     <string name="agent_alert_action_no_answer">The machine sent no answer.</string>
     <string name="agent_alert_action_not_connected">The machine is not connected.</string>
     <string name="agent_alert_action_not_needed">The agent does not need an answer now.</string>
+    <string name="agent_alert_action_open_app_to_answer">Open the app to answer</string>
 
     <!-- Terminal adaptive layout: descriptions of the HUD buttons that have no text, the switcher pill, and the pane list of the host sheet -->
     <string name="hud_back_to_hosts_description">Back to hosts</string>

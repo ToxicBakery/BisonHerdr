@@ -11,6 +11,8 @@ import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.app.bison.model.SshAuthMethod
+import com.toxicbakery.app.bison.mosh.input.OrderedInputQueue
+import com.toxicbakery.app.bison.mosh.input.SshCallResult
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.AgentStatusTransitions
 import com.toxicbakery.app.bison.protocol.AgentStatusUpdate
@@ -63,6 +65,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -81,6 +84,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -358,9 +362,10 @@ internal class RealHerdrSshClient(
         var ranBatch: Boolean = false
 
         fun close() {
-            val _ = runCatching { stdin.close() }
-            val _ = runCatching { stdout.close() }
+            // Disconnect the JSch channel FIRST so any thread blocked in stdout.readLine() unblocks immediately.
+            // Calling BufferedReader.close() while readLine() holds BufferedReader.lock would deadlock.
             val _ = runCatching { channel.disconnect() }
+            val _ = runCatching { stdin.close() }
         }
     }
 
@@ -3836,6 +3841,355 @@ internal class RealHerdrSshClient(
     /** The live session of a machine at one time, or no session. See [steadySessionMark]. */
     private data class SessionMark(val sessionId: Long?)
 
+    private val hostSupportsApiBridge = ConcurrentHashMap<String, Boolean>()
+
+    /** Records whether [machineId]'s `herdr` binary supports `remote-api-bridge` (false on Herdr 0.9.0). */
+    internal fun setHostSupportsApiBridge(machineId: String, supported: Boolean) {
+        hostSupportsApiBridge[machineId] = supported
+    }
+
+    /**
+     * Closes the persistent input worker of [machineId] so any blocked `readLine()` ends immediately (decision 5).
+     */
+    internal fun closeInputWorker(machineId: String) {
+        inputWorkers.remove(machineId)?.close()
+    }
+
+    /**
+     * Sends [keys] with `pane.send_keys` on the single-shot [WorkerLane.Input] path (decision 5).
+     *
+     * Runs one time or not at all: no retry on a new worker, no one-shot fallback channel, and no `pane.read`.
+     */
+    internal suspend fun sendKeysSingleShot(
+        machine: HostMachine,
+        paneId: String,
+        keys: List<String>,
+        lockWaitDeadlineMs: Long,
+        replyDeadlineMs: Long,
+    ): SshCallResult {
+        if (keys.isEmpty()) return SshCallResult.Success
+        if (hostSupportsApiBridge[machine.id] == false) {
+            val herdr = HerdrCommand.of(machine)
+            val quotedPane = shellSingleQuote(paneId)
+            val quotedKeys = keys.joinToString(" ") { key -> shellSingleQuote(key) }
+            val command = RemoteShellCommand.Exec(
+                "if $herdr pane send-keys $quotedPane $quotedKeys; then " +
+                    """printf '{"id":"cli:request","result":{"type":"ok"}}\n'; fi""",
+            )
+            return executeSingleShotCommandOnInputLane(
+                machine = machine,
+                requestId = "cli:request",
+                command = command,
+                lockWaitDeadlineMs = lockWaitDeadlineMs,
+                replyDeadlineMs = replyDeadlineMs,
+            )
+        }
+        val requestId = "key_${revisionCounter.incrementAndGet()}"
+        val request = HerdrRpcBuilder.paneSendKeys(
+            paneId = paneId,
+            keys = keys,
+            requestId = requestId,
+        )
+        val line = HerdrRpcBuilder.toNdjsonLine(request).trim()
+        return executeSingleShotApiBridgeOnInputLane(
+            machine = machine,
+            requestId = requestId,
+            ndjsonLine = line,
+            lockWaitDeadlineMs = lockWaitDeadlineMs,
+            replyDeadlineMs = replyDeadlineMs,
+        )
+    }
+
+    /**
+     * Sends [text] with `pane.send_input` and `keys: []` on the single-shot [WorkerLane.Input] path (decision 5, R1).
+     *
+     * Runs one time or not at all: no retry on a new worker, no one-shot fallback channel, and no `pane.read`.
+     */
+    internal suspend fun sendLargePasteSingleShot(
+        machine: HostMachine,
+        paneId: String,
+        text: String,
+        lockWaitDeadlineMs: Long,
+        replyDeadlineMs: Long,
+    ): SshCallResult {
+        if (text.isEmpty()) return SshCallResult.Success
+        val requestId = "in_${revisionCounter.incrementAndGet()}"
+        val request = HerdrRpcBuilder.paneSendInput(
+            paneId = paneId,
+            text = text,
+            keys = emptyList(),
+            requestId = requestId,
+        )
+        val line = HerdrRpcBuilder.toNdjsonLine(request).trim()
+        val requestBytes = line.encodeToByteArray().size
+        if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+            recordRefusedPaste(machine.id, requestBytes)
+            return SshCallResult.ErrorReply("The paste request has $requestBytes bytes.")
+        }
+        return executeSingleShotApiBridgeOnInputLane(
+            machine = machine,
+            requestId = requestId,
+            ndjsonLine = line,
+            lockWaitDeadlineMs = lockWaitDeadlineMs,
+            replyDeadlineMs = replyDeadlineMs,
+        )
+    }
+
+    /**
+     * Sends one held [event] over SSH on the single-shot input path when a pane falls back from Mosh (decision 5).
+     */
+    internal suspend fun sendFallbackInputSingleShot(
+        machine: HostMachine,
+        paneId: String,
+        event: ClientPaneInputEvent,
+    ): SshCallResult {
+        if (event is ClientPaneInputEvent.Mouse) return SshCallResult.Success
+        if (event is ClientPaneInputEvent.Paste) {
+            val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, event.text)
+            if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+                recordRefusedPaste(machine.id, requestBytes)
+                return SshCallResult.ErrorReply("The paste request has $requestBytes bytes.")
+            }
+            val replyDeadline = OrderedInputQueue.largePasteReplyDeadlineMs(0L, requestBytes)
+            return sendLargePasteSingleShot(
+                machine = machine,
+                paneId = paneId,
+                text = event.text,
+                lockWaitDeadlineMs = FALLBACK_SINGLE_SHOT_LOCK_TIMEOUT_MS,
+                replyDeadlineMs = replyDeadline,
+            )
+        }
+        val commands = buildCoalescedInputCommands(
+            batch = listOf(PendingPaneInput(seq = 0L, paneId = paneId, event = event)),
+            onUnsupportedKey = { key ->
+                sshDebugLog.record(
+                    machineId = machine.id,
+                    tag = "RealSSH",
+                    message = "Herdr has no key for $key. The client did not send it.",
+                    isError = true,
+                )
+            },
+            onRefusedPaste = { requestBytes -> recordRefusedPaste(machine.id, requestBytes) },
+        )
+        if (commands.isEmpty()) return SshCallResult.Success
+        for (command in commands) {
+            val id = requestId(command)
+            val result = executeSingleShotApiBridgeOnInputLane(
+                machine = machine,
+                requestId = id,
+                ndjsonLine = command.ndjsonLine,
+                lockWaitDeadlineMs = FALLBACK_SINGLE_SHOT_LOCK_TIMEOUT_MS,
+                replyDeadlineMs = FALLBACK_SINGLE_SHOT_REPLY_TIMEOUT_MS,
+            )
+            if (result != SshCallResult.Success) return result
+        }
+        return SshCallResult.Success
+    }
+
+    /**
+     * Sends a held composer prompt ([text] then Enter after 300 ms) on the single-shot input path (decision 5).
+     */
+    internal suspend fun sendFallbackComposerPromptSingleShot(
+        machine: HostMachine,
+        paneId: String,
+        text: String,
+    ): SshCallResult {
+        if (text.isEmpty()) return SshCallResult.Success
+        val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, text)
+        if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+            recordRefusedPaste(machine.id, requestBytes)
+            return SshCallResult.ErrorReply("The prompt request has $requestBytes bytes.")
+        }
+        val pasteResult = sendLargePasteSingleShot(
+            machine = machine,
+            paneId = paneId,
+            text = text,
+            lockWaitDeadlineMs = FALLBACK_SINGLE_SHOT_LOCK_TIMEOUT_MS,
+            replyDeadlineMs = OrderedInputQueue.largePasteReplyDeadlineMs(0L, requestBytes),
+        )
+        if (pasteResult != SshCallResult.Success) return pasteResult
+        delay(PromptSubmission.ENTER_DELAY)
+        return sendKeysSingleShot(
+            machine = machine,
+            paneId = paneId,
+            keys = listOf("Enter"),
+            lockWaitDeadlineMs = FALLBACK_SINGLE_SHOT_LOCK_TIMEOUT_MS,
+            replyDeadlineMs = FALLBACK_SINGLE_SHOT_REPLY_TIMEOUT_MS,
+        )
+    }
+
+    /**
+     * Executes one `herdr remote-api-bridge` line on the persistent [WorkerLane.Input] channel with strict pre-write
+     * lock wait and post-write reply deadlines and zero retries (decision 5).
+     */
+    private suspend fun executeSingleShotApiBridgeOnInputLane(
+        machine: HostMachine,
+        requestId: String,
+        ndjsonLine: String,
+        lockWaitDeadlineMs: Long,
+        replyDeadlineMs: Long,
+    ): SshCallResult = executeSingleShotCommandOnInputLane(
+        machine = machine,
+        requestId = requestId,
+        command = RemoteShellCommand.ApiBridgeLine(ndjsonLine, paneInput = false),
+        lockWaitDeadlineMs = lockWaitDeadlineMs,
+        replyDeadlineMs = replyDeadlineMs,
+    )
+
+    private suspend fun executeSingleShotCommandOnInputLane(
+        machine: HostMachine,
+        requestId: String,
+        command: RemoteShellCommand,
+        lockWaitDeadlineMs: Long,
+        replyDeadlineMs: Long,
+    ): SshCallResult {
+        val mutex = laneMutexFor(machine.id, WorkerLane.Input)
+        var locked = false
+        val acquired = try {
+            withTimeoutOrNull(lockWaitDeadlineMs.coerceAtLeast(1L)) {
+                mutex.lock()
+                locked = true
+                true
+            } ?: false
+        } catch (cancelled: CancellationException) {
+            if (locked) mutex.unlock()
+            throw cancelled
+        }
+        if (!acquired) {
+            if (locked) mutex.unlock()
+            return SshCallResult.LockWaitTimedOut
+        }
+        try {
+            val session = liveSession(machine.id)
+                ?: return SshCallResult.FailedBeforeWrite("No live SSH session")
+            val worker = try {
+                withContext(Dispatchers.IO) {
+                    getOrOpenWorkerLocked(machine.id, WorkerLane.Input, session)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                return SshCallResult.FailedBeforeWrite(error.message ?: error::class.simpleName)
+            }
+
+            val herdr = HerdrCommand.of(machine)
+            val batchId = shellBatchCounter.incrementAndGet()
+            val (script, sentinel) = buildShellBatchScript(
+                batchId = batchId,
+                commands = listOf(command),
+                herdr = herdr,
+            )
+            val scriptBytes = script.toByteArray(Charsets.UTF_8)
+
+            // Write once to the worker stdin. A failure here occurs before bytes reach Herdr.
+            val writeError = withContext(Dispatchers.IO) {
+                try {
+                    worker.stdin.write(scriptBytes)
+                    worker.stdin.flush()
+                    null
+                } catch (error: IOException) {
+                    inputWorkers.remove(machine.id, worker)
+                    worker.close()
+                    error
+                }
+            }
+            if (writeError != null) {
+                return SshCallResult.FailedBeforeWrite(writeError.message ?: writeError::class.simpleName)
+            }
+
+            // Bytes are on the wire: NEVER retry. Wait up to replyDeadlineMs; close worker on timeout.
+            val readDeferred = CompletableDeferred<Result<String>>()
+            val readerJob = scope.launch(Dispatchers.IO) {
+                val result = runCatching { readWorkerUntilSentinel(worker, sentinel) }
+                readDeferred.complete(result)
+            }
+            val readOutcome = try {
+                withTimeoutOrNull(replyDeadlineMs.coerceAtLeast(1L)) {
+                    readDeferred.await()
+                }
+            } catch (cancelled: CancellationException) {
+                inputWorkers.remove(machine.id, worker)
+                worker.close()
+                readerJob.cancel()
+                throw cancelled
+            }
+            if (readOutcome == null) {
+                inputWorkers.remove(machine.id, worker)
+                worker.close()
+                readerJob.cancel()
+                sshDebugLog.record(
+                    machineId = machine.id,
+                    tag = "RealSSH",
+                    message = "Single-shot SSH input $requestId timed out after $replyDeadlineMs ms; closed input worker.",
+                    isError = true,
+                )
+                return SshCallResult.ReplyTimedOut
+            }
+            val output = readOutcome.getOrElse { error ->
+                inputWorkers.remove(machine.id, worker)
+                worker.close()
+                sshDebugLog.record(
+                    machineId = machine.id,
+                    tag = "RealSSH",
+                    message = "Single-shot SSH input $requestId stream closed after write: ${error.message}",
+                    isError = true,
+                )
+                return SshCallResult.EmptyReply
+            }
+            worker.ranBatch = true
+            return classifySingleShotBridgeReply(requestId, output)
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    private fun shellSingleQuote(value: String): String =
+        "'" + value.replace("'", "'\"'\"'") + "'"
+
+    private fun readWorkerUntilSentinel(
+        worker: PersistentShellWorker,
+        sentinel: String,
+    ): String {
+        val out = StringBuilder(256)
+        while (true) {
+            val line = worker.stdout.readLine()
+                ?: throw IOException("Persistent SSH shell stream closed before sentinel")
+            val trimmed = line.trim()
+            if (trimmed == sentinel) {
+                break
+            }
+            if (trimmed.endsWith(sentinel)) {
+                val prefix = line.substringBeforeLast(sentinel)
+                if (prefix.isNotEmpty()) {
+                    out.append(prefix).append('\n')
+                }
+                break
+            }
+            out.append(line).append('\n')
+        }
+        return out.toString()
+    }
+
+    private fun classifySingleShotBridgeReply(requestId: String, output: String): SshCallResult {
+        val jsonObjects = output.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("{") }
+            .mapNotNull { line -> runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() }
+            .filter { obj -> "result" in obj || "error" in obj }
+            .toList()
+        val answer = jsonObjects.firstOrNull { obj ->
+            (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content == requestId
+        } ?: jsonObjects.firstOrNull()
+            ?: return SshCallResult.EmptyReply
+        val errorObj = answer["error"]?.takeUnless { it is JsonNull } as? JsonObject
+        if (errorObj != null) {
+            val msg = (errorObj["message"] as? JsonPrimitive)?.contentOrNull
+                ?: (errorObj["code"] as? JsonPrimitive)?.contentOrNull
+            return SshCallResult.ErrorReply(msg)
+        }
+        return SshCallResult.Success
+    }
+
     private fun runCommandsOnWorker(
         worker: PersistentShellWorker,
         commands: List<RemoteShellCommand>,
@@ -4686,6 +5040,8 @@ internal class RealHerdrSshClient(
         private const val PASSWORD_QUESTION = "Password"
         private const val SERVER_ALIVE_INTERVAL_MS = 10_000
         private const val SERVER_ALIVE_COUNT_MAX = 3
+        private const val FALLBACK_SINGLE_SHOT_LOCK_TIMEOUT_MS = 3_000L
+        private const val FALLBACK_SINGLE_SHOT_REPLY_TIMEOUT_MS = 3_000L
         private const val CHANNEL_CONNECT_TIMEOUT_MS = 5_000
 
         /** The erase size after an erase of a word or of a line. See [recordPaneInput]. */

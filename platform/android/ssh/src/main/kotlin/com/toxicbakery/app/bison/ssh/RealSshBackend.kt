@@ -9,6 +9,7 @@ import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.app.bison.model.SshAuthMethod
 import com.toxicbakery.app.bison.model.TransportMode
+import com.toxicbakery.app.bison.mosh.input.SshCallResult
 import com.toxicbakery.app.bison.mosh.ssp.DatagramPort
 import com.toxicbakery.app.bison.mosh.ssp.JvmDatagramPort
 import com.toxicbakery.app.bison.mosh.ssp.MoshConnection
@@ -30,6 +31,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -246,6 +248,89 @@ class RealSshBackend internal constructor(
         }
 
         override fun isControlLaneLive(machineId: String): Boolean = client.hasLiveSession(machineId)
+
+        override fun requestControlLaneReconnect(machineId: String) {
+            client.reconnectNow(machineId, deadSessionId = null)
+        }
+
+        override fun onInputWriteDeadlineExceeded(machineId: String, inLiveState: Boolean) {
+            client.closeInputWorker(machineId)
+            val engine = moshUdpEngine ?: return
+            if (!inLiveState) return
+            engine.sessionScope.launch {
+                when (val liveness = client.checkLiveness(machineId, SshTransportManager.LIVENESS_TIMEOUT)) {
+                    LivenessResult.Live -> engine.onControlLaneLive(machineId, verifiedAfterChange = false)
+                    is LivenessResult.Dead -> {
+                        engine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
+                        client.reconnectNow(machineId, liveness.sessionId)
+                    }
+                }
+            }
+        }
+
+        override suspend fun sendKeysSingleShot(
+            machineId: String,
+            paneId: String,
+            keys: List<String>,
+            lockWaitDeadlineMs: Long,
+            replyDeadlineMs: Long,
+        ): SshCallResult {
+            val (machine, _) = machineRoutes[machineId]
+                ?: return SshCallResult.FailedBeforeWrite("No active machine route for $machineId")
+            return client.sendKeysSingleShot(
+                machine = machine,
+                paneId = paneId,
+                keys = keys,
+                lockWaitDeadlineMs = lockWaitDeadlineMs,
+                replyDeadlineMs = replyDeadlineMs,
+            )
+        }
+
+        override suspend fun sendLargePasteSingleShot(
+            machineId: String,
+            paneId: String,
+            text: String,
+            lockWaitDeadlineMs: Long,
+            replyDeadlineMs: Long,
+        ): SshCallResult {
+            val (machine, _) = machineRoutes[machineId]
+                ?: return SshCallResult.FailedBeforeWrite("No active machine route for $machineId")
+            return client.sendLargePasteSingleShot(
+                machine = machine,
+                paneId = paneId,
+                text = text,
+                lockWaitDeadlineMs = lockWaitDeadlineMs,
+                replyDeadlineMs = replyDeadlineMs,
+            )
+        }
+
+        override suspend fun sendFallbackInputSingleShot(
+            machineId: String,
+            paneId: String,
+            event: ClientPaneInputEvent,
+        ): SshCallResult {
+            val (machine, _) = machineRoutes[machineId]
+                ?: return SshCallResult.FailedBeforeWrite("No active machine route for $machineId")
+            return client.sendFallbackInputSingleShot(
+                machine = machine,
+                paneId = paneId,
+                event = event,
+            )
+        }
+
+        override suspend fun sendFallbackComposerPromptSingleShot(
+            machineId: String,
+            paneId: String,
+            text: String,
+        ): SshCallResult {
+            val (machine, _) = machineRoutes[machineId]
+                ?: return SshCallResult.FailedBeforeWrite("No active machine route for $machineId")
+            return client.sendFallbackComposerPromptSingleShot(
+                machine = machine,
+                paneId = paneId,
+                text = text,
+            )
+        }
     }
 
     init {
@@ -425,7 +510,9 @@ class RealSshBackend internal constructor(
 
         when (val preflight = moshBootstrap.checkHostSupport(machine, route)) {
             is MoshPreflightResult.Unsupported -> return moshFallback(machine, preflight.reason)
-            is MoshPreflightResult.Ready -> Unit
+            is MoshPreflightResult.Ready -> {
+                client.setHostSupportsApiBridge(machine.id, preflight.herdrVersion > HerdrVersion(0, 9, 0))
+            }
         }
 
         val snapshotInfo = client.fetchSnapshotForMosh(machine, route)

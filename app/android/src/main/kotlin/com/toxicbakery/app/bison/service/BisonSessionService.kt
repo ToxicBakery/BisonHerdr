@@ -21,8 +21,8 @@ import com.toxicbakery.app.bison.activity.StartedActivityCounter
 import com.toxicbakery.app.bison.debug.DebugServer
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.protocol.AgentStatus
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
-import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.protocol.SemanticNotification
 import com.toxicbakery.app.bison.resources.Res
@@ -31,11 +31,14 @@ import com.toxicbakery.app.bison.resources.agent_alert_action_failed_title
 import com.toxicbakery.app.bison.resources.agent_alert_action_no_answer
 import com.toxicbakery.app.bison.resources.agent_alert_action_not_needed
 import com.toxicbakery.app.bison.resources.agent_alert_action_not_connected
+import com.toxicbakery.app.bison.resources.agent_alert_action_open_app_to_answer
 import com.toxicbakery.app.bison.resources.agent_alert_blocked_title
 import com.toxicbakery.app.bison.resources.agent_alert_done_title
+import com.toxicbakery.app.bison.resources.mosh_prompt_not_sent
 import com.toxicbakery.app.bison.resources.service_notification_action_disconnect_all
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.LocalNetworkAccess
+import com.toxicbakery.app.bison.ssh.NotificationInputResult
 import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
 import com.toxicbakery.app.bison.ssh.SshRequest
 import com.toxicbakery.app.bison.ssh.SshRequestManager
@@ -333,6 +336,17 @@ class BisonSessionService : Service(), DIAware {
                     debugServer.handleResizeShell(request.machineId, request.cols, request.rows)
 
                 is SshRequest.RefreshPane -> false
+                is SshRequest.ScrollPane -> {
+                    val rpc = HerdrRpcBuilder.paneScroll(
+                        paneId = request.paneId,
+                        offsetFromBottom = request.offsetFromBottom,
+                    )
+                    debugServer.handleEndpointCommand(
+                        machineId = request.machineId,
+                        method = rpc.method,
+                        paramsJson = rpc.paramsJson,
+                    ) != null
+                }
                 is SshRequest.TriggerNetworkRoam -> false
                 is SshRequest.PromptHardwareKeyTouch -> false
             }
@@ -350,6 +364,7 @@ class BisonSessionService : Service(), DIAware {
             is SshRequest.SubmitAgentPrompt -> request.machineId
             is SshRequest.ResizeShell -> request.machineId
             is SshRequest.RefreshPane -> request.machineId
+            is SshRequest.ScrollPane -> request.machineId
             is SshRequest.TriggerNetworkRoam -> request.machineId
             is SshRequest.PromptHardwareKeyTouch -> request.machineId
         }
@@ -478,25 +493,50 @@ class BisonSessionService : Service(), DIAware {
             return
         }
         val result = withContext(Dispatchers.IO) {
-            work.action.perform { request -> sendAgentAlertRequest(work.machineId, request) }
+            if (debugServer.isEnabled) {
+                val demoResult = performDemoAgentAlertAction(work.machineId, work.action)
+                if (demoResult != null) return@withContext demoResult
+            }
+            networkEventGate.markTransportActive()
+            when (val action = work.action) {
+                is AgentAlertAction.Approve ->
+                    sshTransportManager.performNotificationKey(work.machineId, action.paneId, ClientKeyCode.Enter)
+
+                is AgentAlertAction.Reject ->
+                    sshTransportManager.performNotificationKey(work.machineId, action.paneId, ClientKeyCode.Escape)
+
+                is AgentAlertAction.Reply ->
+                    sshTransportManager.performNotificationReply(work.machineId, action.paneId, action.text)
+            }
         }
         when (result) {
-            AgentAlertAction.Result.Sent -> cancelAgentAlert(work.machineId, paneId, work.sequence)
-            is AgentAlertAction.Result.Failed ->
+            NotificationInputResult.Sent -> cancelAgentAlert(work.machineId, paneId, work.sequence)
+            NotificationInputResult.OpenAppToAnswer ->
+                postAgentAlertFailure(work, getString(Res.string.agent_alert_action_open_app_to_answer))
+
+            NotificationInputResult.PromptNotSent ->
+                postAgentAlertFailure(work, getString(Res.string.mosh_prompt_not_sent))
+
+            is NotificationInputResult.Failed ->
                 postAgentAlertFailure(work, result.cause ?: getString(Res.string.agent_alert_action_no_answer))
         }
     }
 
-    /** Sends [request] to the demo server or to the SSH transport, and returns the answer. */
-    private suspend fun sendAgentAlertRequest(machineId: String, request: ClientShellEndpointRequest): String? {
-        val demoAnswer = if (debugServer.isEnabled) {
-            debugServer.handleEndpointCommand(machineId, request.method, request.paramsJson)
-        } else {
-            null
+    /** Sends [action] to the demo server when enabled and returns the result, or null for a real machine. */
+    private suspend fun performDemoAgentAlertAction(
+        machineId: String,
+        action: AgentAlertAction,
+    ): NotificationInputResult? {
+        var handledByDemo = false
+        val result = action.perform { request ->
+            val answer = debugServer.handleEndpointCommand(machineId, request.method, request.paramsJson)
+            if (answer != null) handledByDemo = true
+            answer
         }
-        return demoAnswer ?: run {
-            networkEventGate.markTransportActive()
-            sshTransportManager.sendEndpointCommand(machineId, request)
+        if (!handledByDemo) return null
+        return when (result) {
+            AgentAlertAction.Result.Sent -> NotificationInputResult.Sent
+            is AgentAlertAction.Result.Failed -> NotificationInputResult.Failed(result.cause)
         }
     }
 

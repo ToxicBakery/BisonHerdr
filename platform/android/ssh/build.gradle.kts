@@ -48,11 +48,13 @@ dependencies {
     androidTestImplementation(libs.kotlin.testJunit)
 }
 
-// The real mosh-server tests skip when mosh-server is absent, and fail when BISON_REQUIRE_MOSH is 1. The variable
-// and the path of mosh-server on the PATH are inputs. Thus a run never uses a cached result of a run that skipped
-// for a different reason.
+// The real mosh-server and real Herdr tests skip when their binaries are absent, and fail when BISON_REQUIRE_MOSH
+// is 1 or when BISON_HERDR_BIN / BISON_HERDR_090_BIN are set. These variables and the path of mosh-server on the
+// PATH are inputs. Thus a run never uses a cached result of a run that skipped for a different reason.
 tasks.withType<Test>().configureEach {
     inputs.property("bisonRequireMosh", providers.environmentVariable("BISON_REQUIRE_MOSH").orElse(""))
+    inputs.property("bisonHerdrBin", providers.environmentVariable("BISON_HERDR_BIN").orElse(""))
+    inputs.property("bisonHerdr090Bin", providers.environmentVariable("BISON_HERDR_090_BIN").orElse(""))
     inputs.property(
         "moshServerPath",
         providers.environmentVariable("PATH").orElse("").map { path ->

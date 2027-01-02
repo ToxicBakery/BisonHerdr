@@ -246,9 +246,12 @@ class ControlRequestRunnerTest {
 
         val input = SshRequest.ResizeShell("workbox", cols = 80u, rows = 24u)
         routeSshRequest(input, stateManager, localNetworkAccess, fastQueue, controlQueue)
+        val scroll = SshRequest.ScrollPane("workbox", paneId = "w1:p1", offsetFromBottom = 9)
+        routeSshRequest(scroll, stateManager, localNetworkAccess, fastQueue, controlQueue)
         runCurrent()
         assertTrue(localNetworkWait.isActive, "Pane input ended the wait")
         assertSame(input, fastQueue.tryReceive().getOrNull())
+        assertSame(scroll, fastQueue.tryReceive().getOrNull())
 
         val disconnect = SshRequest.Disconnect("workbox")
         routeSshRequest(disconnect, stateManager, localNetworkAccess, fastQueue, controlQueue)

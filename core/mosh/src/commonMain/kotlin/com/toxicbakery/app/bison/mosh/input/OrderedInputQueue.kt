@@ -9,6 +9,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -87,6 +88,12 @@ interface MoshInputSink {
      * ended or closed.
      */
     suspend fun sendKeys(bytes: ByteArray, waitForEchoAck: Boolean = false): Long?
+
+    /**
+     * When the session is parked, waits until [eventIndex] is acknowledged within the wake limit (R10).
+     * Returns true when unparked or when the wake succeeded; returns false when the wake limit passed.
+     */
+    suspend fun awaitDeliveredIfParked(eventIndex: Long): Boolean = true
 }
 
 /**
@@ -152,6 +159,33 @@ interface SshInputCaller {
     ): SshCallResult
 }
 
+/** Outcome of [OrderedInputQueue.enqueueInputAndWait]. */
+enum class InputDeliveryOutcome {
+    /** The input went out (and was acknowledged if the session was parked). */
+    Sent,
+
+    /** A paste exceeded `HerdrLimits.MAX_REQUEST_BYTES` and was refused before send. */
+    Refused,
+
+    /** A parked session wake passed its 10 s limit without server acknowledgment (R10). */
+    WakeTimedOut,
+
+    /** The queue closed or the send failed. */
+    Failed,
+}
+
+/** Outcome of [OrderedInputQueue.enqueueComposerSubmitAndWait]. */
+enum class ComposerSubmitOutcome {
+    /** Both the paste and its held Enter went out (and were acknowledged if parked). */
+    Sent,
+
+    /** The prompt exceeded the request limit, failed to paste, or its held Enter was dropped (R2, R9). */
+    PromptNotSent,
+
+    /** A parked session wake passed its 10 s limit without server acknowledgment (R10). */
+    WakeTimedOut,
+}
+
 /**
  * Diagnostic and UI feedback events emitted by [OrderedInputQueue].
  */
@@ -195,6 +229,8 @@ class OrderedInputQueue(
     initialSink: MoshInputSink? = null,
     startInSshFallback: Boolean = false,
     private val timeSource: TimeSource = TimeSource.Monotonic,
+    private val composerEnterLimitMs: Long = COMPOSER_ENTER_LIMIT_MS,
+    private val onEvent: ((OrderedInputEvent) -> Unit)? = null,
 ) : AutoCloseable {
 
     private sealed interface SessionMode {
@@ -212,9 +248,20 @@ class OrderedInputQueue(
     }
 
     private sealed interface QueueItem {
-        data class Input(val event: ClientPaneInputEvent) : QueueItem
-        data class ComposerSubmit(val text: String) : QueueItem
-        data class Detach(val waitTimeoutMs: Long) : QueueItem
+        data class Input(
+            val event: ClientPaneInputEvent,
+            val done: CompletableDeferred<InputDeliveryOutcome>? = null,
+        ) : QueueItem
+
+        data class ComposerSubmit(
+            val text: String,
+            val done: CompletableDeferred<ComposerSubmitOutcome>? = null,
+        ) : QueueItem
+
+        data class Detach(
+            val waitTimeoutMs: Long,
+            val done: CompletableDeferred<Boolean>? = null,
+        ) : QueueItem
     }
 
     private enum class BarrierOutcome {
@@ -257,6 +304,9 @@ class OrderedInputQueue(
     @Volatile
     private var sshStalledAfterWriteDeadline: Boolean = false
 
+    @Volatile
+    private var wakeTimedOutFlag: Boolean = false
+
     private var lastMoshEventIndex: Long = 0L
     private var lastMoshSentAtMs: Long = 0L
     private var lastMoshNeedsExtraSettle: Boolean = false
@@ -272,11 +322,31 @@ class OrderedInputQueue(
         return incoming.trySend(QueueItem.Input(event)).isSuccess
     }
 
+    /** Enqueues one semantic pane [event] in FIFO order and waits for its delivery outcome. */
+    suspend fun enqueueInputAndWait(event: ClientPaneInputEvent): InputDeliveryOutcome {
+        if (sessionMode.value is SessionMode.Closed) return InputDeliveryOutcome.Failed
+        val done = CompletableDeferred<InputDeliveryOutcome>()
+        _isIdle.value = false
+        if (!incoming.trySend(QueueItem.Input(event, done)).isSuccess) return InputDeliveryOutcome.Failed
+        return done.await()
+    }
+
     /** Enqueues a composer prompt or inline reply [text] using rule R2. */
     fun enqueueComposerSubmit(text: String): Boolean {
         if (sessionMode.value is SessionMode.Closed) return false
         _isIdle.value = false
         return incoming.trySend(QueueItem.ComposerSubmit(text)).isSuccess
+    }
+
+    /** Enqueues a composer prompt or inline reply [text] using rule R2 and waits for its outcome. */
+    suspend fun enqueueComposerSubmitAndWait(text: String): ComposerSubmitOutcome {
+        if (sessionMode.value is SessionMode.Closed) return ComposerSubmitOutcome.PromptNotSent
+        val done = CompletableDeferred<ComposerSubmitOutcome>()
+        _isIdle.value = false
+        if (!incoming.trySend(QueueItem.ComposerSubmit(text, done)).isSuccess) {
+            return ComposerSubmitOutcome.PromptNotSent
+        }
+        return done.await()
     }
 
     /** Enqueues a Mosh detach (`0x02 q`) followed by a wait of up to [waitTimeoutMs] for the end state. */
@@ -286,9 +356,22 @@ class OrderedInputQueue(
         return incoming.trySend(QueueItem.Detach(waitTimeoutMs)).isSuccess
     }
 
+    /**
+     * Enqueues a Mosh detach (`0x02 q`), waits up to [waitTimeoutMs] for the end state, and returns true when the
+     * session reached the end state cleanly. Later input waits behind this detach item.
+     */
+    suspend fun enqueueDetachAndWait(waitTimeoutMs: Long = DETACH_END_TIMEOUT_MS): Boolean {
+        if (sessionMode.value is SessionMode.Closed) return false
+        val done = CompletableDeferred<Boolean>()
+        _isIdle.value = false
+        if (!incoming.trySend(QueueItem.Detach(waitTimeoutMs, done)).isSuccess) return false
+        return done.await()
+    }
+
     /** Transitions the queue to [sink] after the attach check passes, releasing held input over Mosh. */
     fun onAttached(sink: MoshInputSink) {
         if (sessionMode.value is SessionMode.Closed) return
+        wakeTimedOutFlag = false
         sessionMode.value = SessionMode.Attached(sink, nextGeneration++)
     }
 
@@ -318,6 +401,7 @@ class OrderedInputQueue(
      */
     fun onWakeTimedOut() {
         if (sessionMode.value is SessionMode.Closed) return
+        wakeTimedOutFlag = true
         sessionMode.value = SessionMode.Starting
     }
 
@@ -374,8 +458,25 @@ class OrderedInputQueue(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
+            completeRemainingPendingOnClose()
             _isIdle.value = true
         }
+    }
+
+    private fun completeRemainingPendingOnClose() {
+        drainIncomingIntoPending()
+        while (pending.isNotEmpty()) {
+            when (val item = pending.removeFirst()) {
+                is QueueItem.Input -> item.done?.complete(InputDeliveryOutcome.Failed)
+                is QueueItem.ComposerSubmit -> item.done?.complete(ComposerSubmitOutcome.PromptNotSent)
+                is QueueItem.Detach -> item.done?.complete(false)
+            }
+        }
+    }
+
+    private fun emitEvent(event: OrderedInputEvent) {
+        onEvent?.invoke(event)
+        _events.tryEmit(event)
     }
 
     private fun drainIncomingIntoPending() {
@@ -417,11 +518,13 @@ class OrderedInputQueue(
             is QueueItem.Input -> processAttachedInput(mode, item)
             is QueueItem.ComposerSubmit -> {
                 pending.removeFirst()
-                processAttachedComposerSubmit(mode, item.text)
+                val outcome = processAttachedComposerSubmit(mode, item.text)
+                item.done?.complete(outcome)
             }
             is QueueItem.Detach -> {
                 pending.removeFirst()
-                processDetach(mode, item.waitTimeoutMs)
+                val endedCleanly = processDetach(mode, item.waitTimeoutMs)
+                item.done?.complete(endedCleanly)
             }
         }
     }
@@ -431,17 +534,27 @@ class OrderedInputQueue(
         when (val classified = KeyClassifier.classify(paneId, firstItem.event, sink.screenModes)) {
             InputClass.Ignored -> {
                 pending.removeFirst()
+                firstItem.done?.complete(InputDeliveryOutcome.Sent)
             }
 
             is InputClass.RefusedPaste -> {
                 pending.removeFirst()
-                _events.tryEmit(OrderedInputEvent.PasteRefused(paneId, classified.requestBytes, classified.reason))
+                emitEvent(OrderedInputEvent.PasteRefused(paneId, classified.requestBytes, classified.reason))
+                firstItem.done?.complete(InputDeliveryOutcome.Refused)
             }
 
             is InputClass.Mosh -> {
-                val pushed = pushToMosh(sink, classified.encoded)
-                if (pushed) {
+                val eventIndex = pushToMoshReturningIndex(sink, classified.encoded)
+                if (eventIndex != null) {
                     pending.removeFirst()
+                    val delivered = sink.awaitDeliveredIfParked(eventIndex)
+                    firstItem.done?.complete(
+                        if (delivered) InputDeliveryOutcome.Sent else InputDeliveryOutcome.WakeTimedOut,
+                    )
+                } else if (wakeTimedOutFlag) {
+                    pending.removeFirst()
+                    firstItem.done?.complete(InputDeliveryOutcome.WakeTimedOut)
+                    sessionMode.compareAndSet(mode, SessionMode.Starting)
                 } else {
                     // Session ended before send; keep item in pending for restart or fallback.
                     sessionMode.compareAndSet(mode, SessionMode.Starting)
@@ -456,13 +569,15 @@ class OrderedInputQueue(
 
             is InputClass.SshLargePaste -> {
                 pending.removeFirst()
-                sendSshLargePaste(mode, classified.text, classified.requestBytes)
+                val ok = sendSshLargePaste(mode, classified.text, classified.requestBytes)
+                firstItem.done?.complete(if (ok) InputDeliveryOutcome.Sent else InputDeliveryOutcome.Failed)
             }
         }
     }
 
     private data class QueuedSshKey(
         val original: ClientPaneInputEvent,
+        val done: CompletableDeferred<InputDeliveryOutcome>?,
         val spec: String,
         val fallback: MoshEncodedInput?,
     )
@@ -475,7 +590,7 @@ class OrderedInputQueue(
             val classified = KeyClassifier.classify(paneId, head.event, modes)
             if (classified !is InputClass.SshKey) break
             pending.removeFirst()
-            batch.add(QueuedSshKey(head.event, classified.spec, classified.fallback))
+            batch.add(QueuedSshKey(head.event, head.done, classified.spec, classified.fallback))
         }
         return batch
     }
@@ -489,7 +604,7 @@ class OrderedInputQueue(
             BarrierOutcome.Aborted -> {
                 // Session transitioned before any key went out; re-queue at the front in original order.
                 for (i in batch.lastIndex downTo 0) {
-                    pending.addFirst(QueueItem.Input(batch[i].original))
+                    pending.addFirst(QueueItem.Input(batch[i].original, batch[i].done))
                 }
                 return
             }
@@ -519,7 +634,9 @@ class OrderedInputQueue(
         val specs = batch.map { key -> key.spec }
 
         when (sshCaller.sendKeys(paneId, specs, lockDeadline, replyDeadline)) {
-            SshCallResult.Success -> Unit
+            SshCallResult.Success -> {
+                batch.forEach { it.done?.complete(InputDeliveryOutcome.Sent) }
+            }
 
             SshCallResult.LockWaitTimedOut,
             is SshCallResult.FailedBeforeWrite,
@@ -533,10 +650,12 @@ class OrderedInputQueue(
                 // R5 case 4: written call never resends; stall subsequent SSH keys until liveness check passes.
                 sshStalledAfterWriteDeadline = true
                 sshCaller.onWriteDeadlineExceeded(inLiveState = sshCaller.laneState() == SshLaneState.Live)
+                batch.forEach { it.done?.complete(InputDeliveryOutcome.Failed) }
             }
 
             SshCallResult.EmptyReply -> {
                 // Written call with empty reply: never resend to avoid duplicate keys.
+                batch.forEach { it.done?.complete(InputDeliveryOutcome.Failed) }
             }
         }
     }
@@ -544,16 +663,24 @@ class OrderedInputQueue(
     private suspend fun sendFallbackCsiBatch(mode: SessionMode.Attached, batch: List<QueuedSshKey>) {
         val sink = mode.sink
         for (index in batch.indices) {
-            val encoded = batch[index].fallback ?: continue
-            val pushed = pushToMosh(sink, encoded)
-            if (!pushed) {
+            val encoded = batch[index].fallback
+            if (encoded == null) {
+                batch[index].done?.complete(InputDeliveryOutcome.Sent)
+                continue
+            }
+            val eventIndex = pushToMoshReturningIndex(sink, encoded)
+            if (eventIndex == null) {
                 // Re-queue remaining unsent keys if session ended mid-batch.
                 for (rem in batch.lastIndex downTo index) {
-                    pending.addFirst(QueueItem.Input(batch[rem].original))
+                    pending.addFirst(QueueItem.Input(batch[rem].original, batch[rem].done))
                 }
                 sessionMode.compareAndSet(mode, SessionMode.Starting)
                 return
             }
+            val delivered = sink.awaitDeliveredIfParked(eventIndex)
+            batch[index].done?.complete(
+                if (delivered) InputDeliveryOutcome.Sent else InputDeliveryOutcome.WakeTimedOut,
+            )
         }
     }
 
@@ -570,7 +697,7 @@ class OrderedInputQueue(
             }
             BarrierOutcome.AckTimedOut -> {
                 // Paste has no CSI form: refuse and release queue (decision 5).
-                _events.tryEmit(
+                emitEvent(
                     OrderedInputEvent.PasteFailed(paneId, "Server did not acknowledge prior Mosh state in 1 s."),
                 )
                 return false
@@ -580,7 +707,7 @@ class OrderedInputQueue(
 
         val lane = sshCaller.laneState()
         if (lane != SshLaneState.Live || sshStalledAfterWriteDeadline) {
-            _events.tryEmit(OrderedInputEvent.PasteFailed(paneId, "The SSH lane is not open for a large paste."))
+            emitEvent(OrderedInputEvent.PasteFailed(paneId, "The SSH lane is not open for a large paste."))
             return false
         }
 
@@ -592,73 +719,79 @@ class OrderedInputQueue(
             SshCallResult.Success -> true
 
             SshCallResult.LockWaitTimedOut -> {
-                _events.tryEmit(OrderedInputEvent.PasteFailed(paneId, "Large paste waited past the lock deadline."))
+                emitEvent(OrderedInputEvent.PasteFailed(paneId, "Large paste waited past the lock deadline."))
                 false
             }
 
             is SshCallResult.FailedBeforeWrite -> {
-                _events.tryEmit(
+                emitEvent(
                     OrderedInputEvent.PasteFailed(paneId, result.reason ?: "Large paste failed before write."),
                 )
                 false
             }
 
             is SshCallResult.ErrorReply -> {
-                _events.tryEmit(OrderedInputEvent.PasteFailed(paneId, result.reason ?: "Herdr refused the paste."))
+                emitEvent(OrderedInputEvent.PasteFailed(paneId, result.reason ?: "Herdr refused the paste."))
                 false
             }
 
             SshCallResult.EmptyReply -> {
-                _events.tryEmit(OrderedInputEvent.PasteFailed(paneId, "Herdr returned an empty reply for the paste."))
+                emitEvent(OrderedInputEvent.PasteFailed(paneId, "Herdr returned an empty reply for the paste."))
                 false
             }
 
             SshCallResult.ReplyTimedOut -> {
                 sshStalledAfterWriteDeadline = true
                 sshCaller.onWriteDeadlineExceeded(inLiveState = sshCaller.laneState() == SshLaneState.Live)
-                _events.tryEmit(OrderedInputEvent.PasteFailed(paneId, "Large paste timed out waiting for a reply."))
+                emitEvent(OrderedInputEvent.PasteFailed(paneId, "Large paste timed out waiting for a reply."))
                 false
             }
         }
     }
 
-    private suspend fun processAttachedComposerSubmit(mode: SessionMode.Attached, text: String) {
-        if (text.isEmpty()) return
+    private suspend fun processAttachedComposerSubmit(
+        mode: SessionMode.Attached,
+        text: String,
+    ): ComposerSubmitOutcome {
+        if (text.isEmpty()) return ComposerSubmitOutcome.Sent
         val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, text)
         if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
-            _events.tryEmit(
+            emitEvent(
                 OrderedInputEvent.PromptNotSent(
                     paneId = paneId,
                     reason = "The prompt request has $requestBytes bytes, which exceeds ${HerdrLimits.MAX_REQUEST_BYTES} bytes.",
                     countedUnconfirmed = false,
                 ),
             )
-            return
+            return ComposerSubmitOutcome.PromptNotSent
         }
 
         val utf8Bytes = text.encodeToByteArray().size
-        if (utf8Bytes > KeyClassifier.MAX_MOSH_PASTE_BYTES) {
+        return if (utf8Bytes > KeyClassifier.MAX_MOSH_PASTE_BYTES) {
             processLargeComposerSubmit(mode, text, requestBytes)
         } else {
             processMoshComposerSubmit(mode, text)
         }
     }
 
-    private suspend fun processMoshComposerSubmit(mode: SessionMode.Attached, text: String) {
+    private suspend fun processMoshComposerSubmit(
+        mode: SessionMode.Attached,
+        text: String,
+    ): ComposerSubmitOutcome {
         val sink = mode.sink
         val paste = MoshKeyEncoder.encodePaste(text)
         val pasteIndex = sink.sendKeys(paste.bytes, waitForEchoAck = true)
         if (pasteIndex == null) {
             dropHeldComposerEnter("The Mosh session ended before the prompt paste went out.")
             sessionMode.compareAndSet(mode, SessionMode.Starting)
-            return
+            return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
         }
         val pasteSentAtMs = nowMs()
         lastMoshEventIndex = pasteIndex
         lastMoshSentAtMs = pasteSentAtMs
         lastMoshNeedsExtraSettle = true
 
-        val overallDeadlineMs = pasteSentAtMs + COMPOSER_ENTER_LIMIT_MS
+        val overallDeadlineMs = pasteSentAtMs + composerEnterLimitMs
 
         var enterSent = false
         var dropped = false
@@ -673,7 +806,7 @@ class OrderedInputQueue(
             if (!ackArrived) {
                 dropped = true
                 dropHeldComposerEnter("The prompt paste had no server acknowledgment before transition or timeout.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
 
             // Phase 2: wait for echo ack, up to 1 s after server ack (and still bounded by the 10 s overall limit).
@@ -689,7 +822,7 @@ class OrderedInputQueue(
                 // R9: even after server ack, D4 / fallback / session end / stop / wake timeout / 10 s limit drops \r.
                 dropped = true
                 dropHeldComposerEnter("The prompt was not sent.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
 
             // Phase 3: wait 300 ms after echo ack (or 1 s after ack), still aborting on transition or 10 s limit.
@@ -700,28 +833,35 @@ class OrderedInputQueue(
                 }
                 dropped = true
                 dropHeldComposerEnter("The held Enter passed the 10 s time limit.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
             if (!delayOrAbort(mode, COMPOSER_ENTER_DELAY_MS)) {
                 dropped = true
                 dropHeldComposerEnter("The prompt was not sent.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
 
             if (isAborted(mode)) {
                 dropped = true
                 dropHeldComposerEnter("The prompt was not sent.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
 
-            val enterPushed = pushToMosh(sink, MoshKeyEncoder.encodeComposerEnter())
-            if (!enterPushed) {
+            val enterIndex = pushToMoshReturningIndex(sink, MoshKeyEncoder.encodeComposerEnter())
+            if (enterIndex == null) {
                 dropped = true
                 dropHeldComposerEnter("The Mosh session ended before Enter went out.")
                 sessionMode.compareAndSet(mode, SessionMode.Starting)
-            } else {
-                enterSent = true
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
+            val delivered = sink.awaitDeliveredIfParked(enterIndex)
+            if (!delivered) {
+                dropped = true
+                dropHeldComposerEnter("The held Enter passed the wake limit.")
+                return ComposerSubmitOutcome.WakeTimedOut
+            }
+            enterSent = true
+            return ComposerSubmitOutcome.Sent
         } catch (cancelled: CancellationException) {
             if (!enterSent && !dropped) {
                 dropHeldComposerEnter("The session stopped before Enter went out.")
@@ -734,36 +874,36 @@ class OrderedInputQueue(
         mode: SessionMode.Attached,
         text: String,
         requestBytes: Int,
-    ) {
+    ): ComposerSubmitOutcome {
         val sink = mode.sink
         when (awaitOrderBarrier(mode)) {
             BarrierOutcome.Aborted -> {
                 dropHeldComposerEnter("The prompt was not sent.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
             BarrierOutcome.AckTimedOut -> {
-                _events.tryEmit(
+                emitEvent(
                     OrderedInputEvent.PromptNotSent(
                         paneId = paneId,
                         reason = "Server did not acknowledge prior Mosh state in 1 s.",
                         countedUnconfirmed = false,
                     ),
                 )
-                return
+                return ComposerSubmitOutcome.PromptNotSent
             }
             BarrierOutcome.Ready -> Unit
         }
 
         val lane = sshCaller.laneState()
         if (lane != SshLaneState.Live || sshStalledAfterWriteDeadline) {
-            _events.tryEmit(
+            emitEvent(
                 OrderedInputEvent.PromptNotSent(
                     paneId = paneId,
                     reason = "The SSH lane is not open for a large prompt.",
                     countedUnconfirmed = false,
                 ),
             )
-            return
+            return ComposerSubmitOutcome.PromptNotSent
         }
 
         val srttMs = sink.smoothedRttMs ?: 0L
@@ -775,14 +915,14 @@ class OrderedInputQueue(
                 sshStalledAfterWriteDeadline = true
                 sshCaller.onWriteDeadlineExceeded(inLiveState = sshCaller.laneState() == SshLaneState.Live)
             }
-            _events.tryEmit(
+            emitEvent(
                 OrderedInputEvent.PromptNotSent(
                     paneId = paneId,
                     reason = "The large prompt paste failed.",
                     countedUnconfirmed = false,
                 ),
             )
-            return
+            return ComposerSubmitOutcome.PromptNotSent
         }
 
         // Wait 300 ms after a success reply, then send Enter over Mosh (decision 5).
@@ -792,17 +932,24 @@ class OrderedInputQueue(
             if (!delayOrAbort(mode, COMPOSER_ENTER_DELAY_MS) || isAborted(mode)) {
                 dropped = true
                 dropHeldComposerEnter("The prompt was not sent.")
-                return
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
 
-            val enterPushed = pushToMosh(sink, MoshKeyEncoder.encodeComposerEnter())
-            if (!enterPushed) {
+            val enterIndex = pushToMoshReturningIndex(sink, MoshKeyEncoder.encodeComposerEnter())
+            if (enterIndex == null) {
                 dropped = true
                 dropHeldComposerEnter("The Mosh session ended before Enter went out.")
                 sessionMode.compareAndSet(mode, SessionMode.Starting)
-            } else {
-                enterSent = true
+                return if (wakeTimedOutFlag) ComposerSubmitOutcome.WakeTimedOut else ComposerSubmitOutcome.PromptNotSent
             }
+            val delivered = sink.awaitDeliveredIfParked(enterIndex)
+            if (!delivered) {
+                dropped = true
+                dropHeldComposerEnter("The held Enter passed the wake limit.")
+                return ComposerSubmitOutcome.WakeTimedOut
+            }
+            enterSent = true
+            return ComposerSubmitOutcome.Sent
         } catch (cancelled: CancellationException) {
             if (!enterSent && !dropped) {
                 dropHeldComposerEnter("The session stopped before Enter went out.")
@@ -811,7 +958,7 @@ class OrderedInputQueue(
         }
     }
 
-    private suspend fun processDetach(mode: SessionMode.Attached, waitTimeoutMs: Long) {
+    private suspend fun processDetach(mode: SessionMode.Attached, waitTimeoutMs: Long): Boolean {
         val sink = mode.sink
         val detach = MoshKeyEncoder.encodeDetach()
         val index = sink.sendKeys(detach.bytes, waitForEchoAck = false)
@@ -822,8 +969,10 @@ class OrderedInputQueue(
                 }.first { done -> done }
             }
         }
+        val endedCleanly = sink.isEnded.value
         // After detach completes (or times out), later input goes as for a pane with no Mosh session.
         sessionMode.compareAndSet(mode, SessionMode.SshOnly)
+        return endedCleanly
     }
 
     private suspend fun processNextSshOnly() {
@@ -834,54 +983,72 @@ class OrderedInputQueue(
                 if (event is ClientPaneInputEvent.Paste) {
                     val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, event.text)
                     if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
-                        _events.tryEmit(
+                        emitEvent(
                             OrderedInputEvent.PasteRefused(
                                 paneId = paneId,
                                 requestBytes = requestBytes,
                                 reason = "The paste request exceeds ${HerdrLimits.MAX_REQUEST_BYTES} bytes.",
                             ),
                         )
+                        item.done?.complete(InputDeliveryOutcome.Refused)
                         return
                     }
                 }
-                sshCaller.sendFallbackInput(paneId, event)
+                val result = sshCaller.sendFallbackInput(paneId, event)
+                if (event is ClientPaneInputEvent.Paste && result != SshCallResult.Success) {
+                    emitEvent(
+                        OrderedInputEvent.PasteFailed(paneId, "The fallback paste failed."),
+                    )
+                }
+                item.done?.complete(
+                    if (result == SshCallResult.Success) InputDeliveryOutcome.Sent else InputDeliveryOutcome.Failed,
+                )
             }
 
             is QueueItem.ComposerSubmit -> {
-                if (item.text.isEmpty()) return
+                if (item.text.isEmpty()) {
+                    item.done?.complete(ComposerSubmitOutcome.Sent)
+                    return
+                }
                 val requestBytes = HerdrLimits.pasteRequestLineBytes(paneId, item.text)
                 if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
-                    _events.tryEmit(
+                    emitEvent(
                         OrderedInputEvent.PromptNotSent(
                             paneId = paneId,
                             reason = "The prompt request exceeds ${HerdrLimits.MAX_REQUEST_BYTES} bytes.",
                             countedUnconfirmed = false,
                         ),
                     )
+                    item.done?.complete(ComposerSubmitOutcome.PromptNotSent)
                     return
                 }
                 val result = sshCaller.sendFallbackComposerPrompt(paneId, item.text)
                 if (result != SshCallResult.Success) {
-                    _events.tryEmit(
+                    emitEvent(
                         OrderedInputEvent.PromptNotSent(
                             paneId = paneId,
                             reason = "The fallback prompt failed.",
                             countedUnconfirmed = false,
                         ),
                     )
+                    item.done?.complete(ComposerSubmitOutcome.PromptNotSent)
+                } else {
+                    item.done?.complete(ComposerSubmitOutcome.Sent)
                 }
             }
 
-            is QueueItem.Detach -> Unit
+            is QueueItem.Detach -> {
+                item.done?.complete(true)
+            }
         }
     }
 
-    private suspend fun pushToMosh(sink: MoshInputSink, encoded: MoshEncodedInput): Boolean {
-        val index = sink.sendKeys(encoded.bytes, waitForEchoAck = false) ?: return false
+    private suspend fun pushToMoshReturningIndex(sink: MoshInputSink, encoded: MoshEncodedInput): Long? {
+        val index = sink.sendKeys(encoded.bytes, waitForEchoAck = false) ?: return null
         lastMoshEventIndex = index
         lastMoshSentAtMs = nowMs()
         lastMoshNeedsExtraSettle = encoded.endsWithLoneEsc || encoded.isPaste
-        return true
+        return index
     }
 
     /**
@@ -1010,7 +1177,7 @@ class OrderedInputQueue(
 
     private fun dropHeldComposerEnter(reason: String) {
         _notConfirmedCount.value += 1
-        _events.tryEmit(OrderedInputEvent.PromptNotSent(paneId, reason, countedUnconfirmed = true))
+        emitEvent(OrderedInputEvent.PromptNotSent(paneId, reason, countedUnconfirmed = true))
     }
 
     private enum class WaitSignal {

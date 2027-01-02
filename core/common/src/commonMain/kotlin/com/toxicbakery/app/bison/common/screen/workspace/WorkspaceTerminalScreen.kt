@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.IntState
 import androidx.compose.runtime.LaunchedEffect
@@ -39,6 +41,7 @@ import com.toxicbakery.app.bison.common.platform.hasHardwareKeyboard
 import com.toxicbakery.app.bison.common.screen.machine.MOSH_STALE_REPLY_THRESHOLD_SECONDS
 import com.toxicbakery.app.bison.common.screen.machine.moshHudStatus
 import com.toxicbakery.app.bison.common.screen.machine.staleReplyAgeSeconds
+import com.toxicbakery.app.bison.common.screen.machine.transportFeedbackResource
 import com.toxicbakery.app.bison.common.screen.workspace.composable.AgentCommandCenterDrawer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.HostWorkspaceSheet
 import com.toxicbakery.app.bison.common.screen.workspace.composable.NameDialog
@@ -64,6 +67,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import org.jetbrains.compose.resources.getString
 import org.kodein.di.compose.viewmodel.rememberViewModel
 
 /** The space between the composer card and the edges of the terminal area. */
@@ -270,6 +274,13 @@ internal fun WorkspaceTerminalContent(
                     // 4. The open prompt composer. It is an overlay, so the terminal keeps its size. The card sits
                     // above the bottom bar. The inline row covers the bottom bar and has at least its height.
                     promptComposerSlot(layoutSpec, showBottomBar, bottomBarHeightPxState)
+
+                    // 5. Transient transport feedback (paste refusal, paste failure, prompt not sent).
+                    WorkspaceTransportFeedbackSlot(
+                        viewModel = viewModel,
+                        showBottomBar = showBottomBar,
+                        bottomBarHeightPxState = bottomBarHeightPxState,
+                    )
                 }
             }
         }
@@ -727,6 +738,34 @@ internal fun BoxScope.WorkspacePromptComposerSlot(
                     )
                 }
             ),
+    )
+}
+
+/** Collects [WorkspaceTerminalViewModel.transportFeedback] in an isolated slot without recomposing the canvas. */
+@Composable
+private fun BoxScope.WorkspaceTransportFeedbackSlot(
+    viewModel: WorkspaceTerminalViewModel,
+    showBottomBar: Boolean,
+    bottomBarHeightPxState: IntState,
+) {
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) {
+        viewModel.transportFeedback.collect { feedback ->
+            val message = getString(transportFeedbackResource(feedback))
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+    val bottomPadding = if (showBottomBar) {
+        with(LocalDensity.current) { bottomBarHeightPxState.intValue.toDp() }
+    } else {
+        0.dp
+    }
+    SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = bottomPadding + ComposerCardMargin)
+            .testTag("workspaceTransportFeedbackHost"),
     )
 }
 
