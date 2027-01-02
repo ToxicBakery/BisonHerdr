@@ -571,12 +571,11 @@ internal class RealHerdrSshClient(
      * A step that changes the data of a frame and then publishes a frame does both in this lock. The data is
      * [cachedInputs], [paneScrolls], [viewportSizes], [selectionState], the optimistic edits, and the fields of
      * [MachineFrames]. All steps of this client that publish on [paneSurfaceBus] or [endpointSnapshotBus] use the lock.
-     * [SshTransportManager.setSurfaceLease] uses it through [withFrameLock]. A poll also compares its number with
-     * [MachineFrames.minPollSeq], so that an older poll cannot replace the data of a newer poll or a newer selection.
-     * Thus a frame of these steps cannot replace a newer frame of these steps.
+     * [SshTransportManager.setSurfaceLease] and [MoshUdpEngine] also use the lock through [withFrameLock]. A poll also
+     * compares its number with [MachineFrames.minPollSeq], so that an older poll cannot replace the data of a newer
+     * poll or a newer selection. Thus a frame of these steps cannot replace a newer frame of these steps.
      *
      * These limits stay:
-     * - The lock does not cover a frame of [MoshUdpEngine]. This version has no Mosh session (issue #22).
      * - The input flush puts its pane text in the cache after it releases the Input lane. Thus a scroll answer can
      *   publish first, and the frame of the flush then shows older text at the new position until the next frame.
      * - A poll publishes its snapshot in its first locked step, and it can drop its frame in its second locked step.

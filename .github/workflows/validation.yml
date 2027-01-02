@@ -121,7 +121,7 @@ jobs:
         #             Android instrumented tests, unit tests for :platform:android:ssh and :app:android
         #             (the release unit tests check the release bindings), the license check of the
         #             runtime classpath of each app variant (:app:android:licensee), the Android compile of
-        #             :core:mosh (no app module uses it yet), plus `lint` across all modules
+        #             :core:mosh, plus `lint` across all modules
         include:
           - target: jvm
             tasks: ":core:app-version:check :core:common:check :core:di:check :core:fake-server:check :core:model:check :core:mosh:check :core:protocol:check :core:resources:localizationCheck :core:ssh:check :core:store:check :core:util:check"

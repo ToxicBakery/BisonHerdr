@@ -110,5 +110,5 @@ internal val sshModule = DI.Module("sshModule") {
     }
 }
 
-/** Returns the [FeatureFlags] of the app module. When the app module binds no flags, each feature flag is off. */
+/** Returns the [FeatureFlags] of the app module, or the default [FeatureFlags] when the app module binds none. */
 private fun DirectDIAware.featureFlags(): FeatureFlags = instanceOrNull<FeatureFlags>() ?: FeatureFlags()

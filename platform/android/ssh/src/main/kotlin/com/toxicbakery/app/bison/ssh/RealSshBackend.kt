@@ -76,9 +76,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * [HardwareKeyException] and the reconnect loop stops for the user. Without a signer, [authenticate] refuses such a
  * machine before the network connection.
  *
- * The backbone is always [ActiveBackbone.SshEndpoint], because this version has no Mosh transport (issue #22). The
- * client measures the poll time, and the backend puts its average in the backbone with
- * [SshStateManager.setRoundTripTime]. See [RealHerdrSshClient.refreshSnapshotAndSurface].
+ * With [FeatureFlags.moshTransport] on, [negotiateBackbone] selects [ActiveBackbone.MoshUdp] for a direct Unix host
+ * with `mosh-server` and Herdr 0.9.0 or later after at least one pane decrypts a UDP reply and passes its attach
+ * check, and uses measured Mosh SSP round trips for [SshStateManager.setRoundTripTime]. Otherwise the backbone is
+ * [ActiveBackbone.SshEndpoint], and the client reports its measured poll time. See
+ * [RealHerdrSshClient.refreshSnapshotAndSurface].
  */
 class RealSshBackend internal constructor(
     internal val client: RealHerdrSshClient,

@@ -1,6 +1,7 @@
 package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.store.InMemoryStoreIOProvider
@@ -27,8 +28,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
- * Tests the backbone that [RealSshBackend] reports. This version has no Mosh transport (issue #22), so the backbone
- * is always the SSH session backbone. Its round trip time comes from the poll of [RealHerdrSshClient].
+ * Tests the SSH endpoint poll time and flag-off fallback reasons that [RealSshBackend] reports.
+ * The round trip time of the SSH endpoint path comes from the poll of [RealHerdrSshClient].
  */
 class BackboneReportTest {
 
@@ -355,7 +356,7 @@ class BackboneReportTest {
 
     /**
      * Returns a [RealSshBackend] that knows the host key of [server], logs in with its key, logs to [debugLog], and
-     * keeps its state in [states].
+     * keeps its state in [states]. Uses [FeatureFlags.moshTransport] set to false to test the SSH endpoint path.
      */
     private fun realBackend(
         server: TestSshServer,
@@ -371,6 +372,7 @@ class BackboneReportTest {
         keystoreKeyManager = server.keyManager,
         knownHostsStore = KnownHostsStore(InMemoryStoreIOProvider()).apply { runBlocking { put(server.knownHost()) } },
         secretStore = InMemorySecretStore(),
+        featureFlags = FeatureFlags(moshTransport = false),
     )
 
     private companion object {

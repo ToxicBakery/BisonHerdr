@@ -1,6 +1,7 @@
 package com.toxicbakery.app.bison.debug
 
 import com.toxicbakery.app.bison.appModule
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.ssh.CredentialChecker
 import com.toxicbakery.app.bison.ssh.CredentialValidator
 import com.toxicbakery.app.bison.ssh.LocalNetworkGuard
@@ -11,7 +12,9 @@ import com.toxicbakery.app.bison.store.InMemoryStoreIOProvider
 import com.toxicbakery.app.bison.store.StoreIOProvider
 import com.toxicbakery.app.bison.store.StoreIOProviderTags
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import org.kodein.di.DI
 import org.kodein.di.bindSingleton
 import org.kodein.di.direct
@@ -47,5 +50,12 @@ class ReleaseDebugModuleTest {
     @Test
     fun credentialCheckerIsTheValidator() {
         assertSame(di.direct.instance<CredentialValidator>(), di.direct.instance<CredentialChecker>())
+    }
+
+    @Test
+    fun releaseFeatureFlagsEnableMoshTransportAndKeepHardwareKeysOff() {
+        val flags = di.direct.instance<FeatureFlags>()
+        assertTrue(flags.moshTransport)
+        assertFalse(flags.hardwareSecurityKeys)
     }
 }
