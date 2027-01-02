@@ -58,6 +58,7 @@ class ConnectionPathsE2ETest {
         val moshEngine = MoshUdpEngine(
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,
+            sshStateManager = stateManager,
         )
         val backend = SimulatedSshBackend(
             sshStateManager = stateManager,

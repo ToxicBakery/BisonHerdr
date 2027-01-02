@@ -6,9 +6,6 @@ import com.toxicbakery.app.bison.model.ProxyJumpConfig
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientKeyEvent
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
-import com.toxicbakery.app.bison.protocol.PaneLayoutPane
-import com.toxicbakery.app.bison.protocol.PaneLayoutSnapshot
-import com.toxicbakery.app.bison.protocol.SurfaceRect
 import com.toxicbakery.app.bison.store.InMemoryStoreIOProvider
 import com.toxicbakery.app.bison.store.KnownHostsStore
 import kotlin.test.Test
@@ -145,46 +142,30 @@ class SshPlatformTest {
     }
 
     @Test
-    fun moshUdpEngineStartsNoSessionBecauseMoshIsNotAvailable() = runTest {
+    fun moshUdpEngineWithNoActiveSessionIsInertAndTracksShownMachine() = runTest {
         val debugLog = SshDebugLog()
         val surfaceBus = PaneSurfaceBus()
+        val stateManager = SshStateManager()
         val engine = MoshUdpEngine(
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,
+            sshStateManager = stateManager,
+            scope = backgroundScope,
         )
 
-        val started = engine.startSession(
-            machineId = "workbox",
-            host = "127.0.0.1",
-            udpPort = 60004,
-            sessionKey = "4k9X2vL8pQ1mN7rT3wY6zA",
-            cols = 80u,
-            rows = 24u,
-            localEcho = true,
-        )
-        assertFalse(started)
         assertFalse(engine.isSessionActive("workbox"))
-        val entry = debugLog.entries.value.single()
-        assertEquals(MoshUdpEngine.LOG_TAG, entry.tag)
-        assertEquals(MoshSessionEngine.NOT_AVAILABLE, entry.message)
-
-        // With no session, the other functions do nothing.
-        assertFalse(engine.sendInput("workbox", "ls".encodeToByteArray()))
+        assertFalse(engine.isPaneSessionActive("workbox", "w1:p1"))
+        assertTrue(engine.activePaneIds("workbox").isEmpty())
+        assertFalse(engine.sendInput("workbox", "w1:p1", "ls".encodeToByteArray()))
         assertFalse(engine.resize("workbox", 100u, 30u))
-        engine.updateLayoutSnapshot(
-            machineId = "workbox",
-            layout = PaneLayoutSnapshot(
-                workspaceId = "w1",
-                tabId = "w1:t1",
-                zoomed = false,
-                panes = listOf(PaneLayoutPane("w1:p1", SurfaceRect(0u, 0u, 80u, 24u), focused = true)),
-                splits = emptyList(),
-            ),
-        )
-        assertEquals(0, engine.sendWakeupDatagram("workbox"))
+        assertEquals(0, engine.notifyNetworkRoamed("workbox"))
         assertFalse(engine.isParked("workbox"))
         assertNull(surfaceBus.surfaceFor("workbox"))
-        assertEquals(1, debugLog.entries.value.size)
+
+        engine.setShownMachine("workbox")
+        assertEquals("workbox", stateManager.shownMachineId.value)
+        engine.setShownMachine(null)
+        assertNull(stateManager.shownMachineId.value)
     }
 
     @Test

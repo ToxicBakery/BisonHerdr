@@ -77,7 +77,11 @@ class SurfaceLeaseForegroundTest {
                 backend.openSurface(machine, route, backbone, isSurfaceActive)
             }
         },
-        moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+        moshUdpEngine = MoshUdpEngine(
+            sshDebugLog = debugLog,
+            paneSurfaceBus = surfaceBus,
+            sshStateManager = stateManager,
+        ),
         sshStateManager = stateManager,
         sshDebugLog = debugLog,
         paneSurfaceBus = surfaceBus,

@@ -58,7 +58,11 @@ class SshTransportManagerTest {
     ): SshTransportManager {
         return SshTransportManager(
             backend = backend,
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,

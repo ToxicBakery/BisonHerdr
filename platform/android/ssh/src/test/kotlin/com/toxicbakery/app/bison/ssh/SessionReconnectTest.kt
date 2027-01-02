@@ -346,7 +346,11 @@ class SessionReconnectTest {
         backend = realBackend
         return SshTransportManager(
             backend = realBackend,
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,

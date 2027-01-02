@@ -90,7 +90,11 @@ class AgyCursorPlacementE2ETest {
                     InstrumentationRegistry.getInstrumentation().targetContext,
                 ),
             ),
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,

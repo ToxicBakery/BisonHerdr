@@ -18,7 +18,12 @@ internal val appModule = DI.Module("appModule") {
     import(debugModule)
 
     bindSingleton { StartedActivityCounter() }
-    bindSingleton { FeatureFlags(hardwareSecurityKeys = BuildConfig.HARDWARE_SECURITY_KEYS) }
+    bindSingleton {
+        FeatureFlags(
+            hardwareSecurityKeys = BuildConfig.HARDWARE_SECURITY_KEYS,
+            moshTransport = BuildConfig.MOSH_TRANSPORT,
+        )
+    }
     // SshTransportManager keeps the surface leases off while no activity is started.
     bindSingleton<ForegroundState> { instance<StartedActivityCounter>() }
 }

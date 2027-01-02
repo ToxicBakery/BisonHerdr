@@ -21,15 +21,26 @@ val hardwareSecurityKeys: Boolean = providers.gradleProperty("bison.hardwareSecu
     .map(String::toBoolean)
     .getOrElse(false)
 
-// Stop a release build with FIDO2 security keys on, because nobody did the manual test yet (issue #23). The debug and
-// benchmark build types are test builds, so they can have the flag. The pull request that turns on the flag removes
-// this check.
+// The feature flag of the Mosh UDP transport backbone. See FeatureFlags.moshTransport.
+val moshTransport: Boolean = providers.gradleProperty("bison.moshTransport")
+    .map(String::toBoolean)
+    .getOrElse(false)
+
+// Stop a release build with an experimental feature flag on (issues #22 and #23). The debug and benchmark build types
+// are test builds, so they can have the flags. The pull request that turns on a flag removes its check.
 val checkReleaseFeatureFlags = tasks.register("checkReleaseFeatureFlags") {
-    val enabled = hardwareSecurityKeys
+    val hardwareKeysEnabled = hardwareSecurityKeys
+    val moshEnabled = moshTransport
     doLast {
-        if (enabled) {
+        if (hardwareKeysEnabled) {
             throw GradleException(
                 "bison.hardwareSecurityKeys=true is only for a debug or benchmark test build (issue #23). " +
+                    "Remove the property to build a release.",
+            )
+        }
+        if (moshEnabled) {
+            throw GradleException(
+                "bison.moshTransport=true is only for a debug or benchmark test build (issue #22). " +
                     "Remove the property to build a release.",
             )
         }
@@ -58,6 +69,9 @@ android {
         // docs/testing/fido2-security-keys.md passes. Add -Pbison.hardwareSecurityKeys=true to a debug or benchmark
         // build to test it. A release build with the property stops (checkReleaseFeatureFlags).
         buildConfigField("boolean", "HARDWARE_SECURITY_KEYS", hardwareSecurityKeys.toString())
+
+        // Mosh UDP backbone (issue #22). Off in release builds until the final Mosh pull request enables it.
+        buildConfigField("boolean", "MOSH_TRANSPORT", moshTransport.toString())
     }
 
     buildFeatures {

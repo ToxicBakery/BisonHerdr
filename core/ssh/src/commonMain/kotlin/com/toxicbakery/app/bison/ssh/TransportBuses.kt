@@ -37,11 +37,11 @@ class EndpointSnapshotBus {
  * Retains the last committed frame during network roaming and background surface parking so the
  * tablet viewport never blanks out.
  */
-class PaneSurfaceBus {
+open class PaneSurfaceBus {
     private val _surfaces = MutableStateFlow<Map<String, PaneSurfaceFrame>>(emptyMap())
     val surfaces: StateFlow<Map<String, PaneSurfaceFrame>> = _surfaces.asStateFlow()
 
-    fun publish(machineId: String, frame: PaneSurfaceFrame) {
+    open fun publish(machineId: String, frame: PaneSurfaceFrame) {
         _surfaces.update { it + (machineId to frame) }
     }
 

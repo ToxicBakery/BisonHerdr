@@ -276,6 +276,10 @@ class BisonSessionService : Service(), DIAware {
                 is SshRequest.Connect -> debugServer.handleConnect(request.machineId)
                 is SshRequest.Disconnect -> debugServer.handleDisconnect(request.machineId)
                 is SshRequest.SetSurfaceLease -> debugServer.handleSetSurfaceLease(request.machineId, request.active)
+                is SshRequest.SetShownMachine -> {
+                    sshStateManager.setShownMachine(request.machineId)
+                    true
+                }
                 is SshRequest.SendEndpointCommand ->
                     debugServer.handleEndpointCommand(
                         machineId = request.machineId,
@@ -324,6 +328,7 @@ class BisonSessionService : Service(), DIAware {
             is SshRequest.Connect -> request.machineId
             is SshRequest.Disconnect -> request.machineId
             is SshRequest.SetSurfaceLease -> request.machineId
+            is SshRequest.SetShownMachine -> request.machineId
             is SshRequest.SendEndpointCommand -> request.machineId
             is SshRequest.SendPaneInput -> request.machineId
             is SshRequest.SubmitAgentPrompt -> request.machineId

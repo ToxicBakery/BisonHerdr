@@ -17,4 +17,13 @@ data class FeatureFlags(
      * property stops (`checkReleaseFeatureFlags`). The pull request that turns on the flag removes that check.
      */
     val hardwareSecurityKeys: Boolean = false,
+    /**
+     * True to negotiate and run the per-pane Mosh UDP backbone (issue #22). False keeps the SSH endpoint path for
+     * every machine.
+     *
+     * The Gradle property `bison.moshTransport=true` sets this flag for a debug or benchmark test build. A release
+     * build with the property stops (`checkReleaseFeatureFlags`) until the final pull request turns the flag on in
+     * release builds.
+     */
+    val moshTransport: Boolean = false,
 )

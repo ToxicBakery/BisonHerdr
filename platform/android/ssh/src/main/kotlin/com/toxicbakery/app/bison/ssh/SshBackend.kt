@@ -26,11 +26,16 @@ interface SshBackend {
     suspend fun authenticate(machine: HostMachine, route: ResolvedSshRoute): SshAuthResult
 
     /**
-     * Selects the backbone for [machine]. This version has no Mosh transport (issue #22), so a backend returns the
-     * SSH session ([ActiveBackbone.SshEndpoint]). A backend can return null when no backbone that
-     * [HostMachine.transportMode] permits is available.
+     * Selects the backbone for [machine]. Returns [ActiveBackbone.MoshUdp] when Mosh is enabled and at least one pane
+     * passes the UDP handshake and attach check, or [ActiveBackbone.SshEndpoint] otherwise. Returns null when no
+     * backbone that [HostMachine.transportMode] permits is available.
      */
     suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone?
+
+    /**
+     * Returns the failure reason from the last [negotiateBackbone] call of [machineId] that returned null, or null.
+     */
+    fun lastBackboneFailureReason(machineId: String): String? = null
 
     /**
      * Publishes the first snapshot and surface of [machine] and starts the updates that follow.

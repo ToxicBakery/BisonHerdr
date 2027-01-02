@@ -79,46 +79,52 @@ class SshDebugLog(
 }
 
 /**
- * Platform-agnostic contract for an engine of Mosh UDP sessions.
+ * Platform-agnostic contract for an engine of per-pane Mosh UDP sessions (issue #22).
  *
- * This version has no Mosh transport. Issue #22 (https://github.com/ToxicBakery/BisonHerdr/issues/22) adds it.
- * Until then, [startSession] starts no session and returns false, and the app connects each machine over its SSH
- * session.
+ * Each visible pane of the shown machine can hold its own Mosh session (`herdr terminal attach <terminal_id>`).
  */
 interface MoshSessionEngine {
-    suspend fun startSession(
-        machineId: String,
-        host: String,
-        udpPort: Int,
-        sessionKey: String,
-        cols: UShort,
-        rows: UShort,
-        localEcho: Boolean = true,
-    ): Boolean
-
-    suspend fun sendInput(machineId: String, bytes: ByteArray): Boolean
-
-    suspend fun resize(machineId: String, cols: UShort, rows: UShort): Boolean
-
-    suspend fun setSuspended(machineId: String, suspended: Boolean)
-
-    suspend fun notifyNetworkRoamed(machineId: String): Int
-
-    suspend fun stopSession(machineId: String)
-
+    /** Returns true when [machineId] has at least one active Mosh pane session. */
     fun isSessionActive(machineId: String): Boolean
 
+    /** Returns true when [paneId] on [machineId] has an active Mosh session. */
+    fun isPaneSessionActive(machineId: String, paneId: String): Boolean
+
+    /** Returns the pane IDs that currently have active Mosh sessions on [machineId]. */
+    fun activePaneIds(machineId: String): Set<String>
+
+    /** Sends encoded [bytes] to the Mosh session of [paneId] on [machineId]. Returns false when none is active. */
+    suspend fun sendInput(machineId: String, paneId: String, bytes: ByteArray): Boolean
+
+    /** Updates the viewport size of [machineId] to [cols] x [rows] and resizes active pane sessions. */
+    suspend fun resize(machineId: String, cols: UShort, rows: UShort): Boolean
+
+    /** Parks or unparks all Mosh sessions of [machineId]. */
+    suspend fun setSuspended(machineId: String, suspended: Boolean)
+
+    /** Notifies all Mosh sessions of [machineId] of a network change and returns the new roam count. */
+    suspend fun notifyNetworkRoamed(machineId: String): Int
+
+    /** Sets the machine ID that the screen currently shows, or null when no machine terminal is visible. */
+    suspend fun setShownMachine(machineId: String?)
+
+    /** Stops the Mosh session of [paneId] on [machineId]. */
+    suspend fun stopPaneSession(machineId: String, paneId: String)
+
+    /** Stops all Mosh sessions of [machineId]. */
+    suspend fun stopSession(machineId: String)
+
     companion object {
-        /** The log text when a caller asks for a Mosh session. */
+        /** The fallback reason when `FeatureFlags.moshTransport` is off and a machine asks for Mosh only. */
         const val NOT_AVAILABLE: String = "Mosh is not available in this version"
 
-        /** The fallback reason of the SSH endpoint backbone when the host has `mosh-server`. */
+        /** The fallback reason when `FeatureFlags.moshTransport` is off and the host has `mosh-server`. */
         const val MOSH_SERVER_FOUND: String = "The host has mosh-server, but Mosh is not available in this version"
 
         /**
-         * Returns the fallback reason of the SSH endpoint backbone of a machine with [mode], or null. [hasMoshServer]
-         * is true when the host has `mosh-server`. A [TransportMode.MoshOnly] machine always gets a reason, because
-         * it asks for Mosh.
+         * Returns the fallback reason of the SSH endpoint backbone when `FeatureFlags.moshTransport` is off, or null.
+         * [hasMoshServer] is true when the host has `mosh-server`. A [TransportMode.MoshOnly] machine always gets a
+         * reason, because it asks for Mosh.
          */
         fun fallbackReasonFor(mode: TransportMode, hasMoshServer: Boolean): String? =
             when {

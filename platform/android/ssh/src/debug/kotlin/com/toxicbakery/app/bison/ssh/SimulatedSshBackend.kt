@@ -337,7 +337,7 @@ class SimulatedSshBackend(
             put("id", request.id)
             putJsonObject("result") {
                 put("type", "ok")
-                put("lane", designLaneOf(request, isMoshActive))
+                put("lane", designLaneOf(request))
             }
         }.toString()
     }
@@ -457,17 +457,12 @@ class SimulatedSshBackend(
         internal const val CLIENT_BRIDGE_LANE: String = "herdr remote-client-bridge (herdr-client.sock)"
 
         /**
-         * Returns the lane that the target design gives [request]. In Mosh mode (issue #22), a focus RPC goes over
-         * `herdr.sock` ([MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode]). A method that is not a
-         * `client_shell` method also goes over `herdr.sock`. Each other request goes over `herdr-client.sock`. The
-         * real backend of this version sends each request over `herdr remote-api-bridge`.
-         *
-         * The target design also sends each request over `herdr.sock` while the surface lease is off. The simulation
-         * does not apply this rule.
+         * Returns the lane that the target design gives [request]. A method that is not a `client_shell` method goes
+         * over `herdr.sock`. Each other request goes over `herdr-client.sock`. The real backend sends each request
+         * over `herdr remote-api-bridge`.
          */
-        internal fun designLaneOf(request: ClientShellEndpointRequest, isMoshActive: Boolean): String {
-            val useApiBridge = (isMoshActive && MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode(request.method)) ||
-                !MoshBootstrapConfig.isClientShellSupportedMethod(request.method)
+        internal fun designLaneOf(request: ClientShellEndpointRequest): String {
+            val useApiBridge = !MoshBootstrapConfig.isClientShellSupportedMethod(request.method)
             return if (useApiBridge) API_BRIDGE_LANE else CLIENT_BRIDGE_LANE
         }
 

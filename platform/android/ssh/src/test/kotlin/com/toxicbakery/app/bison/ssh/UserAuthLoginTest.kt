@@ -340,7 +340,11 @@ class UserAuthLoginTest {
         val surfaceBus = PaneSurfaceBus()
         val transport = SshTransportManager(
             backend = RecordingSshBackend(authResult = result),
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,
@@ -366,7 +370,11 @@ class UserAuthLoginTest {
         val surfaceBus = PaneSurfaceBus()
         val transport = SshTransportManager(
             backend = RecordingSshBackend(authResult = result),
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,

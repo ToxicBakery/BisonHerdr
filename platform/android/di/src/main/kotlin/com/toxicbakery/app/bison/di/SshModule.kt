@@ -55,6 +55,7 @@ internal val sshModule = DI.Module("sshModule") {
         MoshUdpEngine(
             sshDebugLog = instance(),
             paneSurfaceBus = instance(),
+            sshStateManager = instance(),
         )
     }
     bindSingleton<MoshSessionEngine> {
@@ -87,6 +88,8 @@ internal val sshModule = DI.Module("sshModule") {
             localNetworkAccess = instance(),
             // Only a build with the flag logs in with a security key. Without a signer, the client refuses it.
             hardwareKeySigner = if (featureFlags().hardwareSecurityKeys) instance<HardwareKeySigner>() else null,
+            moshUdpEngine = instance(),
+            featureFlags = featureFlags(),
         )
     }
     // The debugModule of each build type binds SshBackend: release binds RealSshBackend only.

@@ -56,8 +56,10 @@ sealed interface ActiveBackbone {
     val rttMs: Int
 
     /**
-     * Mosh UDP SSP (`AES-128-OCB`) backbone paired with Herdr's Endpoint/API control sideband. This version never
-     * selects it, because the Mosh transport is planned (issue #22).
+     * Mosh UDP SSP (`AES-128-OCB`) backbone paired with Herdr's SSH control lane.
+     *
+     * [udpPort] is the UDP port of the first attached pane session, [rttMs] is the measured smoothed round trip time
+     * in milliseconds, and [sessionCount] is the count of active per-pane Mosh sessions for the machine.
      */
     @Serializable
     @SerialName("mosh_udp")
@@ -66,6 +68,7 @@ sealed interface ActiveBackbone {
         override val rttMs: Int,
         val localEchoEnabled: Boolean = true,
         val roamedCount: Int = 0,
+        val sessionCount: Int = 1,
     ) : ActiveBackbone
 
     /**

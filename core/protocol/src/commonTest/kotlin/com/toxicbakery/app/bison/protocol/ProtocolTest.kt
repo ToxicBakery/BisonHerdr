@@ -353,11 +353,6 @@ class ProtocolTest {
         val decodedPane = json.decodeFromString<ClientShellPane>(paneJson)
         assertEquals("term-abc-123", decodedPane.terminalId)
 
-        assertTrue(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("workspace.focus"))
-        assertTrue(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("tab.focus"))
-        assertTrue(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("pane.focus"))
-        assertTrue(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("agent.focus"))
-        assertFalse(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("pane.scroll"))
         assertTrue(MoshBootstrapConfig.isClientShellSupportedMethod("client_shell.surface.set"))
         assertFalse(MoshBootstrapConfig.isClientShellSupportedMethod("agent.prompt"))
     }

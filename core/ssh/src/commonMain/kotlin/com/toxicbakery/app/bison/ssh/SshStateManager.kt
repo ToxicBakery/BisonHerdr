@@ -4,6 +4,7 @@ import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.RoamingStatus
 import kotlin.time.Duration
+import kotlin.time.TimeMark
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -111,6 +112,21 @@ class SshStateManager {
     private val _queuedPrompts = MutableStateFlow<Map<String, List<QueuedPrompt>>>(emptyMap())
     val queuedPrompts: StateFlow<Map<String, List<QueuedPrompt>>> = _queuedPrompts.asStateFlow()
 
+    private val _moshMachineStates = MutableStateFlow<Map<String, MoshMachineState>>(emptyMap())
+
+    /**
+     * Per-machine Mosh transport state (control lane state, pane marks, and last authentic reply times), by machine ID.
+     */
+    val moshMachineStates: StateFlow<Map<String, MoshMachineState>> = _moshMachineStates.asStateFlow()
+
+    private val _shownMachineId = MutableStateFlow<String?>(null)
+
+    /**
+     * The ID of the machine that the screen currently shows, or null when no machine terminal or connect screen is
+     * visible. Only the shown machine starts and holds Mosh sessions (decision 1).
+     */
+    val shownMachineId: StateFlow<String?> = _shownMachineId.asStateFlow()
+
     fun isMachineConnected(machineId: String): Boolean =
         machineId in _connectedMachines.value
 
@@ -136,6 +152,30 @@ class SshStateManager {
         recordConnectStep(machineId, ConnectionProgress.Idle)
         _connectionProgress.update { it + (machineId to ConnectionProgress.Idle) }
         _roamingState.update { it - machineId }
+        _moshMachineStates.update { it - machineId }
+    }
+
+    /** Sets the Mosh transport state of [machineId] in [moshMachineStates]. */
+    fun setMoshMachineState(machineId: String, state: MoshMachineState) {
+        _moshMachineStates.update { it + (machineId to state) }
+    }
+
+    /** Updates the Mosh transport state of [machineId] atomically using [transform]. */
+    fun updateMoshMachineState(machineId: String, transform: (MoshMachineState) -> MoshMachineState) {
+        _moshMachineStates.update { current ->
+            val existing = current[machineId] ?: MoshMachineState()
+            current + (machineId to transform(existing))
+        }
+    }
+
+    /** Removes the Mosh transport state of [machineId] from [moshMachineStates]. */
+    fun clearMoshMachineState(machineId: String) {
+        _moshMachineStates.update { it - machineId }
+    }
+
+    /** Sets [shownMachineId] to [machineId], or null when no machine screen is visible. */
+    fun setShownMachine(machineId: String?) {
+        _shownMachineId.value = machineId
     }
 
     fun onMachineDisconnected(machineId: String) {
@@ -511,4 +551,71 @@ data class UserAuthCancelCounts(
 
     internal fun plusMachine(machineId: String): UserAuthCancelCounts =
         copy(machines = machines + (machineId to (machines[machineId] ?: 0) + 1))
+}
+
+/**
+ * The state of the SSH control lane of a Mosh machine surfaced in [MoshMachineState] (decision 6).
+ */
+enum class MoshControlLaneState {
+    /** The SSH control lane is open and polls the snapshot. */
+    Open,
+
+    /** The SSH control lane is offline (dormant, settling, reconnecting, or failed). */
+    Offline,
+
+    /** The SSH control lane needs an interactive login or key unlock prompt from the user. */
+    NeedsLogin,
+
+    /** The SSH control lane stopped until the user takes an action (for example a host key change). */
+    Stopped,
+}
+
+/**
+ * The Mosh transport mark of one pane surfaced in [MoshMachineState] (decision 6).
+ */
+enum class MoshPaneStatusMark {
+    /** The pane gets frames from a live Mosh session and locks the pane size on Herdr. */
+    Mosh,
+
+    /** Another attach client holds the pane, so the app uses `pane.read`. */
+    InUseElsewhere,
+
+    /** The machine reached its 8-session Mosh limit, so the app uses `pane.read`. */
+    OverLimit,
+
+    /** UDP replies stopped after a network change, so the app uses `pane.read`. */
+    UdpBlocked,
+
+    /** Mosh attach or restart failed, so the app uses `pane.read`. */
+    Failed,
+
+    /** The server did not acknowledge some Mosh keys before a session stop or switch. */
+    NotConfirmed,
+}
+
+/**
+ * The mark state of one pane in [MoshMachineState].
+ */
+data class MoshPaneState(
+    val mark: MoshPaneStatusMark,
+    val unconfirmedCount: Int = 0,
+    val reason: String? = null,
+)
+
+/**
+ * Per-machine Mosh transport state held in [SshStateManager.moshMachineStates] (decision 6).
+ *
+ * [controlLane] gives the UI state of the SSH control lane, with an optional [controlLaneCause] when the lane failed.
+ * [paneStates] holds the mark of each pane. [lastReplyByPane] holds the [TimeMark] of the newest authentic datagram
+ * of each active Mosh session for the contact text of the UI.
+ */
+data class MoshMachineState(
+    val controlLane: MoshControlLaneState = MoshControlLaneState.Open,
+    val controlLaneCause: String? = null,
+    val paneStates: Map<String, MoshPaneState> = emptyMap(),
+    val lastReplyByPane: Map<String, TimeMark> = emptyMap(),
+) {
+    /** Returns the most recent authentic reply mark across all active Mosh sessions of the machine, or null. */
+    val newestReplyMark: TimeMark?
+        get() = lastReplyByPane.values.minByOrNull { mark -> mark.elapsedNow() }
 }

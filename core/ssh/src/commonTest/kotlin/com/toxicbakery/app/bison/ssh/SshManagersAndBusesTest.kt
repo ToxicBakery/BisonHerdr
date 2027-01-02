@@ -16,6 +16,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -286,5 +288,42 @@ class SshManagersAndBusesTest {
         // An empty map removes the machine, for example at a disconnect.
         bus.setAgentsNeedingUser("workbox", emptyMap())
         assertEquals(emptyMap(), bus.agentsNeedingUser.value)
+    }
+
+    @Test
+    fun sshStateManagerTracksMoshMachineStateLastReplyTimeAndShownMachine() {
+        val clock = TestTimeSource()
+        val stateManager = SshStateManager()
+
+        assertNull(stateManager.shownMachineId.value)
+        stateManager.setShownMachine("workbox")
+        assertEquals("workbox", stateManager.shownMachineId.value)
+
+        val t1 = clock.markNow()
+        clock += 3.seconds
+        val t2 = clock.markNow()
+        val moshState = MoshMachineState(
+            controlLane = MoshControlLaneState.Open,
+            paneStates = mapOf(
+                "w1:p1" to MoshPaneState(MoshPaneStatusMark.Mosh),
+                "w1:p2" to MoshPaneState(MoshPaneStatusMark.InUseElsewhere, reason = "pane in use on another device"),
+            ),
+            lastReplyByPane = mapOf("w1:p1" to t1, "w1:p2" to t2),
+        )
+        stateManager.setMoshMachineState("workbox", moshState)
+        assertEquals(moshState, stateManager.moshMachineStates.value["workbox"])
+        assertEquals(t2, stateManager.moshMachineStates.value["workbox"]?.newestReplyMark)
+
+        stateManager.updateMoshMachineState("workbox") { current ->
+            current.copy(controlLane = MoshControlLaneState.Offline, controlLaneCause = "session closed")
+        }
+        assertEquals(MoshControlLaneState.Offline, stateManager.moshMachineStates.value["workbox"]?.controlLane)
+        assertEquals("session closed", stateManager.moshMachineStates.value["workbox"]?.controlLaneCause)
+
+        stateManager.markMachineDisconnected("workbox")
+        assertNull(stateManager.moshMachineStates.value["workbox"])
+
+        stateManager.setShownMachine(null)
+        assertNull(stateManager.shownMachineId.value)
     }
 }
