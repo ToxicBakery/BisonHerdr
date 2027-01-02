@@ -88,6 +88,25 @@ class TerminalGlyphLayoutTest {
         assertEquals(18f, layout.baselineInCellPx, 1e-4f)
         assertEquals(2f, layout.baselineInCellPx + layout.ascentPx, 1e-4f)
         assertEquals(22f, layout.baselineInCellPx + layout.descentPx, 1e-4f)
+        assertEquals(
+            layout.baselineInCellPx,
+            TerminalGlyphLayout.baselineInCell(cellHeightPx = 24f, ascentPx = -16f, descentPx = 4f),
+            1e-4f,
+        )
+    }
+
+    @Test
+    fun rowIndexBufferGrowsAndClearsWithoutLosingValues() {
+        val buffer = TerminalRowIndexBuffer(initialCapacity = 4)
+        for (row in 0 until 20) {
+            buffer.add(row * 2)
+        }
+        assertEquals(20, buffer.count)
+        for (i in 0 until 20) {
+            assertEquals(i * 2, buffer.rows[i])
+        }
+        buffer.clear()
+        assertEquals(0, buffer.count)
     }
 
     @Test

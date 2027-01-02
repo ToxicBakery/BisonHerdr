@@ -56,6 +56,14 @@ class TerminalSurfaceCanvasRenderTest {
         frame = styledFrame(cols, rows, revision = 2u)
         waitForIdle()
 
+        // Backspace line shrink and identical repeated divider rows
+        frame = styledFrame(cols, rows, revision = 3u, promptText = "hello world")
+        waitForIdle()
+        frame = styledFrame(cols, rows, revision = 4u, promptText = "hello worl")
+        waitForIdle()
+        frame = styledFrame(cols, rows, revision = 5u, promptText = "hello wor")
+        waitForIdle()
+
         // Theme switch + predictive echo toggle + zoom font size change
         palette = BisonThemes.TokyoNight
         echoUnderlines = false
@@ -65,15 +73,31 @@ class TerminalSurfaceCanvasRenderTest {
         onNodeWithTag("terminalSurfaceCanvas").assertIsDisplayed()
     }
 
-    private fun styledFrame(cols: Int, rows: Int, revision: ULong): PaneSurfaceFrame {
+    private fun styledFrame(
+        cols: Int,
+        rows: Int,
+        revision: ULong,
+        promptText: String = "prompt> ",
+    ): PaneSurfaceFrame {
         val cells = MutableList(cols * rows) { CellData.EMPTY }
 
-        // Row 0: box element header
-        cells[0] = CellData(symbol = "\u250C", fg = CellData.indexedColor(3))
-        for (c in 1 until cols - 1) {
-            cells[c] = CellData(symbol = "\u2500", fg = CellData.indexedColor(3))
+        // Row 0 and row 4: identical box element dividers
+        for (dividerRow in intArrayOf(0, 4)) {
+            val base = dividerRow * cols
+            cells[base] = CellData(symbol = "\u250C", fg = CellData.indexedColor(3))
+            for (c in 1 until cols - 1) {
+                cells[base + c] = CellData(symbol = "\u2500", fg = CellData.indexedColor(3))
+            }
+            cells[base + cols - 1] = CellData(symbol = "\u2510", fg = CellData.indexedColor(3))
         }
-        cells[cols - 1] = CellData(symbol = "\u2510", fg = CellData.indexedColor(3))
+
+        // Row 3: prompt text that shrinks on backspace
+        val row3 = 3 * cols
+        for (c in promptText.indices) {
+            if (c < cols) {
+                cells[row3 + c] = CellData(symbol = promptText[c].toString())
+            }
+        }
 
         // Row 1: bold, italic, dim, reverse, underline, curly underline, strikethrough, echo
         val mods = listOf(
