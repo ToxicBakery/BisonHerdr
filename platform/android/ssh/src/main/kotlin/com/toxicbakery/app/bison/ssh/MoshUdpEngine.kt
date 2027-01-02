@@ -497,15 +497,27 @@ class MoshUdpEngine(
                 lastReplyMark = contactMark,
             )
             state.sessions[attached.paneId] = session
-            val queue = getOrCreateQueueLocked(state, attached.paneId, initialSink = createInputSink(state, session))
-            queue.onAttached(createInputSink(state, session))
-            session.collectorJob = startSessionCollector(state, session)
-            session.silenceJob = startSilenceWatchdog(state, session)
+            val sink = createInputSink(state, session)
+            val queue = getOrCreateQueueLocked(state, attached.paneId, initialSink = sink)
+            queue.onAttached(sink)
         }
 
+        // Put state in machines before coroutine launch so watchdogs and collectors always see it on first check.
         machines[machineId] = state
         publishLatestFrameNow(state)
-        state.framePublishJob = startFramePublisher(state)
+        synchronized(state) {
+            if (machines[machineId] === state) {
+                for (session in state.sessions.values) {
+                    if (!session.detaching) {
+                        session.collectorJob = startSessionCollector(state, session)
+                        if (!state.parked) {
+                            session.silenceJob = startSilenceWatchdog(state, session)
+                        }
+                    }
+                }
+                state.framePublishJob = startFramePublisher(state)
+            }
+        }
 
         sshDebugLog.record(
             machineId = machineId,
@@ -521,15 +533,16 @@ class MoshUdpEngine(
 
     override fun isMoshActive(machineId: String): Boolean {
         val state = machines[machineId] ?: return false
-        return synchronized(state) {
-            !state.d4FallbackActive && (
-                state.sessions.isNotEmpty() ||
-                    state.restartJobs.isNotEmpty() ||
-                    state.startingPanes.isNotEmpty() ||
-                    state.transportMode == TransportMode.MoshOnly
-                )
-        }
+        return synchronized(state) { isMoshActiveLocked(state) }
     }
+
+    private fun isMoshActiveLocked(state: MachineMoshState): Boolean =
+        !state.d4FallbackActive && (
+            state.sessions.isNotEmpty() ||
+                state.restartJobs.isNotEmpty() ||
+                state.startingPanes.isNotEmpty() ||
+                state.transportMode == TransportMode.MoshOnly
+            )
 
     override fun isPaneSessionActive(machineId: String, paneId: String): Boolean {
         val state = machines[machineId] ?: return false
@@ -1772,6 +1785,7 @@ class MoshUdpEngine(
             state.frameSignal.close()
             queues = state.inputQueues.values.toList()
             state.inputQueues.clear()
+            state.startingPanes.clear()
             state.detachingPanes.clear()
             sessions = state.sessions.values.toList()
             for (session in sessions) {
@@ -2226,28 +2240,40 @@ class MoshUdpEngine(
                         state.paneMarks.remove(session.paneId)
                     }
                     shouldRestart = isOnScreen && !state.parked
+                    if (shouldRestart) {
+                        state.startingPanes += session.paneId
+                    }
                 }
             }
         }
 
-        session.collectorJob?.cancel()
-        session.connection.close()
-        val queue = synchronized(state) { state.inputQueues[session.paneId] }
-        if (shouldRestart) {
-            queue?.onSessionRestarting()
-        } else if (state.transportMode != TransportMode.MoshOnly) {
-            queue?.onFallbackToSsh()
-        } else {
-            queue?.onSessionRestarting()
-        }
-        updateBackboneSessionCount(state)
-        publishMachineState(state)
-        state.frameSignal.trySend(Unit)
+        try {
+            session.collectorJob?.cancel()
+            session.connection.close()
+            val queue = synchronized(state) { state.inputQueues[session.paneId] }
+            if (shouldRestart) {
+                queue?.onSessionRestarting()
+            } else if (state.transportMode != TransportMode.MoshOnly) {
+                queue?.onFallbackToSsh()
+            } else {
+                queue?.onSessionRestarting()
+            }
+            updateBackboneSessionCount(state)
+            publishMachineState(state)
+            state.frameSignal.trySend(Unit)
 
-        if (shouldRestart) {
-            schedulePaneRestart(state, session.paneId, session.terminalId)
-        } else if (state.transportMode != TransportMode.MoshOnly && cause != EndedSessionCause.SessionEnded) {
-            refreshFallbackQuietly(state.machineId)
+            if (shouldRestart) {
+                schedulePaneRestart(state, session.paneId, session.terminalId, releaseStartingPane = true)
+            } else if (state.transportMode != TransportMode.MoshOnly && cause != EndedSessionCause.SessionEnded) {
+                refreshFallbackQuietly(state.machineId)
+            }
+        } catch (cancelled: CancellationException) {
+            if (shouldRestart) {
+                synchronized(state) {
+                    state.startingPanes.remove(session.paneId)
+                }
+            }
+            throw cancelled
         }
     }
 
@@ -2265,6 +2291,8 @@ class MoshUdpEngine(
             session.silenceJob = null
             state.sessions.remove(session.paneId)
             state.lastReplyByPane.remove(session.paneId)
+            // Keep the pane reserved while the old server stops so a poll cannot launch a duplicate start.
+            state.startingPanes += session.paneId
             unconfirmed = session.unconfirmedInputCount()
             if (state.transportMode == TransportMode.MoshOnly) {
                 state.frozenScreensByPane[session.paneId] = session.connection.hostState.value
@@ -2278,27 +2306,42 @@ class MoshUdpEngine(
                 state.paneMarks.remove(session.paneId)
             }
         }
-        session.collectorJob?.cancel()
-        session.connection.close()
-        synchronized(state) { state.inputQueues[session.paneId] }?.onSessionRestarting()
-        stopProcessesOrQueue(state, listOf(MoshServerProcess(session.terminalId, session.pid)))
-        updateBackboneSessionCount(state)
-        publishMachineState(state)
-        state.frameSignal.trySend(Unit)
-        sshDebugLog.record(
-            machineId = state.machineId,
-            tag = LOG_TAG,
-            message = "Silent server PID ${session.pid} for ${session.paneId}; stopped and scheduled restart.",
-            isError = true,
-        )
-        schedulePaneRestart(state, session.paneId, session.terminalId)
+        try {
+            session.collectorJob?.cancel()
+            session.connection.close()
+            synchronized(state) { state.inputQueues[session.paneId] }?.onSessionRestarting()
+            stopProcessesOrQueue(state, listOf(MoshServerProcess(session.terminalId, session.pid)))
+            updateBackboneSessionCount(state)
+            publishMachineState(state)
+            state.frameSignal.trySend(Unit)
+            sshDebugLog.record(
+                machineId = state.machineId,
+                tag = LOG_TAG,
+                message = "Silent server PID ${session.pid} for ${session.paneId}; stopped and scheduled restart.",
+                isError = true,
+            )
+            schedulePaneRestart(state, session.paneId, session.terminalId, releaseStartingPane = true)
+        } catch (cancelled: CancellationException) {
+            synchronized(state) {
+                state.startingPanes.remove(session.paneId)
+            }
+            throw cancelled
+        }
     }
 
-    private fun schedulePaneRestart(state: MachineMoshState, paneId: String, terminalId: String) {
+    private fun schedulePaneRestart(
+        state: MachineMoshState,
+        paneId: String,
+        terminalId: String,
+        releaseStartingPane: Boolean = false,
+    ) {
         val delayDuration: Duration
         synchronized(state) {
+            if (releaseStartingPane) {
+                state.startingPanes.remove(paneId)
+            }
             if (machines[state.machineId] !== state || state.parked) return
-            if (paneId in state.inUsePanesOnScreen || paneId in state.sessions) return
+            if (paneId in state.inUsePanesOnScreen || paneId in state.sessions || paneId in state.startingPanes) return
             val history = state.restartHistoryByPane.getOrPut(paneId) { PaneRestartHistory() }
             if (history.hasReachedFailureLimit(restartFailureWindow, maxFailedStartsInWindow)) {
                 markPaneRestartExhaustedLocked(state, paneId, MoshBootstrap.MOSH_FAILED_REASON)
@@ -2333,6 +2376,7 @@ class MoshUdpEngine(
                 state.parked ||
                 state.d4FallbackActive ||
                 paneId in state.sessions ||
+                paneId in state.startingPanes ||
                 paneId in state.inUsePanesOnScreen
             ) {
                 state.restartJobs.remove(paneId)
@@ -2714,6 +2758,13 @@ class MoshUdpEngine(
             sentRows = rows,
             lastReplyMark = contactMark,
         )
+        state.sessions.remove(attached.paneId)?.let { previous ->
+            previous.detaching = true
+            previous.silenceJob?.cancel()
+            previous.silenceJob = null
+            previous.collectorJob?.cancel()
+            previous.connection.close()
+        }
         state.sessions[attached.paneId] = session
         state.paneMarks[attached.paneId] = MoshPaneMarkInfo(MoshPaneMark.Mosh)
         state.frozenScreensByPane.remove(attached.paneId)
@@ -3015,7 +3066,7 @@ class MoshUdpEngine(
 
     private fun snapshotComposeInputs(state: MachineMoshState): ComposeInputs? = synchronized(state) {
         if (machines[state.machineId] !== state) return@synchronized null
-        if (state.d4FallbackActive) return@synchronized null
+        if (!isMoshActiveLocked(state)) return@synchronized null
         val screens = LinkedHashMap<String, MoshScreen>(state.sessions.size + state.frozenScreensByPane.size)
         for ((paneId, screen) in state.frozenScreensByPane) {
             screens[paneId] = screen

@@ -419,12 +419,12 @@ class MoshConnection<S>(
         publishTransportProgress()
         maybeCompleteRefresh()
         maybeFinishWake()
-        // Publish contact last so awaitConnected sees the updated RTT and host state.
-        _authenticDatagramCount.value += 1L
+        // Publish contact mark before datagram count so observers read the fresh mark.
         if (transport.lastContactAtMs != previousContact) {
             _lastContactMark.value = timeSource.markNow()
             _lastContactAtMs.value = transport.lastContactAtMs
         }
+        _authenticDatagramCount.value += 1L
     }
 
     private suspend fun handleCommand(command: Command) {
