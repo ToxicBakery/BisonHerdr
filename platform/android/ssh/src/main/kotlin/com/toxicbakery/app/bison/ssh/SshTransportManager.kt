@@ -7,6 +7,7 @@ import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.SshAuthMethod
+import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
@@ -122,6 +123,7 @@ class SshTransportManager(
     private val activeMachines = ConcurrentHashMap<String, HostMachine>()
     private val surfaceLeaseActive = ConcurrentHashMap<String, Boolean>()
     private val connectLocks = ConcurrentHashMap<String, Mutex>()
+    private val moshReattachLocks = ConcurrentHashMap<String, Mutex>()
     private val presentationEpochCounter = AtomicLong(1L)
 
     /** The time and network key of the last network check of each machine. See [onNetworkAvailable]. */
@@ -507,12 +509,74 @@ class SshTransportManager(
     }
 
     /**
-     * Updates the machine that the screen currently shows (decision 1).
+     * Updates the machine that the screen shows (decision 1).
      *
-     * Any other connected machine stops its Mosh sessions so no hidden machine holds a size lock.
+     * Each hidden machine stops its Mosh sessions and resets a stale Mosh backbone. No hidden machine holds a size
+     * lock or shows a stale Mosh badge. When [machineId] is a connected machine that permits Mosh and has no Mosh
+     * engine state, this method attaches Mosh again.
      */
     suspend fun setShownMachine(machineId: String?) {
         moshUdpEngine.setShownMachine(machineId)
+        if (machineId != null) {
+            reattachMoshIfEligible(machineId)
+        }
+    }
+
+    private suspend fun reattachMoshIfEligible(machineId: String) {
+        if (moshUdpEngine.hasMoshMachine(machineId)) return
+        if (!sshStateManager.isMachineConnected(machineId)) return
+        val initialMachine = activeMachines[machineId] ?: return
+        if (initialMachine.transportMode == TransportMode.SshEndpointOnly) return
+
+        moshReattachLocks.computeIfAbsent(machineId) { Mutex() }.withLock {
+            if (sshStateManager.shownMachineId.value != machineId ||
+                !sshStateManager.isMachineConnected(machineId) ||
+                moshUdpEngine.hasMoshMachine(machineId)
+            ) {
+                return@withLock
+            }
+            val machine = activeMachines[machineId] ?: return@withLock
+            if (machine.transportMode == TransportMode.SshEndpointOnly) return@withLock
+            val route = proxyJumpTunnel.resolveRoute(machine)
+            val backbone = try {
+                backend.attachMoshForShownMachine(machine, route) { isLeaseOn(machineId) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                sshDebugLog.record(
+                    machineId = machineId,
+                    tag = "Transport",
+                    message = "Could not restore Mosh for $machineId: ${detailOf(error)}",
+                    isError = true,
+                )
+                null
+            } ?: return@withLock
+
+            if (sshStateManager.shownMachineId.value != machineId ||
+                !sshStateManager.isMachineConnected(machineId)
+            ) {
+                if (backbone is ActiveBackbone.MoshUdp) {
+                    moshUdpEngine.stopSession(machineId)
+                }
+                return@withLock
+            }
+
+            val updatedBackbone = if (backbone is ActiveBackbone.SshEndpoint) {
+                val current = sshStateManager.activeTransportBackbone.value[machineId] as? ActiveBackbone.SshEndpoint
+                if (current != null) backbone.copy(rttMs = current.rttMs) else backbone
+            } else {
+                backbone
+            }
+            sshStateManager.setBackbone(machineId, updatedBackbone)
+            if (updatedBackbone is ActiveBackbone.MoshUdp) {
+                if (isLeaseOn(machineId)) {
+                    sshStateManager.setRoamingStatus(machineId, RoamingStatus.Healthy)
+                } else {
+                    moshUdpEngine.setSuspended(machineId, suspended = true)
+                    sshStateManager.setRoamingStatus(machineId, RoamingStatus.SurfaceParked)
+                }
+            }
+        }
     }
 
     /**
@@ -1234,6 +1298,9 @@ class SshTransportManager(
                 moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
             }
             refreshSurfaceAfterReconnect(machine)
+            if (!isMoshMachine && sshStateManager.shownMachineId.value == machineId) {
+                reattachMoshIfEligible(machineId)
+            }
         }
         flushOfflinePrompts(machineId)
     }

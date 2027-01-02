@@ -34,6 +34,19 @@ interface SshBackend {
     suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone?
 
     /**
+     * Attaches Mosh sessions again for a connected [machine] that becomes the shown machine.
+     *
+     * This method checks feature flags, transport mode, bastion rules, local network access, and UDP failure memory.
+     * It returns [ActiveBackbone.MoshUdp] when Mosh attaches. It returns [ActiveBackbone.SshEndpoint] with the
+     * fallback reason when Mosh cannot start. It returns null when no backbone change applies.
+     */
+    suspend fun attachMoshForShownMachine(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        isSurfaceActive: () -> Boolean,
+    ): ActiveBackbone? = null
+
+    /**
      * Returns the failure reason from the last [negotiateBackbone] call of [machineId] that returned null, or null.
      */
     fun lastBackboneFailureReason(machineId: String): String? = null

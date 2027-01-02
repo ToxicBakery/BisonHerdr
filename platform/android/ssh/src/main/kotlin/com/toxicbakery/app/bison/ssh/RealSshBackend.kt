@@ -529,6 +529,12 @@ class RealSshBackend internal constructor(
      * - returns [ActiveBackbone.MoshUdp] only when at least one pane decrypts a reply and passes the attach check;
      * - stops servers by PID and stores the UDP failure on a 3 s timeout, returning null for [TransportMode.MoshOnly].
      */
+    private sealed interface MoshAttachAttempt {
+        data class Attached(val backbone: ActiveBackbone.MoshUdp) : MoshAttachAttempt
+        data class Fallback(val reason: String) : MoshAttachAttempt
+        data object Aborted : MoshAttachAttempt
+    }
+
     override suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone? {
         lastBackboneFailureReasons.remove(machine.id)
         sshStateManager.setConnectionProgress(machine.id, ConnectionProgress.VerifyingUdpOrHello)
@@ -553,12 +559,71 @@ class RealSshBackend internal constructor(
             return ActiveBackbone.SshEndpoint(rttMs = ActiveBackbone.UNMEASURED_RTT_MS, fallbackReason = null)
         }
 
+        return when (val attempt = attemptMoshAttach(machine, route, engine, requireConnected = false)) {
+            is MoshAttachAttempt.Attached -> attempt.backbone
+            is MoshAttachAttempt.Fallback -> moshFallback(machine, attempt.reason)
+            MoshAttachAttempt.Aborted ->
+                ActiveBackbone.SshEndpoint(rttMs = ActiveBackbone.UNMEASURED_RTT_MS, fallbackReason = null)
+        }
+    }
+
+    override suspend fun attachMoshForShownMachine(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        isSurfaceActive: () -> Boolean,
+    ): ActiveBackbone? {
+        if (!featureFlags.moshTransport) return null
+        if (machine.transportMode == TransportMode.SshEndpointOnly) return null
+        val engine = moshUdpEngine ?: return null
+        if (engine.hasMoshMachine(machine.id)) return null
+        if (sshStateManager.shownMachineId.value != machine.id || !sshStateManager.isMachineConnected(machine.id)) {
+            return null
+        }
+        if (!client.hasLiveSession(machine.id)) {
+            client.triggerControlLaneReconnect(machine.id, SessionSupervisor.ReconnectTrigger.SshOperation)
+            return null
+        }
+        return when (val attempt = attemptMoshAttach(machine, route, engine, requireConnected = true)) {
+            is MoshAttachAttempt.Attached -> {
+                if (!client.hasLazySupervisor(machine.id)) {
+                    client.startLivePolling(
+                        machine = machine,
+                        route = route,
+                        isSurfaceActive = isSurfaceActive,
+                        lazyMode = true,
+                        reconnectAttempt = { reconnectControlLane(machine, route, allowUserPrompt = isSurfaceActive()) },
+                        lossHoldDelay = lossHoldDelay,
+                        networkSettleDelay = networkSettleDelay,
+                        networkSettleCap = networkSettleCap,
+                    )
+                }
+                attempt.backbone
+            }
+
+            is MoshAttachAttempt.Fallback -> {
+                client.recordTransport(machine.id, attempt.reason)
+                ActiveBackbone.SshEndpoint(
+                    rttMs = ActiveBackbone.UNMEASURED_RTT_MS,
+                    fallbackReason = attempt.reason,
+                )
+            }
+
+            MoshAttachAttempt.Aborted -> null
+        }
+    }
+
+    private suspend fun attemptMoshAttach(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        engine: MoshUdpEngine,
+        requireConnected: Boolean,
+    ): MoshAttachAttempt {
         if (route.viaBastion) {
-            return moshFallback(machine, MoshBootstrap.BASTION_UNSUPPORTED_REASON)
+            return MoshAttachAttempt.Fallback(MoshBootstrap.BASTION_UNSUPPORTED_REASON)
         }
 
         val peerIp = client.peerIpAddress(machine.id)
-            ?: return moshFallback(machine, "Could not resolve the SSH peer IP address for Mosh")
+            ?: return MoshAttachAttempt.Fallback("Could not resolve the SSH peer IP address for Mosh")
 
         val localNetworkBlocked = withContext(Dispatchers.IO) {
             try {
@@ -569,23 +634,23 @@ class RealSshBackend internal constructor(
             }
         }
         if (localNetworkBlocked) {
-            return moshFallback(machine, LOCAL_NETWORK_OFF_REASON)
+            return MoshAttachAttempt.Fallback(LOCAL_NETWORK_OFF_REASON)
         }
 
         val networkKey = resolveNetworkKey()
         lookupUdpFailure(networkKey, peerIp)?.let { storedReason ->
-            return moshFallback(machine, storedReason)
+            return MoshAttachAttempt.Fallback(storedReason)
         }
 
         when (val preflight = moshBootstrap.checkHostSupport(machine, route)) {
-            is MoshPreflightResult.Unsupported -> return moshFallback(machine, preflight.reason)
+            is MoshPreflightResult.Unsupported -> return MoshAttachAttempt.Fallback(preflight.reason)
             is MoshPreflightResult.Ready -> {
                 client.setHostSupportsApiBridge(machine.id, preflight.herdrVersion > HerdrVersion(0, 9, 0))
             }
         }
 
         val snapshotInfo = client.fetchSnapshotForMosh(machine, route)
-            ?: return moshFallback(machine, MOSH_ATTACH_FAILED_REASON)
+            ?: return MoshAttachAttempt.Fallback(MOSH_ATTACH_FAILED_REASON)
 
         val paneRects = MoshSurfaceComposer.paneRects(
             snapshot = snapshotInfo.snapshot,
@@ -607,7 +672,7 @@ class RealSshBackend internal constructor(
             )
         }
         if (targets.isEmpty()) {
-            return moshFallback(machine, MOSH_ATTACH_FAILED_REASON)
+            return MoshAttachAttempt.Fallback(MOSH_ATTACH_FAILED_REASON)
         }
 
         machineRoutes[machine.id] = machine to route
@@ -626,7 +691,7 @@ class RealSshBackend internal constructor(
 
         if (batch.udpBlockedReason != null) {
             recordUdpFailure(networkKey, peerIp, batch.udpBlockedReason)
-            return moshFallback(machine, batch.udpBlockedReason)
+            return MoshAttachAttempt.Fallback(batch.udpBlockedReason)
         }
 
         val attached = batch.paneResults.values.filterIsInstance<MoshPaneAttachResult.Attached>()
@@ -644,7 +709,20 @@ class RealSshBackend internal constructor(
         }
 
         if (attached.isEmpty()) {
-            return moshFallback(machine, MOSH_ATTACH_FAILED_REASON)
+            return MoshAttachAttempt.Fallback(MOSH_ATTACH_FAILED_REASON)
+        }
+
+        if (sshStateManager.shownMachineId.value != machine.id ||
+            (requireConnected && !sshStateManager.isMachineConnected(machine.id))
+        ) {
+            for (item in attached) {
+                item.connection.close()
+            }
+            stopMoshServersChecked(
+                machine.id,
+                attached.map { item -> MoshServerProcess(item.terminalId, item.pid) },
+            )
+            return MoshAttachAttempt.Aborted
         }
 
         // Backbone changes to MoshUdp: reset the shared RTT meter before seeding Mosh RTT samples.
@@ -667,12 +745,14 @@ class RealSshBackend internal constructor(
             transportMode = machine.transportMode,
         )
 
-        return ActiveBackbone.MoshUdp(
-            udpPort = attached.first().udpPort,
-            rttMs = firstRttMs,
-            localEchoEnabled = false,
-            roamedCount = 0,
-            sessionCount = attached.size,
+        return MoshAttachAttempt.Attached(
+            ActiveBackbone.MoshUdp(
+                udpPort = attached.first().udpPort,
+                rttMs = firstRttMs,
+                localEchoEnabled = false,
+                roamedCount = 0,
+                sessionCount = attached.size,
+            ),
         )
     }
 

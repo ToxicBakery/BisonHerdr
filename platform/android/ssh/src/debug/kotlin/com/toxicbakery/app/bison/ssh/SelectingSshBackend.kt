@@ -45,6 +45,13 @@ class SelectingSshBackend(
     override suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone? =
         backendFor(machine.id).negotiateBackbone(machine, route)
 
+    override suspend fun attachMoshForShownMachine(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        isSurfaceActive: () -> Boolean,
+    ): ActiveBackbone? =
+        backendFor(machine.id).attachMoshForShownMachine(machine, route, isSurfaceActive)
+
     override fun lastBackboneFailureReason(machineId: String): String? =
         backendFor(machineId).lastBackboneFailureReason(machineId)
 

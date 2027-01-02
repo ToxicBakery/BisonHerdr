@@ -1,6 +1,7 @@
 package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
+import com.toxicbakery.app.bison.model.ConnectionProgress
 import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.ProxyJumpConfig
@@ -476,12 +477,124 @@ class MoshEngineIntegrationTest {
                 h.transport.setShownMachine("some-other-machine")
                 h.transport.setSurfaceLease(machineA.id, active = true)
                 assertFalse(h.moshEngine.isSessionActive(machineA.id))
+                assertIs<ActiveBackbone.SshEndpoint>(h.stateManager.activeTransportBackbone.value[machineA.id])
                 for (pid in startedPids) {
                     assertFalse(isProcessAlive(pid), "Hidden machine Mosh server PID $pid must exit")
                 }
             } finally {
                 h.transport.disconnect(machineA.id)
                 stopAllFromPidFile(server.commandHome, installId, machineA.id)
+            }
+        }
+    }
+
+    /**
+     * A null shown machine resets a stale MoshUdp backbone to SshEndpoint. A later shown machine call attaches Mosh
+     * again, or reports SshEndpoint with the failure reason when UDP fails.
+     */
+    @Test
+    fun test6b_leavingTerminalResetsMoshBackboneAndReturningRestoresMoshOrReportsSsh(): Unit = runBlocking {
+        requireMoshServer()
+        TestSshServer().start().use { server ->
+            server.installHerdr(fakeHerdrScript())
+            val installId = "install-test6b"
+            val blockUdp = AtomicBoolean(false)
+            val portOpens = AtomicInteger(0)
+            val h = createHarness(
+                server = server,
+                featureFlags = FeatureFlags(moshTransport = true),
+                installId = installId,
+                connectTimeout = 900.milliseconds,
+                portFactory = { host, port, binder ->
+                    portOpens.incrementAndGet()
+                    if (blockUdp.get()) {
+                        DroppingDatagramPort("$host:$port")
+                    } else {
+                        JvmDatagramPort(host = host, port = port, socketBinder = binder)
+                    }
+                },
+            )
+            val machine = server.machine(
+                id = "mosh-test-6b",
+                username = TestSshServer.KEY_USER,
+                authMethod = server.keyAuthMethod,
+                transportMode = TransportMode.AutoPreferMosh,
+            )
+            try {
+                h.transport.setShownMachine(machine.id)
+                assertTrue(h.transport.connect(machine), h.debugDump())
+                assertIs<ActiveBackbone.MoshUdp>(h.stateManager.activeTransportBackbone.value[machine.id])
+                awaitFrameContains(h.surfaceBus, machine.id, "READY:term-1")
+                val initialPids = h.moshEngine.activeServerProcesses(machine.id).map { it.pid }
+                assertTrue(initialPids.isNotEmpty())
+
+                // 1. Navigate back to host list -> setShownMachine(null) stops Mosh and clears stale MoshUdp.
+                h.transport.setShownMachine(null)
+                assertFalse(h.moshEngine.isSessionActive(machine.id))
+                assertNull(h.stateManager.moshMachineStates.value[machine.id])
+                val hiddenBackbone = assertIs<ActiveBackbone.SshEndpoint>(
+                    h.stateManager.activeTransportBackbone.value[machine.id],
+                )
+                assertNull(hiddenBackbone.fallbackReason)
+                for (pid in initialPids) {
+                    assertFalse(isProcessAlive(pid), "Stopped Mosh server PID $pid must exit")
+                }
+
+                // 2. Return to terminal -> setShownMachine(machine.id) re-attaches Mosh cleanly without reconnect.
+                h.transport.setShownMachine(machine.id)
+                val restoredBackbone = assertIs<ActiveBackbone.MoshUdp>(
+                    h.stateManager.activeTransportBackbone.value[machine.id],
+                )
+                assertEquals(2, restoredBackbone.sessionCount)
+                assertEquals(ConnectionProgress.Connected, h.stateManager.connectionProgress.value[machine.id])
+                assertTrue(h.moshEngine.isSessionActive(machine.id))
+                val restoredPids = h.moshEngine.activeServerProcesses(machine.id).map { it.pid }
+                assertTrue(restoredPids.isNotEmpty())
+                assertTrue(restoredPids.none { it in initialPids })
+
+                assertTrue(
+                    h.transport.sendPaneInput(
+                        machineId = machine.id,
+                        paneId = "w1:p1",
+                        event = ClientPaneInputEvent.TextCommit("returned-mosh"),
+                    ),
+                )
+                assertTrue(
+                    h.transport.sendPaneInput(
+                        machineId = machine.id,
+                        paneId = "w1:p1",
+                        event = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Enter)),
+                    ),
+                )
+                awaitFrameContains(h.surfaceBus, machine.id, "ECHO:term-1:returned-mosh")
+
+                // 3. Leave and return while UDP is blocked -> reports SshEndpoint with reason and stores memory.
+                h.transport.setShownMachine(null)
+                assertIs<ActiveBackbone.SshEndpoint>(h.stateManager.activeTransportBackbone.value[machine.id])
+                blockUdp.set(true)
+
+                h.transport.setShownMachine(machine.id)
+                val blockedBackbone = assertIs<ActiveBackbone.SshEndpoint>(
+                    h.stateManager.activeTransportBackbone.value[machine.id],
+                )
+                val reason = assertNotNull(blockedBackbone.fallbackReason)
+                assertTrue("No UDP reply from 127.0.0.1:" in reason, reason)
+                assertFalse(h.moshEngine.isSessionActive(machine.id))
+
+                // Subsequent return on the same blocked network uses failure memory with zero new UDP ports.
+                val opensAfterBlock = portOpens.get()
+                h.transport.setShownMachine(null)
+                h.transport.setShownMachine(machine.id)
+                assertEquals(opensAfterBlock, portOpens.get(), "Failure memory must skip new UDP ports")
+                assertEquals(
+                    reason,
+                    assertIs<ActiveBackbone.SshEndpoint>(
+                        h.stateManager.activeTransportBackbone.value[machine.id],
+                    ).fallbackReason,
+                )
+            } finally {
+                h.transport.disconnect(machine.id)
+                stopAllFromPidFile(server.commandHome, installId, machine.id)
             }
         }
     }
