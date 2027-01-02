@@ -23,12 +23,16 @@ import com.toxicbakery.app.bison.mosh.wire.MoshKey
 import com.toxicbakery.app.bison.mosh.wire.UserDiff
 import com.toxicbakery.app.bison.mosh.wire.UserEvent
 import com.toxicbakery.app.bison.mosh.wire.Zlib
+import com.toxicbakery.app.bison.protocol.AgentStatus
+import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellPane
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
 import com.toxicbakery.app.bison.protocol.ClientShellTab
 import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
 import com.toxicbakery.app.bison.protocol.PaneLayoutPane
 import com.toxicbakery.app.bison.protocol.PaneLayoutSnapshot
+import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
+import com.toxicbakery.app.bison.protocol.PaneSurfaceScroll
 import com.toxicbakery.app.bison.protocol.SurfaceRect
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -623,14 +627,471 @@ class MoshEngineLifecycleUnitTest {
         assertNull(MoshBootstrap.parseLivePidsOutput("BISON_ALIVE\t1234\n"))
     }
 
+    @Test
+    fun autoPreferMoshSilenceRestartKeepsLastScreenUntilReplacementOrFallbackArrives() = runTest {
+        val h = createVirtualHarness()
+        val peer1 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 921L)
+        val peer2 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 922L)
+        peer1.sendText("KEEP-ON-SILENCE")
+        peer2.sendText("REPLACEMENT-READY")
+        runCurrent()
+
+        h.hostOps.onStartPanes = { _, _ ->
+            MoshBootstrapBatchResult(mapOf("w1:p1" to peer2.toAttachedResult()), null)
+        }
+
+        val published = mutableListOf<PaneSurfaceFrame>()
+        h.engine.onEngineFramePublished = { _, frame -> published += frame }
+
+        h.attach(listOf(peer1), onePaneSnapshot("w1:p1", "term-1"), onePaneLayout("w1:p1"))
+        runCurrent()
+        assertTrue(frameText(published.last()).contains("KEEP-ON-SILENCE"))
+
+        // Trigger silence restart in AutoPreferMosh.
+        val countBeforeRestart = published.size
+        peer1.dropAll = true
+        advanceTimeBy(10.seconds + 3.seconds + 100.milliseconds)
+        runCurrent()
+        assertFalse(h.engine.isPaneSessionActive(MACHINE_ID, "w1:p1"))
+        assertTrue(h.engine.isMoshActive(MACHINE_ID))
+
+        // Control snapshots with empty fallback ANSI must not publish a black pane.
+        h.engine.onControlSnapshot(
+            MACHINE_ID,
+            onePaneSnapshot("w1:p1", "term-1").copy(revision = 20uL),
+            onePaneLayout("w1:p1"),
+            emptyMap(),
+            emptyMap(),
+        )
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+
+        val duringRestart = published.drop(countBeforeRestart)
+        assertTrue(duringRestart.isNotEmpty(), "Expected a frame update on silence restart")
+        for (frame in duringRestart) {
+            assertTrue(
+                frameText(frame).contains("KEEP-ON-SILENCE"),
+                "AutoPreferMosh silence restart must keep previous screen, got:\n${frameText(frame)}",
+            )
+        }
+
+        // Non-empty fallback ANSI replaces the frozen screen cleanly without a blank frame.
+        h.engine.onControlSnapshot(
+            MACHINE_ID,
+            onePaneSnapshot("w1:p1", "term-1").copy(revision = 21uL),
+            onePaneLayout("w1:p1"),
+            mapOf("w1:p1" to "LIVE-FALLBACK"),
+            emptyMap(),
+        )
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertTrue(frameText(published.last()).contains("LIVE-FALLBACK"))
+
+        // Replacement Mosh session attaches after backoff and displays its live screen.
+        advanceTimeBy(5.seconds + 100.milliseconds)
+        runCurrent()
+        assertTrue(h.engine.isPaneSessionActive(MACHINE_ID, "w1:p1"))
+        assertTrue(frameText(published.last()).contains("REPLACEMENT-READY"))
+        h.closeAll()
+    }
+
+    @Test
+    fun autoPreferMoshSessionEndAndLongBackgroundFreshStartKeepLastScreenWithoutBlackFrame() = runTest {
+        val fakeRealtimeMs = AtomicLong(1_000L)
+        val h = createVirtualHarness(elapsedRealtimeMs = { fakeRealtimeMs.get() })
+        val peer1 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 931L)
+        val peer2 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 932L)
+        val peer3 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 933L)
+        peer1.sendText("BEFORE-END")
+        peer2.sendText("BEFORE-SLEEP")
+        peer3.sendText("AFTER-SLEEP")
+        runCurrent()
+
+        val published = mutableListOf<PaneSurfaceFrame>()
+        h.engine.onEngineFramePublished = { _, frame -> published += frame }
+
+        h.hostOps.onStartPanes = { _, _ ->
+            MoshBootstrapBatchResult(mapOf("w1:p1" to peer2.toAttachedResult()), null)
+        }
+        h.attach(listOf(peer1), onePaneSnapshot("w1:p1", "term-1"), onePaneLayout("w1:p1"))
+        runCurrent()
+        assertTrue(frameText(published.last()).contains("BEFORE-END"))
+
+        // Part A: Session end in AutoPreferMosh keeps last screen until peer2 attaches.
+        val countBeforeEnd = published.size
+        peer1.sendEndState()
+        runCurrent()
+        h.engine.onControlSnapshot(
+            MACHINE_ID,
+            onePaneSnapshot("w1:p1", "term-1").copy(revision = 30uL),
+            onePaneLayout("w1:p1"),
+            mapOf("w1:p1" to ""),
+            emptyMap(),
+        )
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+
+        val duringEndRestart = published.drop(countBeforeEnd)
+        assertTrue(duringEndRestart.isNotEmpty())
+        for (frame in duringEndRestart) {
+            assertTrue(
+                frameText(frame).contains("BEFORE-END"),
+                "AutoPreferMosh session end must keep previous screen, got:\n${frameText(frame)}",
+            )
+        }
+        assertFalse(h.stateManager.moshMachineStates.value[MACHINE_ID]?.hasActiveSession == true)
+
+        advanceTimeBy(5.seconds + 100.milliseconds)
+        runCurrent()
+        assertTrue(h.engine.isPaneSessionActive(MACHINE_ID, "w1:p1"))
+        assertTrue(frameText(published.last()).contains("BEFORE-SLEEP"))
+
+        // Part B: Long background fresh start in AutoPreferMosh keeps last screen until peer3 attaches.
+        val freshStartGate = CompletableDeferred<Unit>()
+        val freshStartEntered = CompletableDeferred<Unit>()
+        h.hostOps.onStartPanesSuspend = { _, _ ->
+            freshStartEntered.complete(Unit)
+            freshStartGate.await()
+            MoshBootstrapBatchResult(mapOf("w1:p1" to peer3.toAttachedResult()), null)
+        }
+
+        fakeRealtimeMs.set(5_000L)
+        h.engine.setSuspended(MACHINE_ID, suspended = true)
+        runCurrent()
+        fakeRealtimeMs.set(5_000L + 4.minutes.inWholeMilliseconds)
+
+        val countBeforeResume = published.size
+        h.engine.setSuspended(MACHINE_ID, suspended = false)
+        runCurrent()
+        assertFalse(h.stateManager.moshMachineStates.value[MACHINE_ID]?.hasActiveSession == true)
+
+        // Control snapshot before onControlLaneLive must not render a blank pane.
+        h.engine.onControlSnapshot(
+            MACHINE_ID,
+            onePaneSnapshot("w1:p1", "term-1").copy(revision = 31uL),
+            onePaneLayout("w1:p1"),
+            emptyMap(),
+            emptyMap(),
+        )
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertFalse(h.stateManager.moshMachineStates.value[MACHINE_ID]?.hasActiveSession == true)
+
+        h.engine.onControlLaneLive(MACHINE_ID, verifiedAfterChange = true)
+        runCurrent()
+        assertTrue(freshStartEntered.isCompleted)
+
+        // Control snapshot while fresh start runs must still keep BEFORE-SLEEP.
+        h.engine.onControlSnapshot(
+            MACHINE_ID,
+            onePaneSnapshot("w1:p1", "term-1").copy(revision = 32uL),
+            onePaneLayout("w1:p1"),
+            emptyMap(),
+            emptyMap(),
+        )
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+
+        for (frame in published.drop(countBeforeResume)) {
+            assertTrue(
+                frameText(frame).contains("BEFORE-SLEEP"),
+                "Long-background fresh start must keep previous screen, got:\n${frameText(frame)}",
+            )
+        }
+
+        freshStartGate.complete(Unit)
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertTrue(h.engine.isPaneSessionActive(MACHINE_ID, "w1:p1"))
+        assertTrue(h.stateManager.moshMachineStates.value[MACHINE_ID]?.hasActiveSession == true)
+        assertTrue(frameText(published.last()).contains("AFTER-SLEEP"))
+        h.closeAll()
+    }
+
+    @Test
+    fun idleControlSnapshotsEmitZeroExtraFramesWhileRealChangesPublishImmediately() = runTest {
+        val h = createVirtualHarness()
+        val peer1 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 941L)
+        peer1.sendText("IDLE-START")
+        runCurrent()
+
+        val published = mutableListOf<PaneSurfaceFrame>()
+        h.engine.onEngineFramePublished = { _, frame -> published += frame }
+
+        // Attach w1:p1 on Mosh and leave w1:p2 as a non-Mosh fallback pane with no terminalId.
+        val baseSnapshot = twoPaneSnapshot().copy(
+            panes = twoPaneSnapshot().panes.map { pane ->
+                if (pane.paneId == "w1:p2") pane.copy(terminalId = null) else pane
+            },
+        )
+        val baseLayout = twoPaneLayout()
+        h.attach(listOf(peer1), baseSnapshot, baseLayout)
+        runCurrent()
+        val baselineCount = published.size
+        assertTrue(baselineCount >= 1)
+
+        // 8 identical 1 Hz control snapshots (with bumped snapshot.revision) must emit ZERO extra frames.
+        for (tick in 1..8) {
+            advanceTimeBy(1.seconds)
+            h.engine.onControlSnapshot(
+                MACHINE_ID,
+                baseSnapshot.copy(revision = tick.toULong()),
+                baseLayout,
+                emptyMap(),
+                emptyMap(),
+            )
+            runCurrent()
+        }
+        assertEquals(baselineCount, published.size, "Idle control snapshots must emit zero extra frames")
+
+        // 1. Mosh screen change publishes immediately.
+        peer1.sendText("UPDATED")
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 1, published.size)
+        assertTrue(frameText(published.last()).contains("UPDATED"))
+
+        // 2. Pane focus change publishes immediately.
+        h.engine.onPaneFocused(MACHINE_ID, "w1:p2")
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 2, published.size)
+        assertTrue(published.last().panes.first { it.paneId == "w1:p2" }.focused)
+
+        // 3. Layout change publishes immediately.
+        val zoomedLayout = baseLayout.copy(
+            zoomed = true,
+            panes = listOf(PaneLayoutPane("w1:p1", SurfaceRect(0u, 0u, 80u, 24u), focused = true)),
+        )
+        h.engine.onControlSnapshot(MACHINE_ID, baseSnapshot.copy(revision = 11uL), zoomedLayout, emptyMap(), emptyMap())
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 3, published.size)
+
+        // Restore two-pane layout.
+        h.engine.onControlSnapshot(MACHINE_ID, baseSnapshot.copy(revision = 12uL), baseLayout, emptyMap(), emptyMap())
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 4, published.size)
+
+        // 4. Pane label (title) change publishes immediately.
+        val renamedSnapshot = baseSnapshot.copy(
+            revision = 13uL,
+            panes = baseSnapshot.panes.map { pane ->
+                if (pane.paneId == "w1:p1") pane.copy(label = "renamed-shell") else pane
+            },
+        )
+        h.engine.onControlSnapshot(MACHINE_ID, renamedSnapshot, baseLayout, emptyMap(), emptyMap())
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 5, published.size)
+        assertEquals("renamed-shell", published.last().panes.first { it.paneId == "w1:p1" }.title)
+
+        // 5. Agent status change publishes immediately.
+        val agentSnapshot = renamedSnapshot.copy(
+            revision = 14uL,
+            agents = listOf(
+                ClientShellAgent(
+                    paneId = "w1:p1",
+                    displayAgent = "codex",
+                    agentStatus = AgentStatus.Working,
+                ),
+            ),
+        )
+        h.engine.onControlSnapshot(MACHINE_ID, agentSnapshot, baseLayout, emptyMap(), emptyMap())
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 6, published.size)
+        assertEquals(AgentStatus.Working, published.last().panes.first { it.paneId == "w1:p1" }.agentStatus)
+
+        // 6. Scroll offset change publishes immediately.
+        val scrolled = mapOf("w1:p1" to PaneSurfaceScroll(offsetFromBottom = 6u, maxScrollback = 100u))
+        h.engine.onControlSnapshot(MACHINE_ID, agentSnapshot.copy(revision = 15uL), baseLayout, emptyMap(), scrolled)
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 7, published.size)
+        assertEquals(6u, published.last().panes.first { it.paneId == "w1:p1" }.scroll.offsetFromBottom)
+
+        // 7. Fallback ANSI change on non-Mosh pane publishes immediately.
+        h.engine.onFallbackPaneAnsi(MACHINE_ID, "w1:p2", "FALLBACK-P2")
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 8, published.size)
+        assertTrue(frameText(published.last()).contains("FALLBACK-P2"))
+
+        // 8. Viewport resize publishes immediately.
+        h.engine.onViewportResized(MACHINE_ID, 100, 30)
+        advanceTimeBy(20.milliseconds)
+        runCurrent()
+        assertEquals(baselineCount + 9, published.size)
+        assertEquals(100u, published.last().cols)
+
+        // More identical snapshots emit zero extra frames.
+        val countAfterChanges = published.size
+        for (tick in 20..24) {
+            advanceTimeBy(1.seconds)
+            h.engine.onControlSnapshot(
+                MACHINE_ID,
+                agentSnapshot.copy(revision = tick.toULong()),
+                baseLayout,
+                mapOf("w1:p2" to "FALLBACK-P2"),
+                scrolled,
+            )
+            runCurrent()
+        }
+        assertEquals(countAfterChanges, published.size, "Idle snapshots after changes must emit zero extra frames")
+        h.closeAll()
+    }
+
+    @Test
+    fun setShownMachineNullClearsStaleMoshBackboneAndReturnReattachesWhenEligible() = runTest {
+        val debugLog = SshDebugLog()
+        val stateManager = SshStateManager()
+        val surfaceBus = PaneSurfaceBus()
+        val engine = MoshUdpEngine(
+            sshDebugLog = debugLog,
+            paneSurfaceBus = surfaceBus,
+            sshStateManager = stateManager,
+            timeSource = testScheduler.timeSource,
+            scope = backgroundScope,
+        )
+        val hostOps = FakeHostOps()
+        engine.setHostOperations(hostOps)
+
+        var attachCalls = 0
+        val delegate = RecordingSshBackend()
+        val backend = object : SshBackend by delegate {
+            override suspend fun attachMoshForShownMachine(
+                machine: HostMachine,
+                route: ResolvedSshRoute,
+                isSurfaceActive: () -> Boolean,
+            ): ActiveBackbone {
+                attachCalls++
+                val peer = FakeUdpPeer(
+                    paneId = "w1:p1",
+                    terminalId = "term-1",
+                    pid = 950L + attachCalls,
+                    scope = backgroundScope,
+                    timeSource = testScheduler.timeSource,
+                )
+                engine.attachMachine(
+                    machineId = machine.id,
+                    snapshot = onePaneSnapshot("w1:p1", "term-1"),
+                    layout = onePaneLayout("w1:p1"),
+                    paneScrolls = emptyMap(),
+                    viewportSize = 80 to 24,
+                    attachedSessions = listOf(peer.toAttachedResult()),
+                    paneMarks = mapOf("w1:p1" to MoshPaneMarkInfo(MoshPaneMark.Mosh)),
+                    transportMode = machine.transportMode,
+                )
+                return ActiveBackbone.MoshUdp(udpPort = 60001, rttMs = 12, sessionCount = 1)
+            }
+        }
+        val manager = SshTransportManager(
+            backend = backend,
+            moshUdpEngine = engine,
+            sshStateManager = stateManager,
+            sshDebugLog = debugLog,
+            paneSurfaceBus = surfaceBus,
+            foregroundState = ForegroundState.ALWAYS,
+            timeSource = testScheduler.timeSource,
+            promptScope = backgroundScope,
+        )
+
+        val autoMachine = HostMachine(
+            id = MACHINE_ID,
+            name = "Auto",
+            hostname = "10.0.0.2",
+            username = "dev",
+            authMethod = SshAuthMethod.Password(),
+            transportMode = TransportMode.AutoPreferMosh,
+        )
+        val sshOnlyMachine = HostMachine(
+            id = "ssh-only-1",
+            name = "SshOnly",
+            hostname = "10.0.0.3",
+            username = "dev",
+            authMethod = SshAuthMethod.Password(),
+            transportMode = TransportMode.SshEndpointOnly,
+        )
+        assertTrue(manager.connect(autoMachine))
+        assertTrue(manager.connect(sshOnlyMachine))
+
+        // Attach Mosh initially on autoMachine.
+        val initialPeer = FakeUdpPeer(
+            paneId = "w1:p1",
+            terminalId = "term-1",
+            pid = 950L,
+            scope = backgroundScope,
+            timeSource = testScheduler.timeSource,
+        )
+        engine.attachMachine(
+            machineId = MACHINE_ID,
+            snapshot = onePaneSnapshot("w1:p1", "term-1"),
+            layout = onePaneLayout("w1:p1"),
+            paneScrolls = emptyMap(),
+            viewportSize = 80 to 24,
+            attachedSessions = listOf(initialPeer.toAttachedResult()),
+            paneMarks = mapOf("w1:p1" to MoshPaneMarkInfo(MoshPaneMark.Mosh)),
+        )
+        stateManager.setBackbone(MACHINE_ID, ActiveBackbone.MoshUdp(udpPort = 60001, rttMs = 15, sessionCount = 1))
+        stateManager.setShownMachine(MACHINE_ID)
+
+        // Calling setShownMachine(MACHINE_ID) while already active must be a no-op.
+        manager.setShownMachine(MACHINE_ID)
+        assertEquals(0, attachCalls)
+
+        // Leave WorkspaceTerminalScreen -> setShownMachine(null) must clear stale MoshUdp backbone and reset RTT.
+        manager.setShownMachine(null)
+        assertFalse(engine.hasMoshMachine(MACHINE_ID))
+        assertNull(stateManager.moshMachineStates.value[MACHINE_ID])
+        val hiddenBackbone = assertIs<ActiveBackbone.SshEndpoint>(stateManager.activeTransportBackbone.value[MACHINE_ID])
+        assertEquals(ActiveBackbone.UNMEASURED_RTT_MS, hiddenBackbone.rttMs)
+        assertNull(hiddenBackbone.fallbackReason)
+        assertEquals(1, hostOps.roundTripResets)
+        assertTrue(hostOps.stoppedProcesses.any { it.pid == 950L })
+
+        // Return to autoMachine -> re-attaches Mosh cleanly and restores ActiveBackbone.MoshUdp.
+        manager.setShownMachine(MACHINE_ID)
+        assertEquals(1, attachCalls)
+        assertTrue(engine.isSessionActive(MACHINE_ID))
+        assertIs<ActiveBackbone.MoshUdp>(stateManager.activeTransportBackbone.value[MACHINE_ID])
+
+        // Switch to SshEndpointOnly machine -> stops autoMachine Mosh and does NOT attempt Mosh on sshOnlyMachine.
+        manager.setShownMachine(sshOnlyMachine.id)
+        assertEquals(1, attachCalls)
+        assertIs<ActiveBackbone.SshEndpoint>(stateManager.activeTransportBackbone.value[MACHINE_ID])
+        assertIs<ActiveBackbone.SshEndpoint>(stateManager.activeTransportBackbone.value[sshOnlyMachine.id])
+
+        engine.closeLocalSessions(MACHINE_ID)
+    }
+
+    private fun frameText(frame: PaneSurfaceFrame): String {
+        val cols = frame.frame.width.toInt()
+        val rows = frame.frame.height.toInt()
+        return buildString {
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val cell = frame.frame.cellAt(c, r)
+                    if (cell != null && !cell.skip) {
+                        append(cell.symbol.ifEmpty { " " })
+                    }
+                }
+                append('\n')
+            }
+        }
+    }
+
     private class FakeHostOps : MoshHostOperations {
         val stoppedProcesses = mutableListOf<MoshServerProcess>()
         val recordedUdpFailures = mutableListOf<String>()
         var stopShouldSucceed: Boolean = true
         var alivePidsResult: Set<Long>? = null
         var fallbackRefreshes: Int = 0
+        var roundTripResets: Int = 0
         var controlLaneLive: Boolean = true
         var onStartPanes: (List<MoshPaneTarget>, Boolean) -> MoshBootstrapBatchResult? = { _, _ -> null }
+        var onStartPanesSuspend: (suspend (List<MoshPaneTarget>, Boolean) -> MoshBootstrapBatchResult?)? = null
         var onStopServers: (suspend () -> Unit)? = null
 
         override suspend fun stopServers(machineId: String, processes: List<MoshServerProcess>): Boolean {
@@ -647,13 +1108,16 @@ class MoshEngineLifecycleUnitTest {
             machineId: String,
             panes: List<MoshPaneTarget>,
             stopAllExisting: Boolean,
-        ): MoshBootstrapBatchResult? = onStartPanes(panes, stopAllExisting)
+        ): MoshBootstrapBatchResult? = onStartPanesSuspend?.invoke(panes, stopAllExisting)
+            ?: onStartPanes(panes, stopAllExisting)
 
         override fun recordUdpFailure(machineId: String, reason: String) {
             recordedUdpFailures += reason
         }
 
-        override fun resetRoundTrip(machineId: String) = Unit
+        override fun resetRoundTrip(machineId: String) {
+            roundTripResets++
+        }
 
         override suspend fun refreshFallbackSurface(machineId: String) {
             fallbackRefreshes++
