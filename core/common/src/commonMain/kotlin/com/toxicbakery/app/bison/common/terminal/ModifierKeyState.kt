@@ -1,6 +1,8 @@
 package com.toxicbakery.app.bison.common.terminal
 
 import androidx.compose.runtime.Immutable
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientKeyEvent
 
 enum class TerminalModifierKey {
     Ctrl,
@@ -116,6 +118,28 @@ data class ModifierKeyState(
         lastAltTapMs = null,
         lastShiftTapMs = null,
     )
+
+    /** Returns a [ClientKeyEvent] for [code] with the active modifier keys of this state. */
+    fun keyEvent(code: ClientKeyCode, character: String? = null): ClientKeyEvent = ClientKeyEvent(
+        code = code,
+        ctrl = ctrl.isActive,
+        alt = alt.isActive,
+        shift = shift.isActive,
+        character = character,
+    )
+
+    /**
+     * Returns a [ClientKeyEvent] for the character [character] with the active modifier keys of this state.
+     *
+     * Space, tab, and line breaks map to their named key codes. Other characters use [ClientKeyCode.Character] in
+     * lower case.
+     */
+    fun keyEventForCharacter(character: String): ClientKeyEvent = when (character) {
+        " " -> keyEvent(ClientKeyCode.Space)
+        "\t" -> keyEvent(ClientKeyCode.Tab)
+        "\r", "\n" -> keyEvent(ClientKeyCode.Enter)
+        else -> keyEvent(ClientKeyCode.Character, character = character.lowercase())
+    }
 
     /**
      * Formats [baseKey] (e.g. `"c"`, `"b"`, `"Tab"`, `"Up"`) into a Herdr key chord string

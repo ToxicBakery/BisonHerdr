@@ -34,10 +34,24 @@ internal object HerdrKeys {
         ClientKeyCode.Escape -> named(event, "Esc")
         ClientKeyCode.Tab -> named(event, "Tab")
         ClientKeyCode.Backspace -> named(event, "Backspace")
+        ClientKeyCode.Space -> named(event, "Space")
         ClientKeyCode.Up -> named(event, "Up")
         ClientKeyCode.Down -> named(event, "Down")
         ClientKeyCode.Left -> named(event, "Left")
         ClientKeyCode.Right -> named(event, "Right")
+        ClientKeyCode.F1 -> named(event, "F1")
+        ClientKeyCode.F2 -> named(event, "F2")
+        ClientKeyCode.F3 -> named(event, "F3")
+        ClientKeyCode.F4 -> named(event, "F4")
+        ClientKeyCode.F5 -> named(event, "F5")
+        ClientKeyCode.F6 -> named(event, "F6")
+        ClientKeyCode.F7 -> named(event, "F7")
+        ClientKeyCode.F8 -> named(event, "F8")
+        ClientKeyCode.F9 -> named(event, "F9")
+        ClientKeyCode.F10 -> named(event, "F10")
+        ClientKeyCode.F11 -> named(event, "F11")
+        ClientKeyCode.F12 -> named(event, "F12")
+        ClientKeyCode.Character -> encodeCharacter(event)
         ClientKeyCode.CharC -> named(event, "c")
         ClientKeyCode.CharB -> named(event, "b")
         ClientKeyCode.CharD -> named(event, "d")
@@ -89,11 +103,25 @@ internal object HerdrKeys {
         return digits.trimStart('0').let { it.length <= 3 && (it.toIntOrNull() ?: 0) <= 255 }
     }
 
+    private fun encodeCharacter(event: ClientKeyEvent): HerdrKeyInput.Named? {
+        val raw = event.character ?: return null
+        if (raw.codePointCount(0, raw.length) != 1) return null
+        val base = when (raw) {
+            " " -> "Space"
+            "\t" -> "Tab"
+            "\r", "\n" -> "Enter"
+            "+" -> "plus"
+            else -> if (raw.length == 1 && raw[0].isISOControl()) return null else raw
+        }
+        return named(event, base)
+    }
+
     private fun named(event: ClientKeyEvent, base: String): HerdrKeyInput.Named? {
         val spec = buildString {
             if (event.ctrl) append("ctrl+")
             if (event.alt) append("alt+")
-            if (event.shift && base.length > 1) append("shift+")
+            if (event.shift) append("shift+")
+            if (event.superKey) append("super+")
             append(base)
         }
         return if (isSupportedName(spec)) HerdrKeyInput.Named(spec) else null

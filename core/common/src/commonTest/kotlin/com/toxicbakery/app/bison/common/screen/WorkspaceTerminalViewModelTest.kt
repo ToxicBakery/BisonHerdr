@@ -219,18 +219,21 @@ class WorkspaceTerminalViewModelTest {
     }
 
     @Test
-    fun aChordOfTheHardwareKeyboardIsAPaneInputAndLeavesTheScreenKeysOff() = testScope.runTest {
+    fun aChordOfTheHardwareKeyboardIsAKeyEventAndLeavesTheScreenKeysOff() = testScope.runTest {
         val viewModel = viewModel()
         val chords = mapOf(
-            Event.PressKeyChord("c", HeldModifiers(ctrl = true)) to "ctrl+c",
-            Event.PressKeyChord("b", HeldModifiers(alt = true, shift = true)) to "alt+shift+b",
-            Event.PressKeyChord(" ", HeldModifiers(ctrl = true)) to "ctrl+space",
+            Event.PressKeyChord("c", HeldModifiers(ctrl = true)) to
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "c"),
+            Event.PressKeyChord("b", HeldModifiers(alt = true, shift = true)) to
+                ClientKeyEvent(code = ClientKeyCode.Character, alt = true, shift = true, character = "b"),
+            Event.PressKeyChord(" ", HeldModifiers(ctrl = true)) to
+                ClientKeyEvent(code = ClientKeyCode.Space, ctrl = true),
         )
-        for ((event, chord) in chords) {
+        for ((event, key) in chords) {
             viewModel.onEvent(event)
 
             assertEquals(
-                SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.KeyChord(chord)),
+                SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.Key(key)),
                 nextRequest(),
             )
             assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
@@ -245,10 +248,249 @@ class WorkspaceTerminalViewModelTest {
         viewModel.onEvent(Event.PressKeyChord("a", HeldModifiers(ctrl = true)))
 
         assertEquals(
-            SshRequest.SendPaneInput(WORKBOX, viewModel.focusedPaneId(), ClientPaneInputEvent.KeyChord("ctrl+alt+a")),
+            SshRequest.SendPaneInput(
+                WORKBOX,
+                viewModel.focusedPaneId(),
+                ClientPaneInputEvent.Key(
+                    ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, alt = true, character = "a"),
+                ),
+            ),
             nextRequest(),
         )
         assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
+    }
+
+    @Test
+    fun eachDefaultKeyBarButtonSendsPaneInputWithoutModifiers() = testScope.runTest {
+        val viewModel = viewModel()
+        val paneId = viewModel.focusedPaneId()
+        val buttons = listOf<Pair<Event, ClientPaneInputEvent>>(
+            Event.PressQuickKey("Esc") to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Escape)),
+            Event.PressQuickKey("Tab") to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Tab)),
+            Event.PressQuickKey("^C") to ClientPaneInputEvent.Key(
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "c"),
+            ),
+            Event.PressQuickKey("^B") to ClientPaneInputEvent.Key(
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "b"),
+            ),
+            Event.PressQuickKey("/") to ClientPaneInputEvent.TextCommit("/"),
+            Event.PressQuickKey("|") to ClientPaneInputEvent.TextCommit("|"),
+            Event.PressArrowKey(ClientKeyCode.Left) to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Left)),
+            Event.PressArrowKey(ClientKeyCode.Down) to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Down)),
+            Event.PressArrowKey(ClientKeyCode.Up) to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Up)),
+            Event.PressArrowKey(ClientKeyCode.Right) to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Right)),
+            Event.PressEnterKey to ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Enter)),
+        )
+        for ((event, expected) in buttons) {
+            viewModel.onEvent(event)
+
+            assertEquals(SshRequest.SendPaneInput(WORKBOX, paneId, expected), nextRequest(), event.toString())
+        }
+    }
+
+    @Test
+    fun eachDefaultKeyBarButtonWithModifiersSendsAKeyEventAndConsumesOneShot() = testScope.runTest {
+        val viewModel = viewModel()
+        val paneId = viewModel.focusedPaneId()
+        val cases = listOf(
+            Triple(
+                listOf(TerminalModifierKey.Ctrl),
+                Event.PressQuickKey("Esc"),
+                ClientKeyEvent(code = ClientKeyCode.Escape, ctrl = true),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Shift),
+                Event.PressQuickKey("Tab"),
+                ClientKeyEvent(code = ClientKeyCode.Tab, shift = true),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Alt),
+                Event.PressQuickKey("^C"),
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, alt = true, character = "c"),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Shift),
+                Event.PressQuickKey("^B"),
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, shift = true, character = "b"),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Ctrl),
+                Event.PressQuickKey("/"),
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "/"),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Alt),
+                Event.PressQuickKey("|"),
+                ClientKeyEvent(code = ClientKeyCode.Character, alt = true, character = "|"),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Ctrl, TerminalModifierKey.Alt),
+                Event.PressArrowKey(ClientKeyCode.Right),
+                ClientKeyEvent(code = ClientKeyCode.Right, ctrl = true, alt = true),
+            ),
+            Triple(
+                listOf(TerminalModifierKey.Shift),
+                Event.PressEnterKey,
+                ClientKeyEvent(code = ClientKeyCode.Enter, shift = true),
+            ),
+        )
+        for ((modifiers, event, expectedKey) in cases) {
+            modifiers.forEach { viewModel.onEvent(Event.SingleTapModifier(it)) }
+
+            viewModel.onEvent(event)
+
+            assertEquals(
+                SshRequest.SendPaneInput(WORKBOX, paneId, ClientPaneInputEvent.Key(expectedKey)),
+                nextRequest(),
+                "$modifiers + $event",
+            )
+            assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
+        }
+    }
+
+    @Test
+    fun customQuickKeysMapNamedKeysCaretChordsAndModifiedSymbolsToKeyEvents() = testScope.runTest {
+        val viewModel = viewModel()
+        val paneId = viewModel.focusedPaneId()
+        val namedButtons = listOf(
+            "Space" to ClientKeyCode.Space,
+            "Home" to ClientKeyCode.Home,
+            "End" to ClientKeyCode.End,
+            "PgUp" to ClientKeyCode.PageUp,
+            "PgDn" to ClientKeyCode.PageDown,
+            "Del" to ClientKeyCode.Delete,
+            "Ins" to ClientKeyCode.Insert,
+            "Enter" to ClientKeyCode.Enter,
+            "Backspace" to ClientKeyCode.Backspace,
+            "F1" to ClientKeyCode.F1,
+            "F2" to ClientKeyCode.F2,
+            "F3" to ClientKeyCode.F3,
+            "F4" to ClientKeyCode.F4,
+            "F5" to ClientKeyCode.F5,
+            "F6" to ClientKeyCode.F6,
+            "F7" to ClientKeyCode.F7,
+            "F8" to ClientKeyCode.F8,
+            "F9" to ClientKeyCode.F9,
+            "F10" to ClientKeyCode.F10,
+            "F11" to ClientKeyCode.F11,
+            "F12" to ClientKeyCode.F12,
+        )
+        for ((label, code) in namedButtons) {
+            viewModel.onEvent(Event.PressQuickKey(label))
+            assertEquals(
+                SshRequest.SendPaneInput(WORKBOX, paneId, ClientPaneInputEvent.Key(ClientKeyEvent(code = code))),
+                nextRequest(),
+                label,
+            )
+
+            viewModel.onEvent(Event.SingleTapModifier(TerminalModifierKey.Alt))
+            viewModel.onEvent(Event.PressQuickKey(label))
+            assertEquals(
+                SshRequest.SendPaneInput(
+                    WORKBOX,
+                    paneId,
+                    ClientPaneInputEvent.Key(ClientKeyEvent(code = code, alt = true)),
+                ),
+                nextRequest(),
+                "Alt+$label",
+            )
+        }
+
+        viewModel.onEvent(Event.PressQuickKey("^D"))
+        assertEquals(
+            SshRequest.SendPaneInput(
+                WORKBOX,
+                paneId,
+                ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "d")),
+            ),
+            nextRequest(),
+        )
+
+        viewModel.onEvent(Event.PressQuickKey("^ "))
+        assertEquals(
+            SshRequest.SendPaneInput(
+                WORKBOX,
+                paneId,
+                ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Space, ctrl = true)),
+            ),
+            nextRequest(),
+        )
+
+        viewModel.onEvent(Event.PressQuickKey("^"))
+        assertEquals(
+            SshRequest.SendPaneInput(WORKBOX, paneId, ClientPaneInputEvent.TextCommit("^")),
+            nextRequest(),
+        )
+
+        viewModel.onEvent(Event.DoubleTapModifier(TerminalModifierKey.Ctrl))
+        viewModel.onEvent(Event.PressQuickKey("^"))
+        assertEquals(
+            SshRequest.SendPaneInput(
+                WORKBOX,
+                paneId,
+                ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "^")),
+            ),
+            nextRequest(),
+        )
+        assertTrue(viewModel.state.value.modifierKeyState.ctrl.isActive)
+    }
+
+    @Test
+    fun typedTextWithActiveModifiersSendsAKeyEvent() = testScope.runTest {
+        val viewModel = viewModel()
+        val paneId = viewModel.focusedPaneId()
+        val cases = listOf(
+            Triple(
+                TerminalModifierKey.Ctrl,
+                "a",
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "a"),
+            ),
+            Triple(
+                TerminalModifierKey.Ctrl,
+                "A",
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "a"),
+            ),
+            Triple(
+                TerminalModifierKey.Ctrl,
+                " ",
+                ClientKeyEvent(code = ClientKeyCode.Space, ctrl = true),
+            ),
+            Triple(
+                TerminalModifierKey.Shift,
+                "\t",
+                ClientKeyEvent(code = ClientKeyCode.Tab, shift = true),
+            ),
+            Triple(
+                TerminalModifierKey.Ctrl,
+                "+",
+                ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "+"),
+            ),
+            Triple(
+                TerminalModifierKey.Shift,
+                "\n",
+                ClientKeyEvent(code = ClientKeyCode.Enter, shift = true),
+            ),
+        )
+        for ((modifier, text, expectedKey) in cases) {
+            viewModel.onEvent(Event.SingleTapModifier(modifier))
+
+            viewModel.onEvent(Event.TypeText(text))
+
+            assertEquals(
+                SshRequest.SendPaneInput(WORKBOX, paneId, ClientPaneInputEvent.Key(expectedKey)),
+                nextRequest(),
+                "$modifier + $text",
+            )
+            assertFalse(viewModel.state.value.modifierKeyState.hasActiveModifiers)
+        }
+
+        // Plain text and multi-character text commits stay TextCommit.
+        viewModel.onEvent(Event.TypeText("a"))
+        assertEquals(SshRequest.SendPaneInput(WORKBOX, paneId, ClientPaneInputEvent.TextCommit("a")), nextRequest())
+
+        viewModel.onEvent(Event.SingleTapModifier(TerminalModifierKey.Ctrl))
+        viewModel.onEvent(Event.TypeText("ls"))
+        assertEquals(SshRequest.SendPaneInput(WORKBOX, paneId, ClientPaneInputEvent.TextCommit("ls")), nextRequest())
     }
 
     @Test

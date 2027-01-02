@@ -64,6 +64,23 @@ class TerminalHardwareKeysTest {
     fun onlyTheSpecialKeysHaveATerminalKey() {
         assertEquals(ClientKeyCode.Enter, terminalSpecialKey(Key.NumPadEnter))
         assertEquals(ClientKeyCode.Home, terminalSpecialKey(Key.MoveHome))
+        val functionKeys = listOf(
+            Key.F1 to ClientKeyCode.F1,
+            Key.F2 to ClientKeyCode.F2,
+            Key.F3 to ClientKeyCode.F3,
+            Key.F4 to ClientKeyCode.F4,
+            Key.F5 to ClientKeyCode.F5,
+            Key.F6 to ClientKeyCode.F6,
+            Key.F7 to ClientKeyCode.F7,
+            Key.F8 to ClientKeyCode.F8,
+            Key.F9 to ClientKeyCode.F9,
+            Key.F10 to ClientKeyCode.F10,
+            Key.F11 to ClientKeyCode.F11,
+            Key.F12 to ClientKeyCode.F12,
+        )
+        for ((key, code) in functionKeys) {
+            assertEquals(code, terminalSpecialKey(key))
+        }
         assertNull(terminalSpecialKey(Key.A))
         assertNull(terminalSpecialKey(Key.Back))
     }

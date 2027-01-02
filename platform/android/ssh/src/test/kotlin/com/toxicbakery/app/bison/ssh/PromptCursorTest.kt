@@ -151,6 +151,14 @@ class PromptCursorTest {
     }
 
     @Test
+    fun ctrlHAndCtrlUAsKeyEventsUpdateTheEraseSize() = runTest {
+        val ctrlH = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "h"))
+        val ctrlU = ClientPaneInputEvent.Key(ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, character = "u"))
+        assertEquals(4 to 0, cursorAfterInput("$ ab ", text("abc"), ctrlH))
+        assertEquals(1 to 0, cursorAfterInput("$    ", text("abc"), ctrlU))
+    }
+
+    @Test
     fun theOptimisticEchoAfterThePromptGoesAfterTheSpace() = runTest {
         cursorAfterPoll("$ ")
 

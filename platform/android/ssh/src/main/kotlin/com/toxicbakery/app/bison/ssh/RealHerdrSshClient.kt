@@ -2351,18 +2351,31 @@ internal class RealHerdrSshClient(
 
         is ClientPaneInputEvent.Key -> {
             val ev = event.event
-            if (ev.ctrl || ev.alt) {
+            if (ev.ctrl || ev.alt || ev.superKey) {
                 null
             } else {
                 when (ev.code) {
                     ClientKeyCode.Backspace -> OptimisticEdit.Backspace(seq = seq, paneId = paneId)
                     ClientKeyCode.Enter -> OptimisticEdit.Newline(seq = seq, paneId = paneId)
-                    ClientKeyCode.CharC -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = if (ev.shift) "C" else "c")
-                    ClientKeyCode.CharB -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = if (ev.shift) "B" else "b")
-                    ClientKeyCode.CharD -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = if (ev.shift) "D" else "d")
-                    ClientKeyCode.CharZ -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = if (ev.shift) "Z" else "z")
-                    ClientKeyCode.CharY -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = if (ev.shift) "Y" else "y")
-                    ClientKeyCode.CharN -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = if (ev.shift) "N" else "n")
+                    ClientKeyCode.Space -> OptimisticEdit.InsertText(seq = seq, paneId = paneId, text = " ")
+                    ClientKeyCode.Character,
+                    ClientKeyCode.CharC,
+                    ClientKeyCode.CharB,
+                    ClientKeyCode.CharD,
+                    ClientKeyCode.CharZ,
+                    ClientKeyCode.CharY,
+                    ClientKeyCode.CharN -> {
+                        val ch = ev.resolvedCharacter
+                        if (ch.isNullOrEmpty()) {
+                            null
+                        } else {
+                            OptimisticEdit.InsertText(
+                                seq = seq,
+                                paneId = paneId,
+                                text = if (ev.shift) ch.uppercase() else ch,
+                            )
+                        }
+                    }
                     else -> null
                 }
             }
@@ -2411,9 +2424,15 @@ internal class RealHerdrSshClient(
         when (event) {
             is ClientPaneInputEvent.Key -> listOf(
                 when {
-                    event.event.code != ClientKeyCode.Backspace -> PaneInput.Other
-                    event.event.ctrl || event.event.alt -> PaneInput.EraseMore
-                    else -> PaneInput.EraseChar
+                    event.event.code == ClientKeyCode.Backspace ->
+                        if (event.event.ctrl || event.event.alt) PaneInput.EraseMore else PaneInput.EraseChar
+                    event.event.ctrl && !event.event.alt && !event.event.shift && !event.event.superKey ->
+                        when (event.event.resolvedCharacter?.lowercase()) {
+                            "h" -> PaneInput.EraseChar
+                            "u", "w" -> PaneInput.EraseMore
+                            else -> PaneInput.Other
+                        }
+                    else -> PaneInput.Other
                 },
             )
             is ClientPaneInputEvent.KeyChord -> listOf(keyNameInput(event.chord))

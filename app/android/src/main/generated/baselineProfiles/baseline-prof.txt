@@ -283,7 +283,6 @@ HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->g
 HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->getRecentNotifications()Lkotlinx/coroutines/flow/StateFlow;
 HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->rejectAgent(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->requestAgentSnippet(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/toxicbakery/app/bison/protocol/AgentStatus;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->sendKeyChord(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->sendKeyEvent(Ljava/lang/String;Ljava/lang/String;Lcom/toxicbakery/app/bison/protocol/ClientKeyEvent;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->sendLiteralText(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/delegate/AgentActionDelegateImpl;->submitPrompt(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
@@ -1837,7 +1836,6 @@ HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel
 HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->requestAgentSnippet(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/toxicbakery/app/bison/protocol/AgentStatus;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->resizeShell-5UJArpk(Ljava/lang/String;SSIILkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->scrollPane(Ljava/lang/String;Ljava/lang/String;ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
-HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->sendKeyChord(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->sendKeyEvent(Ljava/lang/String;Ljava/lang/String;Lcom/toxicbakery/app/bison/protocol/ClientKeyEvent;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->sendLiteralText(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/common/screen/workspace/WorkspaceTerminalViewModel;->setSplitRatio(Ljava/lang/String;Ljava/util/List;FLjava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;

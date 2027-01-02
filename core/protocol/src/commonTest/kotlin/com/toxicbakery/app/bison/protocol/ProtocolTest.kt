@@ -335,4 +335,65 @@ class ProtocolTest {
         assertTrue(MoshBootstrapConfig.isClientShellSupportedMethod("client_shell.surface.set"))
         assertFalse(MoshBootstrapConfig.isClientShellSupportedMethod("agent.prompt"))
     }
+
+    @Test
+    fun clientKeyEventEncodesAndDecodesNewCodesAndLegacyJson() {
+        val functionKeys = listOf(
+            ClientKeyCode.F1,
+            ClientKeyCode.F2,
+            ClientKeyCode.F3,
+            ClientKeyCode.F4,
+            ClientKeyCode.F5,
+            ClientKeyCode.F6,
+            ClientKeyCode.F7,
+            ClientKeyCode.F8,
+            ClientKeyCode.F9,
+            ClientKeyCode.F10,
+            ClientKeyCode.F11,
+            ClientKeyCode.F12,
+        )
+        for (code in functionKeys + ClientKeyCode.Space) {
+            val event = ClientPaneInputEvent.Key(
+                ClientKeyEvent(code = code, ctrl = true, alt = true, shift = true, superKey = true),
+            )
+            val encoded = json.encodeToString(ClientPaneInputEvent.serializer(), event)
+            assertEquals(event, json.decodeFromString(ClientPaneInputEvent.serializer(), encoded))
+            assertNull(event.event.resolvedCharacter)
+        }
+
+        val charEvent = ClientPaneInputEvent.Key(
+            ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, shift = true, character = "a"),
+        )
+        val charJson = json.encodeToString(ClientPaneInputEvent.serializer(), charEvent)
+        assertTrue(charJson.contains(""""code":"char""""))
+        assertTrue(charJson.contains(""""character":"a""""))
+        val decodedChar = json.decodeFromString(ClientPaneInputEvent.serializer(), charJson)
+        assertEquals(charEvent, decodedChar)
+        assertEquals("a", charEvent.event.resolvedCharacter)
+        assertNull(ClientKeyEvent(code = ClientKeyCode.Character, character = "").resolvedCharacter)
+        assertNull(ClientKeyEvent(code = ClientKeyCode.Character).resolvedCharacter)
+
+        // Old JSON without the character field and with legacy character codes still decodes.
+        val legacyCodes = mapOf(
+            "char_c" to (ClientKeyCode.CharC to "c"),
+            "char_b" to (ClientKeyCode.CharB to "b"),
+            "char_d" to (ClientKeyCode.CharD to "d"),
+            "char_z" to (ClientKeyCode.CharZ to "z"),
+            "char_y" to (ClientKeyCode.CharY to "y"),
+            "char_n" to (ClientKeyCode.CharN to "n"),
+        )
+        for ((serialName, expected) in legacyCodes) {
+            val oldJson = """{"type":"key","event":{"code":"$serialName","ctrl":true}}"""
+            val decoded = json.decodeFromString(ClientPaneInputEvent.serializer(), oldJson)
+            val expectedEvent = ClientKeyEvent(code = expected.first, ctrl = true)
+            assertEquals(ClientPaneInputEvent.Key(expectedEvent), decoded)
+            assertEquals(expected.second, expectedEvent.resolvedCharacter)
+        }
+
+        val legacyChord = json.decodeFromString(
+            ClientPaneInputEvent.serializer(),
+            """{"type":"key_chord","chord":"ctrl+a"}""",
+        )
+        assertEquals(ClientPaneInputEvent.KeyChord("ctrl+a"), legacyChord)
+    }
 }
