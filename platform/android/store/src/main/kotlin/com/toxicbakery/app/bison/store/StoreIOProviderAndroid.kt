@@ -24,12 +24,26 @@ class StoreIOProviderAndroid(
      */
     constructor(context: Context) : this(directory = { context.filesDir })
 
-    private val storageDir: File by lazy {
-        directory().apply { mkdirs() }
+    private val storageDir: File by lazy { directory() }
+
+    @Volatile
+    private var dirPrepared: Boolean = false
+
+    private fun ensureStorageDir(): File {
+        val dir = storageDir
+        if (!dirPrepared) {
+            if (dir.isDirectory || dir.mkdirs()) {
+                dirPrepared = true
+            }
+        }
+        return dir
     }
 
     private fun resolveFile(fileName: String): File =
         File(storageDir, fileName)
+
+    private fun resolveForWrite(fileName: String): File =
+        File(ensureStorageDir(), fileName)
 
     override fun exists(fileName: String): Boolean =
         resolveFile(fileName).isFile
@@ -41,11 +55,10 @@ class StoreIOProviderAndroid(
     }
 
     override fun writeAtomic(fileName: String, content: String) {
-        val tempFile = resolveFile("$fileName.tmp")
-        val targetFile = resolveFile(fileName)
+        val tempFile = resolveForWrite("$fileName.tmp")
+        val targetFile = resolveForWrite(fileName)
         FileOutputStream(tempFile).use { stream ->
             stream.write(content.toByteArray(Charsets.UTF_8))
-            stream.flush()
             val _ = runCatching { stream.fd.sync() }
         }
         moveFile(tempFile, targetFile)
@@ -68,8 +81,10 @@ class StoreIOProviderAndroid(
     }
 
     override fun deleteCorruptCopies(fileName: String) {
+        val dir = storageDir
+        if (!dir.isDirectory) return
         val prefix = "$fileName${StoreIOProvider.CORRUPT_COPY_INFIX}"
-        storageDir.listFiles { file -> file.name.startsWith(prefix) }?.forEach { file ->
+        dir.listFiles { file -> file.name.startsWith(prefix) }?.forEach { file ->
             try {
                 Files.deleteIfExists(file.toPath())
             } catch (error: Exception) {
@@ -79,7 +94,7 @@ class StoreIOProviderAndroid(
     }
 
     override fun move(from: String, to: String) {
-        moveFile(resolveFile(from), resolveFile(to))
+        moveFile(resolveFile(from), resolveForWrite(to))
     }
 
     override fun pathFor(storeName: String): String =

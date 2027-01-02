@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,7 @@ import org.jetbrains.compose.resources.stringResource
 /**
  * Target destination for prompts composed in the expandable Native Prompt Composer card.
  */
+@Immutable
 sealed interface PromptTarget {
     data object FocusedPane : PromptTarget
     data class SpecificAgent(val paneId: String, val agentName: String?) : PromptTarget
@@ -84,6 +86,15 @@ private val TargetChipMaxWidth = 160.dp
 
 /** A smaller content padding for the buttons of the card on a compact width, so that three buttons go in one row. */
 private val CompactButtonPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+
+private val CardShape = RoundedCornerShape(18.dp)
+private val InlineShape = RoundedCornerShape(0.dp)
+private val TargetChipShape = RoundedCornerShape(10.dp)
+private val DenseFieldShape = RoundedCornerShape(10.dp)
+private val CardFieldShape = RoundedCornerShape(4.dp)
+private val InlineButtonShape = RoundedCornerShape(10.dp)
+private val InlineLineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 1)
+private val CardLineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 2, maxHeightInLines = 6)
 
 /**
  * The open Native Prompt Composer: a native Compose text field (Android voice dictation and swipe typing), a target
@@ -122,7 +133,7 @@ fun PromptComposer(
 ) {
     val palette = LocalBisonPalette.current
     val isInline = layout == TerminalComposerLayout.InlineRow
-    val shape = RoundedCornerShape(if (isInline) 0.dp else 18.dp)
+    val shape = if (isInline) InlineShape else CardShape
     val widthModifier = if (isInline || isCompactWidth) {
         Modifier.fillMaxWidth()
     } else {
@@ -333,12 +344,12 @@ private fun TargetChip(
     val palette = LocalBisonPalette.current
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(TargetChipShape)
             .background(if (selected) palette.accent.copy(alpha = 0.22f) else palette.terminalBg)
             .border(
                 width = 1.dp,
                 color = if (selected) palette.accent else palette.text.copy(alpha = 0.2f),
-                shape = RoundedCornerShape(10.dp),
+                shape = TargetChipShape,
             )
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -399,9 +410,10 @@ private fun ComposerTextField(
     }
 
     var isFocused by remember { mutableStateOf(false) }
-    val textStyle = (if (isDense) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge)
-        .copy(color = palette.text)
-    val fieldShape = RoundedCornerShape(if (isDense) 10.dp else 4.dp)
+    val baseTextStyle = if (isDense) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
+    val textStyle = remember(baseTextStyle, palette.text) { baseTextStyle.copy(color = palette.text) }
+    val cursorBrush = remember(palette.accent) { SolidColor(palette.accent) }
+    val fieldShape = if (isDense) DenseFieldShape else CardFieldShape
 
     BasicTextField(
         state = fieldState,
@@ -411,12 +423,8 @@ private fun ComposerTextField(
             .testTag("promptComposerTextField"),
         textStyle = textStyle,
         // The dense field also permits more than one line of text, so a text from the card stays complete.
-        lineLimits = if (isDense) {
-            TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 1)
-        } else {
-            TextFieldLineLimits.MultiLine(minHeightInLines = 2, maxHeightInLines = 6)
-        },
-        cursorBrush = SolidColor(palette.accent),
+        lineLimits = if (isDense) InlineLineLimits else CardLineLimits,
+        cursorBrush = cursorBrush,
         decorator = { innerTextField ->
             Box(
                 modifier = Modifier
@@ -457,7 +465,7 @@ private fun InlineButton(
 ) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(InlineButtonShape)
             .background(background)
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 8.dp),

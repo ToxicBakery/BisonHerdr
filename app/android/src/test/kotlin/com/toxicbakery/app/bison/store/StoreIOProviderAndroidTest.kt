@@ -5,6 +5,8 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Tests [StoreIOProviderAndroid] on the JVM with a temporary directory in place of an app directory. */
@@ -15,6 +17,18 @@ class StoreIOProviderAndroidTest {
     @AfterTest
     fun tearDown() {
         root.deleteRecursively()
+    }
+
+    @Test
+    fun readOnlyCallsDoNotCreateAMissingDirectory() {
+        val secretsDirectory = File(root, "secrets")
+        val provider = StoreIOProviderAndroid(directory = { secretsDirectory })
+
+        assertFalse(provider.exists("password-a"))
+        assertNull(provider.readText("password-a"))
+        provider.deleteCorruptCopies("password-a")
+
+        assertFalse(secretsDirectory.exists())
     }
 
     @Test

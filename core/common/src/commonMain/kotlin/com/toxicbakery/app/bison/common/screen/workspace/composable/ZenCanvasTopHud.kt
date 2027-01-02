@@ -79,6 +79,9 @@ private val HudPillCorner = 10.dp
 /** The corner radius of a pill in the strip of the HUD. */
 private val HudStripPillCorner = 8.dp
 
+private val HudPillShape = RoundedCornerShape(HudPillCorner)
+private val HudStripPillShape = RoundedCornerShape(HudStripPillCorner)
+
 /** The minimum size of a button of the compact HUD. A button with no text needs a larger touch area. */
 private val CompactHudButtonMinWidth = 36.dp
 private val CompactHudButtonMinHeight = 32.dp
@@ -230,16 +233,21 @@ private fun HudPillSurface(
     corner: Dp = HudPillCorner,
     content: @Composable () -> Unit,
 ) {
+    val shape = when (corner) {
+        HudPillCorner -> HudPillShape
+        HudStripPillCorner -> HudStripPillShape
+        else -> RoundedCornerShape(corner)
+    }
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(corner))
+            .clip(shape)
             .combinedClickable(
                 onLongClickLabel = onLongClickLabel,
                 onLongClick = onLongClick,
                 onClick = onClick,
             )
             .testTag(tag),
-        shape = RoundedCornerShape(corner),
+        shape = shape,
         color = color,
         content = content,
     )
@@ -348,7 +356,7 @@ private fun HostPill(
     HudPillSurface(tag = "hudHostSwitcherPill", onClick = onClick, modifier = modifier) {
         Row(
             modifier = Modifier
-                .border(1.dp, palette.text.copy(alpha = 0.16f), RoundedCornerShape(HudPillCorner))
+                .border(1.dp, palette.text.copy(alpha = 0.16f), HudPillShape)
                 .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -417,7 +425,7 @@ private fun HostWorkspaceSwitcherPill(
     ) {
         Row(
             modifier = Modifier
-                .border(1.dp, palette.text.copy(alpha = 0.16f), RoundedCornerShape(HudPillCorner))
+                .border(1.dp, palette.text.copy(alpha = 0.16f), HudPillShape)
                 .heightIn(min = CompactHudButtonMinHeight)
                 .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -492,7 +500,7 @@ private fun WorkspacePills(
                                 } else {
                                     wsStatusColor ?: palette.text.copy(alpha = 0.16f)
                                 },
-                                shape = RoundedCornerShape(HudPillCorner),
+                                shape = HudPillShape,
                             )
                             .padding(horizontal = 9.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -527,7 +535,7 @@ private fun WorkspacePills(
                 text = "+ Group",
                 color = palette.accent,
                 modifier = Modifier
-                    .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(HudPillCorner))
+                    .border(1.dp, palette.accent.copy(alpha = 0.35f), HudPillShape)
                     .padding(horizontal = 8.dp, vertical = 5.dp),
             )
         }
@@ -548,7 +556,7 @@ private fun HudActionButton(
     fontWeight: FontWeight? = null,
 ) {
     val palette = LocalBisonPalette.current
-    val border = Modifier.border(1.dp, palette.text.copy(alpha = 0.20f), RoundedCornerShape(HudPillCorner))
+    val border = Modifier.border(1.dp, palette.text.copy(alpha = 0.20f), HudPillShape)
     HudPillSurface(tag = tag, onClick = onClick) {
         if (isCompact) {
             Box(
@@ -597,7 +605,7 @@ private fun HudActions(
             val updateBorder = Modifier.border(
                 1.dp,
                 palette.accent.copy(alpha = 0.50f),
-                RoundedCornerShape(HudPillCorner),
+                HudPillShape,
             )
             HudPillSurface(
                 tag = UPDATE_AVAILABLE_TAG,
@@ -703,14 +711,19 @@ private fun AgentAttentionPill(
     onClick: () -> Unit,
 ) {
     val palette = LocalBisonPalette.current
-    val blockedCount = remember(federatedAgents) {
-        federatedAgents.count { it.agent.agentStatus == AgentStatus.Blocked }
-    }
-    val workingCount = remember(federatedAgents) {
-        federatedAgents.count { it.agent.agentStatus == AgentStatus.Working }
-    }
-    val doneCount = remember(federatedAgents) {
-        federatedAgents.count { it.agent.agentStatus == AgentStatus.Done }
+    val (blockedCount, workingCount, doneCount) = remember(federatedAgents) {
+        var blocked = 0
+        var working = 0
+        var done = 0
+        for (item in federatedAgents) {
+            when (item.agent.agentStatus) {
+                AgentStatus.Blocked -> blocked++
+                AgentStatus.Working -> working++
+                AgentStatus.Done -> done++
+                else -> Unit
+            }
+        }
+        Triple(blocked, working, done)
     }
     val agentBorderColor = when {
         blockedCount > 0 -> palette.red
@@ -723,7 +736,7 @@ private fun AgentAttentionPill(
     HudPillSurface(tag = "hudAgentAttentionPill", onClick = onClick) {
         Row(
             modifier = Modifier
-                .border(1.2.dp, agentBorderColor, RoundedCornerShape(HudPillCorner))
+                .border(1.2.dp, agentBorderColor, HudPillShape)
                 .then(
                     if (isCompact) {
                         Modifier.sizeIn(
@@ -818,7 +831,7 @@ private fun TabAndPaneStrip(
                     maxLines = 1,
                     softWrap = false,
                     modifier = Modifier
-                        .border(1.dp, palette.accent.copy(alpha = 0.30f), RoundedCornerShape(HudStripPillCorner))
+                        .border(1.dp, palette.accent.copy(alpha = 0.30f), HudStripPillShape)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                 )
             }
@@ -882,7 +895,7 @@ private fun TabPill(
                 .border(
                     width = 1.dp,
                     color = if (isFocused) palette.accent else palette.text.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(HudStripPillCorner),
+                    shape = HudStripPillShape,
                 )
                 .padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,

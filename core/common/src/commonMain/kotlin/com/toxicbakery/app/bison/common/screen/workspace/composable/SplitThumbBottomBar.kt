@@ -63,6 +63,10 @@ private val DenseBarVerticalPadding = 2.dp
 /** The maximum width of the prompt pill in the row that scrolls. */
 private val ScrollRowPillMaxWidth = 260.dp
 
+private val ClusterShape = RoundedCornerShape(18.dp)
+private val PillShape = RoundedCornerShape(22.dp)
+private val KeyButtonShape = RoundedCornerShape(10.dp)
+
 /**
  * Ergonomic Split-Thumb Bottom Controls & Native Prompt Composer Pill.
  *
@@ -106,7 +110,9 @@ fun SplitThumbBottomBar(
     modifier: Modifier = Modifier,
 ) {
     val isFocusedAgentBlocked = focusedPaneAgent?.agentStatus == AgentStatus.Blocked
-    val onPillClick = { onComposerExpandedChange(!composerExpanded) }
+    val onPillClick = remember(composerExpanded, onComposerExpandedChange) {
+        { onComposerExpandedChange(!composerExpanded) }
+    }
 
     Box(
         modifier = modifier
@@ -243,14 +249,14 @@ private fun LeftThumbCluster(
 ) {
     val palette = LocalBisonPalette.current
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = ClusterShape,
         color = palette.panelBg.copy(alpha = 0.90f),
         tonalElevation = 4.dp,
         modifier = modifier.testTag("leftThumbCluster"),
     ) {
         Row(
             modifier = Modifier
-                .border(1.dp, palette.text.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
+                .border(1.dp, palette.text.copy(alpha = 0.18f), ClusterShape)
                 .then(if (scrolls) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -304,10 +310,10 @@ private fun PromptComposerPill(
     val palette = LocalBisonPalette.current
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
+            .clip(PillShape)
             .clickable(onClick = onClick)
             .testTag("centerPromptComposerPill"),
-        shape = RoundedCornerShape(22.dp),
+        shape = PillShape,
         color = palette.panelBg.copy(alpha = 0.90f),
         tonalElevation = 4.dp,
     ) {
@@ -316,7 +322,7 @@ private fun PromptComposerPill(
                 .border(
                     width = if (isFocusedAgentBlocked) 1.5.dp else 1.dp,
                     color = if (isFocusedAgentBlocked) palette.red else palette.accent.copy(alpha = 0.45f),
-                    shape = RoundedCornerShape(22.dp),
+                    shape = PillShape,
                 )
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -360,9 +366,9 @@ private fun ApprovalButtons(
     val palette = LocalBisonPalette.current
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(KeyButtonShape)
             .background(palette.green)
-            .clickable { onApproveFocusedAgent() }
+            .clickable(onClick = onApproveFocusedAgent)
             .padding(horizontal = 8.dp, vertical = 4.dp)
             .testTag("pillQuickApproveButton"),
     ) {
@@ -377,9 +383,9 @@ private fun ApprovalButtons(
     }
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(KeyButtonShape)
             .background(palette.red.copy(alpha = 0.22f))
-            .clickable { onRejectFocusedAgent() }
+            .clickable(onClick = onRejectFocusedAgent)
             .padding(horizontal = 8.dp, vertical = 4.dp)
             .testTag("pillQuickRejectButton"),
     ) {
@@ -420,12 +426,12 @@ private fun ModifierThumbButton(
 
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(KeyButtonShape)
             .background(bgColor)
             .border(
                 width = 1.dp,
                 color = if (mode.isActive) palette.accent else palette.text.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(10.dp),
+                shape = KeyButtonShape,
             )
             .pointerInput(label) {
                 detectTapGestures(
@@ -456,9 +462,9 @@ private fun QuickKeyButton(
     val palette = LocalBisonPalette.current
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(KeyButtonShape)
             .background(palette.terminalBg.copy(alpha = 0.85f))
-            .border(1.dp, palette.text.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+            .border(1.dp, palette.text.copy(alpha = 0.16f), KeyButtonShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 7.dp)
             .testTag("thumbKey_$label"),
@@ -483,8 +489,13 @@ private fun RightArrowThumbCluster(
     var dragAccumX by remember { mutableFloatStateOf(0f) }
     var dragAccumY by remember { mutableFloatStateOf(0f) }
 
+    val onLeftClick = remember(onArrowKeyPress) { { onArrowKeyPress(ClientKeyCode.Left) } }
+    val onDownClick = remember(onArrowKeyPress) { { onArrowKeyPress(ClientKeyCode.Down) } }
+    val onUpClick = remember(onArrowKeyPress) { { onArrowKeyPress(ClientKeyCode.Up) } }
+    val onRightClick = remember(onArrowKeyPress) { { onArrowKeyPress(ClientKeyCode.Right) } }
+
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = ClusterShape,
         color = palette.panelBg.copy(alpha = 0.90f),
         tonalElevation = 4.dp,
         modifier = Modifier
@@ -524,18 +535,18 @@ private fun RightArrowThumbCluster(
     ) {
         Row(
             modifier = Modifier
-                .border(1.dp, palette.text.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
+                .border(1.dp, palette.text.copy(alpha = 0.18f), ClusterShape)
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            QuickKeyButton(label = "←", onClick = { onArrowKeyPress(ClientKeyCode.Left) })
-            QuickKeyButton(label = "↓", onClick = { onArrowKeyPress(ClientKeyCode.Down) })
-            QuickKeyButton(label = "↑", onClick = { onArrowKeyPress(ClientKeyCode.Up) })
-            QuickKeyButton(label = "→", onClick = { onArrowKeyPress(ClientKeyCode.Right) })
+            QuickKeyButton(label = "←", onClick = onLeftClick)
+            QuickKeyButton(label = "↓", onClick = onDownClick)
+            QuickKeyButton(label = "↑", onClick = onUpClick)
+            QuickKeyButton(label = "→", onClick = onRightClick)
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(KeyButtonShape)
                     .background(palette.accent)
                     .clickable(onClick = onEnterPress)
                     .padding(horizontal = 11.dp, vertical = 7.dp)

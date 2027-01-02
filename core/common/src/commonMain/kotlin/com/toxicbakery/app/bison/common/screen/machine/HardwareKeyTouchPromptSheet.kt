@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -34,6 +35,8 @@ import com.toxicbakery.app.bison.ssh.HardwareKeySigner
 import com.toxicbakery.app.bison.ssh.SshRequest
 import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.store.MachineStore
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
 import org.kodein.di.compose.rememberInstance
 
@@ -50,14 +53,30 @@ import org.kodein.di.compose.rememberInstance
 @Composable
 internal fun HardwareKeyTouchPromptHost() {
     val sshStateManager: SshStateManager by rememberInstance()
-    val machineStore: MachineStore by rememberInstance()
     val prompt by sshStateManager.hardwareKeyTouchPrompt.collectAsState()
-    val machines by machineStore.knownMachines.collectAsState()
     val touchPrompt = prompt ?: return
+    HardwareKeyTouchPromptContent(
+        touchPrompt = touchPrompt,
+        onCancel = { sshStateManager.dismissHardwareKeyTouchPrompt(touchPrompt) },
+    )
+}
+
+/** Collects the machine name only while a hardware key touch prompt is visible. */
+@Composable
+private fun HardwareKeyTouchPromptContent(
+    touchPrompt: SshRequest.PromptHardwareKeyTouch,
+    onCancel: () -> Unit,
+) {
+    val machineStore: MachineStore by rememberInstance()
+    val machineName by remember(machineStore, touchPrompt.machineId) {
+        machineStore.knownMachines
+            .map { list -> list.firstOrNull { it.id == touchPrompt.machineId }?.name }
+            .distinctUntilChanged()
+    }.collectAsState(initial = machineStore.getMachine(touchPrompt.machineId)?.name)
     HardwareSecurityKeyPromptSheet(
         prompt = touchPrompt,
-        machineName = machines.firstOrNull { it.id == touchPrompt.machineId }?.name,
-        onCancel = { sshStateManager.dismissHardwareKeyTouchPrompt(touchPrompt) },
+        machineName = machineName,
+        onCancel = onCancel,
     )
 }
 

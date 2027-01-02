@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.common.screen.machine
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.KnownHost
@@ -26,6 +27,7 @@ class KnownHostsViewModel(
     ),
 ) {
 
+    @Immutable
     data class State(
         /** The saved host keys of the machine. */
         val entries: List<KnownHost> = emptyList(),

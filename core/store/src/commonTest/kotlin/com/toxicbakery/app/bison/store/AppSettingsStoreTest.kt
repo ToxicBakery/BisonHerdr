@@ -99,4 +99,35 @@ class AppSettingsStoreTest {
         assertEquals("catppuccin", decoded.themeId)
         assertEquals(13f, decoded.defaultFontSizeSp)
     }
+
+    @Test
+    fun noOpUpdatesSkipDiskWrites() = runTest {
+        var writeCount = 0
+        val backing = InMemoryStoreIOProvider()
+        val countingIo = object : StoreIOProvider by backing {
+            override fun writeAtomic(fileName: String, content: String) {
+                writeCount++
+                backing.writeAtomic(fileName, content)
+            }
+        }
+        val store = AppSettingsStore(
+            storeIOProvider = countingIo,
+            json = appJson,
+            scope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler)),
+        )
+        store.awaitLoaded()
+
+        // Default values are already active, so these calls make no change.
+        store.setTheme(AppSettingsStore.DEFAULT_THEME_ID)
+        store.setDefaultFontSize(13f)
+        store.acknowledgeReleaseUpdate()
+        assertEquals(0, writeCount)
+
+        store.setTheme("tokyo-night")
+        assertEquals(1, writeCount)
+
+        // A repeat call with the same theme performs no write.
+        store.setTheme("tokyo-night")
+        assertEquals(1, writeCount)
+    }
 }

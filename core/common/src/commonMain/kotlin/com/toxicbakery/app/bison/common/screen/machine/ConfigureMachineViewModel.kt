@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.common.screen.machine
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
 import com.toxicbakery.app.bison.common.screen.delegate.MachineViewModelDelegate
 import com.toxicbakery.app.bison.model.FeatureFlags
@@ -72,6 +73,7 @@ class ConfigureMachineViewModel(
         HardwareSecurityKey,
     }
 
+    @Immutable
     data class State(
         val id: String,
         val isEditingExisting: Boolean,

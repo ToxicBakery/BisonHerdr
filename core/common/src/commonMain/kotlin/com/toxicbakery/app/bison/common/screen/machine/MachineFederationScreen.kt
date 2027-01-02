@@ -103,10 +103,15 @@ import com.toxicbakery.app.bison.store.AppSettingsStore
 import com.toxicbakery.app.bison.store.MachineStore
 import com.toxicbakery.app.bison.version.AppVersion
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import org.kodein.di.compose.localDI
-import org.kodein.di.instance
+import org.kodein.di.compose.rememberInstance
+import org.kodein.di.direct
 import org.kodein.di.instanceOrNull
 
 /** Test tag of the top-bar chip indicating that a new release version is available. */
@@ -167,26 +172,25 @@ fun MachineFederationScreen(
     onSetUpKey: (String) -> Unit,
 ) {
     val di = localDI()
-    val machineStore: MachineStore by di.instance()
-    val sshStateManager: SshStateManager by di.instance()
-    val endpointSnapshotBus: EndpointSnapshotBus by di.instance()
-    val appSettingsStore: AppSettingsStore by di.instance()
-    val credentialChecker: CredentialChecker? by di.instanceOrNull()
+    val machineStore: MachineStore by rememberInstance()
+    val sshStateManager: SshStateManager by rememberInstance()
+    val endpointSnapshotBus: EndpointSnapshotBus by rememberInstance()
+    val appSettingsStore: AppSettingsStore by rememberInstance()
     // The app binds the flags of the build. When the app binds no flags, each feature flag is off.
-    val boundFeatureFlags: FeatureFlags? by di.instanceOrNull()
-    val featureFlags = boundFeatureFlags ?: FeatureFlags()
+    val featureFlags = remember(di) { di.direct.instanceOrNull<FeatureFlags>() ?: FeatureFlags() }
 
     val machines by machineStore.knownMachines.collectAsState()
     val restoredFromBackup by machineStore.restoredFromBackup.collectAsState()
-    // The screen calculates the states again when the machines change and when the user comes back to the screen.
-    val credentialStates by produceState(emptyMap<String, CredentialState>(), machines, credentialChecker) {
-        value = credentialStatesOf(machines, credentialChecker)
+    // Resolve CredentialChecker off the main thread and only when machines exist.
+    // On cold start, frame 1 has an empty list, so this avoids eager Keystore creation.
+    val credentialStates by produceState(emptyMap<String, CredentialState>(), machines, di) {
+        if (machines.isEmpty()) {
+            value = emptyMap()
+        } else {
+            val checker = withContext(Dispatchers.Default) { di.direct.instanceOrNull<CredentialChecker>() }
+            value = credentialStatesOf(machines, checker)
+        }
     }
-    val connectedMachines by sshStateManager.connectedMachines.collectAsState()
-    val needsUser by sshStateManager.needsUser.collectAsState()
-    val backbones by sshStateManager.activeTransportBackbone.collectAsState()
-    val snapshots by endpointSnapshotBus.snapshots.collectAsState()
-    val appSettings by appSettingsStore.settings.collectAsState()
     val palette = LocalBisonPalette.current
     val scope = rememberCoroutineScope()
 
@@ -197,73 +201,17 @@ fun MachineFederationScreen(
         contentColor = palette.fgPrimary,
         contentWindowInsets = ScreenInsets.content,
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(palette.accentPrimary),
-                        )
-                        Column {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "BisonHerdr Fleet",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                // Shared entry-point version surface (mirrors SnapshotPB DeviceBrowserScreen).
-                                // Dev builds show the `-dev` marker; build with
-                                // `-Pbison.stampBuildMetadata=true` to also show the `+<sha>` of the commit.
-                                Text(
-                                    text = stringResource(Res.string.app_version_label, AppVersion.NAME),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.fgMuted,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                            Text(
-                                text = "${connectedMachines.size} connected / ${machines.size} configured • Theme: ${palette.displayName}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.fgMuted,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
+            FleetTopBar(
+                machineCount = machines.size,
+                sshStateManager = sshStateManager,
+                appSettingsStore = appSettingsStore,
+                onAcknowledgeUpdate = {
+                    scope.launch {
+                        appSettingsStore.updateSettings(VersionCheck::acknowledgeRelease)
                     }
+                    showSettingsSheet = true
                 },
-                actions = {
-                    val unseenUpdateVersion = VersionCheck.unseenReleaseVersion(appSettings, AppVersion.CODE)
-                    if (unseenUpdateVersion != null && VersionCheck.shouldShowTopBarNotification(appSettings, AppVersion.CODE)) {
-                        UpdateAvailableIndicator(
-                            version = unseenUpdateVersion,
-                            onClick = {
-                                scope.launch {
-                                    appSettingsStore.updateSettings(VersionCheck::acknowledgeRelease)
-                                }
-                                showSettingsSheet = true
-                            },
-                        )
-                    }
-                    IconButton(onClick = { showSettingsSheet = true }) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Theme & Settings",
-                            tint = palette.fgPrimary,
-                        )
-                    }
-                },
-                windowInsets = ScreenInsets.topBar,
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = palette.bgSurface,
-                    titleContentColor = palette.fgPrimary,
-                ),
+                onOpenSettings = { showSettingsSheet = true },
             )
         },
         floatingActionButton = {
@@ -288,6 +236,9 @@ fun MachineFederationScreen(
                     .consumeWindowInsets(innerPadding),
             )
         } else {
+            val showRestoredNotice = remember(restoredFromBackup, credentialStates) {
+                restoredFromBackup && credentialStates.values.any { it.needsSignIn }
+            }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 360.dp),
                 contentPadding = PaddingValues(20.dp),
@@ -298,38 +249,22 @@ fun MachineFederationScreen(
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding),
             ) {
-                if (restoredFromBackup && credentialStates.values.any { it.needsSignIn }) {
+                if (showRestoredNotice) {
                     item(key = RESTORED_FROM_BACKUP_NOTICE, span = { GridItemSpan(maxLineSpan) }) {
                         RestoredFromBackupNotice()
                     }
                 }
                 items(machines, key = { it.id }) { machine ->
-                    val isConnected = machine.id in connectedMachines
-                    val backbone = backbones[machine.id]
-                    val snapshot = snapshots[machine.id]
-                    val credentialState = credentialStates[machine.id] ?: CredentialState.Ready
-                    HostMachineCard(
+                    HostMachineCardSlot(
                         machine = machine,
-                        isConnected = isConnected,
-                        backbone = backbone,
-                        snapshot = snapshot,
-                        credentialState = credentialState,
-                        isAuthSupported = machine.authMethod.isSupported(featureFlags),
-                        needsUserCause = needsUser[machine.id],
-                        onPrimaryAction = {
-                            when (machineCardAction(machine, isConnected, credentialState, featureFlags)) {
-                                MachineCardAction.OpenWorkspace -> onOpenWorkspaceTerminal(machine.id)
-                                MachineCardAction.Configure -> onConfigureMachine(machine.id)
-                                MachineCardAction.SetUpKey -> onSetUpKey(machine.id)
-                                MachineCardAction.Connect -> {
-                                    // A tap is a new connect from the user, so the connecting screen connects at
-                                    // once. An open host key decision stays, and that screen shows it first.
-                                    sshStateManager.clearNeedsUser(machine.id)
-                                    onConnectMachine(machine.id)
-                                }
-                            }
-                        },
-                        onEdit = { onConfigureMachine(machine.id) },
+                        credentialState = credentialStates[machine.id] ?: CredentialState.Ready,
+                        featureFlags = featureFlags,
+                        sshStateManager = sshStateManager,
+                        endpointSnapshotBus = endpointSnapshotBus,
+                        onOpenWorkspaceTerminal = onOpenWorkspaceTerminal,
+                        onConnectMachine = onConnectMachine,
+                        onConfigureMachine = onConfigureMachine,
+                        onSetUpKey = onSetUpKey,
                     )
                 }
             }
@@ -337,18 +272,193 @@ fun MachineFederationScreen(
     }
 
     if (showSettingsSheet) {
-        ThemeAndSettingsBottomSheet(
-            settings = appSettings,
-            onSelectTheme = { themeId ->
-                scope.launch { appSettingsStore.setTheme(themeId) }
-            },
-            onUpdateSettings = { transform ->
-                scope.launch { appSettingsStore.updateSettings(transform) }
-            },
+        SettingsBottomSheetSlot(
+            appSettingsStore = appSettingsStore,
             onDismiss = { showSettingsSheet = false },
         )
     }
 }
+
+/** Isolates top-bar state reads so host poll updates do not recompose the top bar or the grid. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FleetTopBar(
+    machineCount: Int,
+    sshStateManager: SshStateManager,
+    appSettingsStore: AppSettingsStore,
+    onAcknowledgeUpdate: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    val connectedCount by remember(sshStateManager) {
+        sshStateManager.connectedMachines.map { it.size }.distinctUntilChanged()
+    }.collectAsState(initial = remember(sshStateManager) { currentConnectedCount(sshStateManager) })
+    val unseenUpdateVersion by remember(appSettingsStore) {
+        appSettingsStore.settings
+            .map(::currentUnseenUpdateVersion)
+            .distinctUntilChanged()
+    }.collectAsState(initial = remember(appSettingsStore) { currentUnseenUpdateVersion(appSettingsStore) })
+
+    TopAppBar(
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(palette.accentPrimary),
+                )
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "BisonHerdr Fleet",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        // Shared entry-point version surface (mirrors SnapshotPB DeviceBrowserScreen).
+                        // Dev builds show the `-dev` marker; build with
+                        // `-Pbison.stampBuildMetadata=true` to also show the `+<sha>` of the commit.
+                        Text(
+                            text = stringResource(Res.string.app_version_label, AppVersion.NAME),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.fgMuted,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Text(
+                        text = "$connectedCount connected / $machineCount configured • Theme: ${palette.displayName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.fgMuted,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        },
+        actions = {
+            unseenUpdateVersion?.let { version ->
+                UpdateAvailableIndicator(
+                    version = version,
+                    onClick = onAcknowledgeUpdate,
+                )
+            }
+            IconButton(onClick = onOpenSettings) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "Theme & Settings",
+                    tint = palette.fgPrimary,
+                )
+            }
+        },
+        windowInsets = ScreenInsets.topBar,
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = palette.bgSurface,
+            titleContentColor = palette.fgPrimary,
+        ),
+    )
+}
+
+/** Isolates live connection, backbone, and snapshot reads for one host card. */
+@Composable
+private fun HostMachineCardSlot(
+    machine: HostMachine,
+    credentialState: CredentialState,
+    featureFlags: FeatureFlags,
+    sshStateManager: SshStateManager,
+    endpointSnapshotBus: EndpointSnapshotBus,
+    onOpenWorkspaceTerminal: (String) -> Unit,
+    onConnectMachine: (String) -> Unit,
+    onConfigureMachine: (String) -> Unit,
+    onSetUpKey: (String) -> Unit,
+) {
+    val machineId = machine.id
+    val isConnected by remember(sshStateManager, machineId) {
+        sshStateManager.connectedMachines.map { machineId in it }.distinctUntilChanged()
+    }.collectAsState(initial = remember(sshStateManager, machineId) { isMachineConnectedNow(sshStateManager, machineId) })
+    val backbone by remember(sshStateManager, machineId) {
+        sshStateManager.activeTransportBackbone.map { it[machineId] }.distinctUntilChanged()
+    }.collectAsState(initial = remember(sshStateManager, machineId) { currentBackbone(sshStateManager, machineId) })
+    val snapshot by remember(endpointSnapshotBus, machineId) {
+        endpointSnapshotBus.snapshots.map { it[machineId] }.distinctUntilChanged()
+    }.collectAsState(initial = remember(endpointSnapshotBus, machineId) { currentSnapshot(endpointSnapshotBus, machineId) })
+    val needsUserCause by remember(sshStateManager, machineId) {
+        sshStateManager.needsUser.map { it[machineId] }.distinctUntilChanged()
+    }.collectAsState(initial = remember(sshStateManager, machineId) { currentNeedsUser(sshStateManager, machineId) })
+
+    HostMachineCard(
+        machine = machine,
+        isConnected = isConnected,
+        backbone = backbone,
+        snapshot = snapshot,
+        credentialState = credentialState,
+        isAuthSupported = machine.authMethod.isSupported(featureFlags),
+        needsUserCause = needsUserCause,
+        onPrimaryAction = {
+            when (machineCardAction(machine, isConnected, credentialState, featureFlags)) {
+                MachineCardAction.OpenWorkspace -> onOpenWorkspaceTerminal(machineId)
+                MachineCardAction.Configure -> onConfigureMachine(machineId)
+                MachineCardAction.SetUpKey -> onSetUpKey(machineId)
+                MachineCardAction.Connect -> {
+                    // A tap is a new connect from the user, so the connecting screen connects at
+                    // once. An open host key decision stays, and that screen shows it first.
+                    sshStateManager.clearNeedsUser(machineId)
+                    onConnectMachine(machineId)
+                }
+            }
+        },
+        onEdit = { onConfigureMachine(machineId) },
+    )
+}
+
+/** Collects [AppSettings] only while the settings sheet is open. */
+@Composable
+private fun SettingsBottomSheetSlot(
+    appSettingsStore: AppSettingsStore,
+    onDismiss: () -> Unit,
+) {
+    val appSettings by appSettingsStore.settings.collectAsState()
+    val scope = rememberCoroutineScope()
+    ThemeAndSettingsBottomSheet(
+        settings = appSettings,
+        onSelectTheme = { themeId ->
+            scope.launch { appSettingsStore.setTheme(themeId) }
+        },
+        onUpdateSettings = { transform ->
+            scope.launch { appSettingsStore.updateSettings(transform) }
+        },
+        onDismiss = onDismiss,
+    )
+}
+
+private fun currentConnectedCount(sshStateManager: SshStateManager): Int =
+    sshStateManager.connectedMachines.value.size
+
+private fun currentUnseenUpdateVersion(appSettingsStore: AppSettingsStore): String? =
+    currentUnseenUpdateVersion(appSettingsStore.settings.value)
+
+private fun currentUnseenUpdateVersion(settings: AppSettings): String? =
+    if (VersionCheck.shouldShowTopBarNotification(settings, AppVersion.CODE)) {
+        VersionCheck.unseenReleaseVersion(settings, AppVersion.CODE)
+    } else {
+        null
+    }
+
+private fun isMachineConnectedNow(sshStateManager: SshStateManager, machineId: String): Boolean =
+    machineId in sshStateManager.connectedMachines.value
+
+private fun currentBackbone(sshStateManager: SshStateManager, machineId: String): ActiveBackbone? =
+    sshStateManager.activeTransportBackbone.value[machineId]
+
+private fun currentSnapshot(endpointSnapshotBus: EndpointSnapshotBus, machineId: String): ClientShellSnapshot? =
+    endpointSnapshotBus.snapshots.value[machineId]
+
+private fun currentNeedsUser(sshStateManager: SshStateManager, machineId: String): NeedsUserCause? =
+    sshStateManager.needsUser.value[machineId]
 
 /** The action of the main button of a machine card. See [machineCardAction]. */
 internal enum class MachineCardAction {
