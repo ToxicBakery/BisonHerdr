@@ -6,6 +6,8 @@ import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.SshAuthMethod
+import com.toxicbakery.app.bison.mosh.input.InputClass
+import com.toxicbakery.app.bison.mosh.input.KeyClassifier
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
@@ -162,6 +164,7 @@ class SshTransportManager(
             is SshRequest.Connect -> connect(request.machineId, machine)
             is SshRequest.Disconnect -> disconnect(request.machineId)
             is SshRequest.SetSurfaceLease -> setSurfaceLease(request.machineId, request.active)
+            is SshRequest.SetShownMachine -> setShownMachine(request.machineId)
             is SshRequest.SendEndpointCommand -> sendEndpointCommand(request.machineId, request.request)
             is SshRequest.SendPaneInput -> sendPaneInput(request.machineId, request.paneId, request.event)
             is SshRequest.SubmitAgentPrompt -> submitAgentPrompt(
@@ -308,13 +311,14 @@ class SshTransportManager(
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.BootstrappingMoshOrBridge)
         val backbone = backend.negotiateBackbone(machine, route)
         if (backbone == null) {
+            val reason = backend.lastBackboneFailureReason(machineId) ?: NO_BACKBONE
             sshDebugLog.record(
                 machineId = machineId,
                 tag = "Transport",
-                message = NO_BACKBONE,
+                message = reason,
                 isError = true,
             )
-            stopForUser(machineId, NeedsUserCause.Other(NO_BACKBONE))
+            stopForUser(machineId, NeedsUserCause.Other(reason))
             return false
         }
 
@@ -353,12 +357,21 @@ class SshTransportManager(
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.Failed)
     }
 
-    /** Closes the session of [machineId], and releases its Mosh session, its surface fence, and its surface lease. */
+    /** Closes the Mosh sessions and host servers of [machineId], then closes SSH and releases the surface state. */
     private suspend fun releaseConnection(machineId: String) {
-        backend.disconnect(machineId)
         moshUdpEngine.stopSession(machineId)
+        backend.disconnect(machineId)
         surfaceDeltaAssembler.clear(machineId)
         surfaceLeaseActive.remove(machineId)
+    }
+
+    /**
+     * Updates the machine that the screen currently shows (decision 1).
+     *
+     * Any other connected machine stops its Mosh sessions so no hidden machine holds a size lock.
+     */
+    suspend fun setShownMachine(machineId: String?) {
+        moshUdpEngine.setShownMachine(machineId)
     }
 
     /**
@@ -419,7 +432,7 @@ class SshTransportManager(
      */
     private suspend fun applySurfaceLease(machineId: String, active: Boolean) {
         surfaceLeaseActive[machineId] = active
-        moshUdpEngine.setParked(machineId, parked = !active)
+        moshUdpEngine.setSuspended(machineId, suspended = !active)
         val leaseRequest = HerdrRpcBuilder.clientShellSurfaceSet(active = active)
         val leaseText = if (active) {
             "on: the poll reads the snapshot and the panes"
@@ -505,6 +518,9 @@ class SshTransportManager(
 
     /**
      * Sends semantic pane input (`Key`, `TextCommit`, `Mouse`, `Paste`) to [paneId] on [machineId].
+     *
+     * For a pane with an active Mosh session, Mosh-class input goes directly over Mosh, refused pastes over the
+     * Herdr request limit fail immediately, and SSH-class keys continue over SSH (the order barrier comes in PR 12).
      */
     suspend fun sendPaneInput(
         machineId: String,
@@ -521,11 +537,44 @@ class SshTransportManager(
             )
             return false
         }
-        val sent = backend.sendInput(machine, proxyJumpTunnel.resolveRoute(machine), paneId, event)
+        val resolvedPaneId = paneId.takeIf { it.isNotBlank() }
+            ?: paneSurfaceBus.surfaceFor(machineId)?.panes?.firstOrNull { it.focused }?.paneId
+            ?: paneId
+        if (resolvedPaneId.isNotBlank() && moshUdpEngine.isPaneSessionActive(machineId, resolvedPaneId)) {
+            val modes = moshUdpEngine.paneModes(machineId, resolvedPaneId)
+            when (val classified = KeyClassifier.classify(resolvedPaneId, event, modes)) {
+                is InputClass.Mosh -> {
+                    val sent = moshUdpEngine.sendInput(machineId, resolvedPaneId, classified.encoded.bytes)
+                    sshDebugLog.record(
+                        machineId = machineId,
+                        tag = "PaneInput",
+                        message = "Sent Mosh input to $resolvedPaneId: $event (ok=$sent)",
+                    )
+                    return sent
+                }
+
+                is InputClass.RefusedPaste -> {
+                    sshDebugLog.record(
+                        machineId = machineId,
+                        tag = "PaneInput",
+                        message = "Refused paste to $resolvedPaneId: ${classified.reason}",
+                        isError = true,
+                    )
+                    return false
+                }
+
+                InputClass.Ignored -> return true
+
+                is InputClass.SshKey,
+                is InputClass.SshLargePaste,
+                -> Unit
+            }
+        }
+        val sent = backend.sendInput(machine, proxyJumpTunnel.resolveRoute(machine), resolvedPaneId, event)
         sshDebugLog.record(
             machineId = machineId,
             tag = "PaneInput",
-            message = "Sent input to $paneId: $event (ok=$sent)",
+            message = "Sent input to $resolvedPaneId: $event (ok=$sent)",
         )
         return sent
     }
@@ -652,7 +701,7 @@ class SshTransportManager(
     private suspend fun checkAfterNetworkChange(machineId: String) {
         val currentBackbone = sshStateManager.activeTransportBackbone.value[machineId]
         if (currentBackbone is ActiveBackbone.MoshUdp) {
-            val roamedCount = moshUdpEngine.sendWakeupDatagram(machineId)
+            val roamedCount = moshUdpEngine.notifyNetworkRoamed(machineId)
             sshStateManager.setBackbone(
                 machineId = machineId,
                 backbone = currentBackbone.copy(roamedCount = roamedCount),

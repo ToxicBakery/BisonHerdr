@@ -127,7 +127,11 @@ class ProxyJumpTest {
     fun unknownKeysOfTheBastionAndTheTargetPromptInTurnForTheirOwnHostAndPort() = runTest {
         val transport = SshTransportManager(
             backend = backend,
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = PaneSurfaceBus()),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = PaneSurfaceBus(),
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = PaneSurfaceBus(),

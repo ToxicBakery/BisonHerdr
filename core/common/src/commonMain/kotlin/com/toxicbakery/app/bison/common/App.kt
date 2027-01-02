@@ -48,6 +48,7 @@ private val log = Arbor.tag("App")
 @Composable
 fun App(
     onExitRequested: () -> Unit = {},
+    onShownMachineChanged: (String?) -> Unit = {},
 ) {
     val backStack = rememberNavBackStack(
         configuration = navConfig,
@@ -92,7 +93,7 @@ fun App(
             }
         }
     }
-    val navEntryProvider = remember(navigationController) {
+    val navEntryProvider = remember(navigationController, onShownMachineChanged) {
         entryProvider<NavKey> {
             entry<ScreenKeyMachineFederation> {
                 MachineFederationScreen(
@@ -105,6 +106,7 @@ fun App(
                     WorkspaceTerminalScreen(
                         navigationController = navigationController,
                         machineId = screenKey.machineId,
+                        onShownMachineChanged = onShownMachineChanged,
                     )
                 }
             }
@@ -141,6 +143,10 @@ fun App(
                     onBack = onBack,
                     entryProvider = navEntryProvider,
                 )
+                ShownMachineEffect(
+                    topKey = backStack.lastOrNull(),
+                    onShownMachineChanged = onShownMachineChanged,
+                )
                 // The questions of an SSH login show above each screen.
                 KeyboardInteractivePromptHost()
                 // The touch sheet of a security key shows above each screen (issue #23).
@@ -152,6 +158,26 @@ fun App(
 
 private fun currentThemeId(appSettingsStore: AppSettingsStore): String =
     appSettingsStore.settings.value.themeId
+
+/**
+ * Reports the shown machine ID to [onShownMachineChanged] when the top navigation key changes.
+ *
+ * [ScreenKeyWorkspaceTerminal] reports its own active machine ID so in-place machine switches update the shown
+ * machine. [ScreenKeyConnectingMachine] reports its target machine ID, and every other screen reports null.
+ */
+@Composable
+private fun ShownMachineEffect(
+    topKey: NavKey?,
+    onShownMachineChanged: (String?) -> Unit,
+) {
+    LaunchedEffect(topKey, onShownMachineChanged) {
+        when (topKey) {
+            is ScreenKeyWorkspaceTerminal -> Unit
+            is ScreenKeyConnectingMachine -> onShownMachineChanged(topKey.machineId)
+            else -> onShownMachineChanged(null)
+        }
+    }
+}
 
 /**
  * Shows [content], a screen of the [NavDisplay] that has its own theme. While the screen goes out of view, its

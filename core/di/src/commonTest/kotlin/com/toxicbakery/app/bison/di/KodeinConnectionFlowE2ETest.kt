@@ -238,6 +238,8 @@ class KodeinConnectionFlowE2ETest {
                         is SshRequest.Disconnect -> debugServer.handleDisconnect(request.machineId)
                         is SshRequest.SetSurfaceLease ->
                             debugServer.handleSetSurfaceLease(request.machineId, request.active)
+                        is SshRequest.SetShownMachine ->
+                            sshStateManager.setShownMachine(request.machineId)
                         is SshRequest.SendEndpointCommand ->
                             debugServer.handleEndpointCommand(
                                 machineId = request.machineId,

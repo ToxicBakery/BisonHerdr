@@ -35,6 +35,7 @@ import com.toxicbakery.app.bison.service.BisonSessionService
 import com.toxicbakery.app.bison.ssh.LocalNetworkAccess
 import com.toxicbakery.app.bison.ssh.LocalNetworkOutcome
 import com.toxicbakery.app.bison.ssh.SecurityKeyHub
+import com.toxicbakery.app.bison.ssh.SshRequest
 import com.toxicbakery.app.bison.ssh.SshRequestManager
 import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.ssh.hasLocalNetworkPermission
@@ -65,6 +66,7 @@ class MainActivity : FragmentActivity(), DIAware {
             log.d { "POST_NOTIFICATIONS granted: $granted" }
         }
     private var showNotificationRationale by mutableStateOf(false)
+    private var shownMachineId: String? = null
     private val localNetworkRequester = LocalNetworkPermissionRequester(this) {
         lifecycleScope.launch { reconnectAfterLocalNetworkGrant(sshStateManager, sshRequestManager) }
     }
@@ -105,7 +107,8 @@ class MainActivity : FragmentActivity(), DIAware {
                         // No insets padding here. Each screen draws its background on the full window and then
                         // applies the window insets one time (ScreenInsets).
                         App(
-                            onExitRequested = { finish() }
+                            onExitRequested = { finish() },
+                            onShownMachineChanged = ::onShownMachineChanged,
                         )
                         ReportDrawn()
                         ActivityPermissionDialogs()
@@ -185,7 +188,10 @@ class MainActivity : FragmentActivity(), DIAware {
         }
         // Turn the surface leases on again, so that the poll reads the snapshot and the panes again.
         if (sshStateManager.connectedMachines.value.isNotEmpty()) {
+            val currentShown = shownMachineId
+            sshStateManager.setShownMachine(currentShown)
             lifecycleScope.launch {
+                sshRequestManager.emit(SshRequest.SetShownMachine(currentShown))
                 sendSurfaceLeaseRequests(active = true, startedActivityCounter, sshStateManager, sshRequestManager)
             }
         }
@@ -281,6 +287,18 @@ class MainActivity : FragmentActivity(), DIAware {
     private fun launchNotificationPermissionRequest() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    /** Updates the shown machine in [sshStateManager] and forwards changes to the transport service when connected. */
+    private fun onShownMachineChanged(machineId: String?) {
+        if (shownMachineId == machineId) return
+        shownMachineId = machineId
+        sshStateManager.setShownMachine(machineId)
+        if (sshStateManager.connectedMachines.value.isNotEmpty()) {
+            lifecycleScope.launch {
+                sshRequestManager.emit(SshRequest.SetShownMachine(machineId))
+            }
+        }
     }
 
     private fun startSessionService() {

@@ -33,7 +33,11 @@ class HardwareSecurityKeyRefusalTest {
         val surfaceBus = PaneSurfaceBus()
         val manager = SshTransportManager(
             backend = backend,
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,
@@ -61,7 +65,11 @@ class HardwareSecurityKeyRefusalTest {
         val surfaceBus = PaneSurfaceBus()
         val manager = SshTransportManager(
             backend = backend,
-            moshUdpEngine = MoshUdpEngine(sshDebugLog = debugLog, paneSurfaceBus = surfaceBus),
+            moshUdpEngine = MoshUdpEngine(
+                sshDebugLog = debugLog,
+                paneSurfaceBus = surfaceBus,
+                sshStateManager = stateManager,
+            ),
             sshStateManager = stateManager,
             sshDebugLog = debugLog,
             paneSurfaceBus = surfaceBus,

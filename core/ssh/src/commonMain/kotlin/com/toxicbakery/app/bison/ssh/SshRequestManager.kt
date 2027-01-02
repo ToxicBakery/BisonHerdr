@@ -17,6 +17,9 @@ sealed interface SshRequest {
 
     data class SetSurfaceLease(val machineId: String, val active: Boolean) : SshRequest
 
+    /** Updates the machine ID that the screen currently shows, or null when no machine terminal is visible. */
+    data class SetShownMachine(val machineId: String?) : SshRequest
+
     data class SendEndpointCommand(
         val machineId: String,
         val request: ClientShellEndpointRequest,

@@ -89,8 +89,16 @@ fun WorkspaceTerminalScreen(
     navigationController: NavigationController,
     machineId: String,
     workspaceId: String? = null,
+    onShownMachineChanged: (String?) -> Unit = {},
 ) {
     val viewModel: WorkspaceTerminalViewModel by rememberViewModel(arg = machineId)
+
+    LaunchedEffect(viewModel, onShownMachineChanged) {
+        viewModel.state
+            .map { state -> state.activeMachineId }
+            .distinctUntilChanged()
+            .collect { activeId -> onShownMachineChanged(activeId) }
+    }
 
     LaunchedEffect(machineId, workspaceId) {
         if (workspaceId != null) {

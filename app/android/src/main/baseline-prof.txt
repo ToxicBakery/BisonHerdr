@@ -3885,7 +3885,6 @@ HSPLcom/toxicbakery/app/bison/protocol/HerdrRpcBuilder;->worktreeCreate(Ljava/la
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;-><clinit>()V
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;-><init>()V
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->isClientShellSupportedMethod(Ljava/lang/String;)Z
-HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->isFocusRpcRequiringApiSocketInMoshMode(Ljava/lang/String;)Z
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->parseMoshConnectLine(Ljava/lang/String;)Lcom/toxicbakery/app/bison/protocol/MoshConnectInfo;
 HSPLcom/toxicbakery/app/bison/protocol/MoshConnectInfo$$serializer;-><clinit>()V
 HSPLcom/toxicbakery/app/bison/protocol/MoshConnectInfo$$serializer;-><init>()V
@@ -4896,8 +4895,6 @@ HSPLcom/toxicbakery/app/bison/ssh/ExportedSshPublicKey;->getOpenSshAuthorizedKey
 HSPLcom/toxicbakery/app/bison/ssh/ExportedSshPublicKey;->getWireBlob()[B
 HSPLcom/toxicbakery/app/bison/ssh/ExportedSshPublicKey;->hashCode()I
 HSPLcom/toxicbakery/app/bison/ssh/ExportedSshPublicKey;->toString()Ljava/lang/String;
-HSPLcom/toxicbakery/app/bison/ssh/MoshSessionEngine$DefaultImpls;->startSession-u-cH4u4$default(Lcom/toxicbakery/app/bison/ssh/MoshSessionEngine;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;SSZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
-HSPLcom/toxicbakery/app/bison/ssh/MoshSessionEngine;->startSession-u-cH4u4$default(Lcom/toxicbakery/app/bison/ssh/MoshSessionEngine;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;SSZLkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/ssh/MoshUdpEngine$Companion;-><init>()V
 HSPLcom/toxicbakery/app/bison/ssh/MoshUdpEngine$Companion;-><init>(Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 HSPLcom/toxicbakery/app/bison/ssh/MoshUdpEngine$Companion;->isNativeLibraryLoaded()Z

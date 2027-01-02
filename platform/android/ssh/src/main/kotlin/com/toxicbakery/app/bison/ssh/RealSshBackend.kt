@@ -4,19 +4,34 @@ import android.security.keystore.UserNotAuthenticatedException
 import com.jcraft.jsch.JSchException
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.ConnectionProgress
+import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.app.bison.model.SshAuthMethod
 import com.toxicbakery.app.bison.model.TransportMode
+import com.toxicbakery.app.bison.mosh.ssp.DatagramPort
+import com.toxicbakery.app.bison.mosh.ssp.JvmDatagramPort
+import com.toxicbakery.app.bison.mosh.ssp.MoshConnection
+import com.toxicbakery.app.bison.mosh.surface.MoshPaneMark
+import com.toxicbakery.app.bison.mosh.surface.MoshPaneMarkInfo
+import com.toxicbakery.app.bison.mosh.surface.MoshSurfaceComposer
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import com.toxicbakery.app.bison.store.KnownHostsStore
 import com.toxicbakery.app.bison.store.MachineStore
 import java.io.IOException
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The [SshBackend] that connects to a real Herdr host over JSch through [RealHerdrSshClient].
@@ -67,6 +82,22 @@ class RealSshBackend internal constructor(
     private val sshStateManager: SshStateManager,
     private val keystoreKeyManager: AndroidKeystoreKeyManager,
     private val localNetworkAccess: LocalNetworkAccess = LocalNetworkAccess(),
+    private val moshUdpEngine: MoshUdpEngine? = null,
+    private val featureFlags: FeatureFlags = FeatureFlags(),
+    private val machineStore: MachineStore? = null,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
+    private val networkKeyProvider: () -> String = { DEFAULT_NETWORK_KEY },
+    private val socketBinder: (DatagramSocket) -> Unit = {},
+    private val moshPortFactory: (host: String, port: Int, binder: (DatagramSocket) -> Unit) -> DatagramPort = {
+        host,
+        port,
+        binder,
+        ->
+        JvmDatagramPort(host = host, port = port, socketBinder = binder)
+    },
+    private val moshConnectTimeout: Duration = MoshConnection.CONNECT_TIMEOUT,
+    private val moshAttachCheckWindow: Duration = MoshBootstrap.ATTACH_CHECK_WINDOW,
+    private val moshInstallIdProvider: (() -> String)? = null,
 ) : SshBackend {
 
     constructor(
@@ -83,6 +114,21 @@ class RealSshBackend internal constructor(
         localNetworkGuard: LocalNetworkGuard,
         localNetworkAccess: LocalNetworkAccess = LocalNetworkAccess(),
         hardwareKeySigner: HardwareKeySigner? = null,
+        moshUdpEngine: MoshUdpEngine? = null,
+        featureFlags: FeatureFlags = FeatureFlags(),
+        timeSource: TimeSource = TimeSource.Monotonic,
+        networkKeyProvider: () -> String = { DEFAULT_NETWORK_KEY },
+        socketBinder: (DatagramSocket) -> Unit = {},
+        moshPortFactory: (host: String, port: Int, binder: (DatagramSocket) -> Unit) -> DatagramPort = {
+            host,
+            port,
+            binder,
+            ->
+            JvmDatagramPort(host = host, port = port, socketBinder = binder)
+        },
+        moshConnectTimeout: Duration = MoshConnection.CONNECT_TIMEOUT,
+        moshAttachCheckWindow: Duration = MoshBootstrap.ATTACH_CHECK_WINDOW,
+        moshInstallIdProvider: (() -> String)? = null,
     ) : this(
         client = RealHerdrSshClient(
             sshDebugLog = sshDebugLog,
@@ -96,14 +142,49 @@ class RealSshBackend internal constructor(
             machineStore = machineStore,
             localNetworkGuard = localNetworkGuard,
             hardwareKeySigner = hardwareKeySigner,
+            timeSource = timeSource,
         ),
         sshStateManager = sshStateManager,
         keystoreKeyManager = keystoreKeyManager,
         localNetworkAccess = localNetworkAccess,
+        moshUdpEngine = moshUdpEngine,
+        featureFlags = featureFlags,
+        machineStore = machineStore,
+        timeSource = timeSource,
+        networkKeyProvider = networkKeyProvider,
+        socketBinder = socketBinder,
+        moshPortFactory = moshPortFactory,
+        moshConnectTimeout = moshConnectTimeout,
+        moshAttachCheckWindow = moshAttachCheckWindow,
+        moshInstallIdProvider = moshInstallIdProvider,
     )
+
+    private data class UdpFailureKey(val networkKey: String, val hostIp: String)
+
+    private data class UdpFailureEntry(val reason: String, val recordedAt: TimeMark)
+
+    private val udpFailureMemory = ConcurrentHashMap<UdpFailureKey, UdpFailureEntry>()
+    private val lastBackboneFailureReasons = ConcurrentHashMap<String, String>()
+    private val machineRoutes = ConcurrentHashMap<String, Pair<HostMachine, ResolvedSshRoute>>()
+    private val fallbackInstallId: String by lazy { UUID.randomUUID().toString().replace("-", "") }
+
+    private val moshBootstrap: MoshBootstrap by lazy {
+        MoshBootstrap(
+            client = client,
+            timeSource = timeSource,
+            connectTimeout = moshConnectTimeout,
+            attachCheckWindow = moshAttachCheckWindow,
+        )
+    }
 
     init {
         client.roundTripListener = sshStateManager::setRoundTripTime
+        if (moshUdpEngine != null) {
+            moshUdpEngine.setFrameLock(client::withFrameLock)
+            moshUdpEngine.setRttListener(client::recordMoshRoundTrip)
+            moshUdpEngine.setServerStopper(::stopMoshServers)
+            client.moshControlSink = moshUdpEngine
+        }
     }
 
     override suspend fun authenticate(machine: HostMachine, route: ResolvedSshRoute): SshAuthResult =
@@ -209,19 +290,213 @@ class RealSshBackend internal constructor(
     }
 
     /**
-     * Returns the SSH session backbone for each [TransportMode], because this version has no Mosh transport
-     * (issue #22). When the mode permits Mosh, the backend checks for `mosh-server` on the host. The fallback reason
-     * comes from [MoshSessionEngine.fallbackReasonFor], and the backend writes it to the debug log.
+     * Negotiates the transport backbone for [machine] over [route] (decision 6).
      *
-     * The poll time is [ActiveBackbone.UNMEASURED_RTT_MS] until the poll measures the first batch.
+     * When [FeatureFlags.moshTransport] is false, keeps the existing SSH endpoint path and fallback reason.
+     * When [FeatureFlags.moshTransport] is true, runs steps 1 to 11 of decision 6:
+     * - skips Mosh for [TransportMode.SshEndpointOnly] or when [machine] is not the shown machine;
+     * - enforces the ProxyJump bastion rule, the Target SDK 37 local network check, and the 10-minute UDP failure
+     *   memory keyed by network key and peer IP;
+     * - checks Unix OS, `mosh-server`, and `herdr --version` (>= 0.9.0) in one batch;
+     * - reads `herdr api snapshot`, starts per-pane `mosh-server` processes with the gate, connects to the SSH socket
+     *   peer IP, and runs the attach check;
+     * - returns [ActiveBackbone.MoshUdp] only when at least one pane decrypts a reply and passes the attach check;
+     * - stops servers by PID and stores the UDP failure on a 3 s timeout, returning null for [TransportMode.MoshOnly].
      */
-    override suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone.SshEndpoint {
+    override suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone? {
+        lastBackboneFailureReasons.remove(machine.id)
         sshStateManager.setConnectionProgress(machine.id, ConnectionProgress.VerifyingUdpOrHello)
-        val hasMoshServer = machine.transportMode != TransportMode.SshEndpointOnly &&
-            client.checkMoshServerAvailable(machine, route)
-        val reason = MoshSessionEngine.fallbackReasonFor(machine.transportMode, hasMoshServer)
-        reason?.let { client.recordTransport(machine.id, it) }
-        return ActiveBackbone.SshEndpoint(rttMs = ActiveBackbone.UNMEASURED_RTT_MS, fallbackReason = reason)
+
+        if (!featureFlags.moshTransport) {
+            val hasMoshServer = machine.transportMode != TransportMode.SshEndpointOnly &&
+                client.checkMoshServerAvailable(machine, route)
+            val reason = MoshSessionEngine.fallbackReasonFor(machine.transportMode, hasMoshServer)
+            reason?.let { client.recordTransport(machine.id, it) }
+            return ActiveBackbone.SshEndpoint(rttMs = ActiveBackbone.UNMEASURED_RTT_MS, fallbackReason = reason)
+        }
+
+        if (machine.transportMode == TransportMode.SshEndpointOnly) {
+            return ActiveBackbone.SshEndpoint(rttMs = ActiveBackbone.UNMEASURED_RTT_MS, fallbackReason = null)
+        }
+
+        val engine = moshUdpEngine
+            ?: return moshFallback(machine, MoshSessionEngine.NOT_AVAILABLE)
+
+        // Decision 1: only the shown machine starts Mosh sessions and holds pane size locks.
+        if (sshStateManager.shownMachineId.value != machine.id) {
+            return ActiveBackbone.SshEndpoint(rttMs = ActiveBackbone.UNMEASURED_RTT_MS, fallbackReason = null)
+        }
+
+        if (route.viaBastion) {
+            return moshFallback(machine, MoshBootstrap.BASTION_UNSUPPORTED_REASON)
+        }
+
+        val peerIp = client.peerIpAddress(machine.id)
+            ?: return moshFallback(machine, "Could not resolve the SSH peer IP address for Mosh")
+
+        val localNetworkBlocked = withContext(Dispatchers.IO) {
+            try {
+                client.localNetworkGuard.requireAccess(InetAddress.getByName(peerIp), peerIp)
+                false
+            } catch (_: LocalNetworkPermissionException) {
+                true
+            }
+        }
+        if (localNetworkBlocked) {
+            return moshFallback(machine, LOCAL_NETWORK_OFF_REASON)
+        }
+
+        val networkKey = networkKeyProvider()
+        lookupUdpFailure(networkKey, peerIp)?.let { storedReason ->
+            return moshFallback(machine, storedReason)
+        }
+
+        when (val preflight = moshBootstrap.checkHostSupport(machine, route)) {
+            is MoshPreflightResult.Unsupported -> return moshFallback(machine, preflight.reason)
+            is MoshPreflightResult.Ready -> Unit
+        }
+
+        val snapshotInfo = client.fetchSnapshotForMosh(machine, route)
+            ?: return moshFallback(machine, MOSH_ATTACH_FAILED_REASON)
+
+        val paneRects = MoshSurfaceComposer.paneRects(
+            snapshot = snapshotInfo.snapshot,
+            layout = snapshotInfo.layout,
+            viewportCols = snapshotInfo.viewportSize?.first,
+            viewportRows = snapshotInfo.viewportSize?.second,
+        )
+        val targets = paneRects.mapNotNull { (paneId, rect) ->
+            val terminalId = snapshotInfo.snapshot.panes
+                .firstOrNull { pane -> pane.paneId == paneId }
+                ?.terminalId
+                ?.takeIf { id -> id.isNotBlank() }
+                ?: return@mapNotNull null
+            MoshPaneTarget(
+                paneId = paneId,
+                terminalId = terminalId,
+                columns = rect.width.toInt().coerceAtLeast(1),
+                rows = rect.height.toInt().coerceAtLeast(1),
+            )
+        }
+        if (targets.isEmpty()) {
+            return moshFallback(machine, MOSH_ATTACH_FAILED_REASON)
+        }
+
+        machineRoutes[machine.id] = machine to route
+        val installId = resolveInstallId()
+        val batch = moshBootstrap.bootstrapPanes(
+            machine = machine,
+            route = route,
+            peerIp = peerIp,
+            panes = targets,
+            installId = installId,
+            stopAllExisting = true,
+            scope = engine.sessionScope,
+            socketBinder = socketBinder,
+            portFactory = moshPortFactory,
+        )
+
+        if (batch.udpBlockedReason != null) {
+            recordUdpFailure(networkKey, peerIp, batch.udpBlockedReason)
+            return moshFallback(machine, batch.udpBlockedReason)
+        }
+
+        val attached = batch.paneResults.values.filterIsInstance<MoshPaneAttachResult.Attached>()
+        val paneMarks = LinkedHashMap<String, MoshPaneMarkInfo>(batch.paneResults.size)
+        for ((paneId, outcome) in batch.paneResults) {
+            paneMarks[paneId] = when (outcome) {
+                is MoshPaneAttachResult.Attached -> MoshPaneMarkInfo(MoshPaneMark.Mosh)
+                is MoshPaneAttachResult.InUseElsewhere ->
+                    MoshPaneMarkInfo(MoshPaneMark.InUseElsewhere, reason = outcome.reason)
+                is MoshPaneAttachResult.OverLimit -> MoshPaneMarkInfo(MoshPaneMark.OverLimit)
+                is MoshPaneAttachResult.UdpBlocked ->
+                    MoshPaneMarkInfo(MoshPaneMark.UdpBlocked, reason = outcome.reason)
+                is MoshPaneAttachResult.Failed -> MoshPaneMarkInfo(MoshPaneMark.Failed, reason = outcome.reason)
+            }
+        }
+
+        if (attached.isEmpty()) {
+            return moshFallback(machine, MOSH_ATTACH_FAILED_REASON)
+        }
+
+        // Backbone changes to MoshUdp: reset the shared RTT meter before seeding Mosh RTT samples.
+        client.resetRoundTrip(machine.id)
+        val firstRttMs = attached
+            .mapNotNull { item -> item.firstRttMs }
+            .minOrNull()
+            ?.toInt()
+            ?.coerceAtLeast(1)
+            ?: ActiveBackbone.UNMEASURED_RTT_MS
+
+        engine.attachMachine(
+            machineId = machine.id,
+            snapshot = snapshotInfo.snapshot,
+            layout = snapshotInfo.layout,
+            paneScrolls = snapshotInfo.paneScrolls,
+            viewportSize = snapshotInfo.viewportSize,
+            attachedSessions = attached,
+            paneMarks = paneMarks,
+        )
+
+        return ActiveBackbone.MoshUdp(
+            udpPort = attached.first().udpPort,
+            rttMs = firstRttMs,
+            localEchoEnabled = false,
+            roamedCount = 0,
+            sessionCount = attached.size,
+        )
+    }
+
+    override fun lastBackboneFailureReason(machineId: String): String? =
+        lastBackboneFailureReasons[machineId]
+
+    private fun moshFallback(machine: HostMachine, reason: String): ActiveBackbone? {
+        client.recordTransport(machine.id, reason)
+        if (machine.transportMode == TransportMode.MoshOnly) {
+            lastBackboneFailureReasons[machine.id] = reason
+            return null
+        }
+        return ActiveBackbone.SshEndpoint(
+            rttMs = ActiveBackbone.UNMEASURED_RTT_MS,
+            fallbackReason = reason,
+        )
+    }
+
+    private fun lookupUdpFailure(networkKey: String, hostIp: String): String? {
+        val key = UdpFailureKey(networkKey, hostIp)
+        val entry = udpFailureMemory[key] ?: return null
+        if (entry.recordedAt.elapsedNow() >= UDP_FAILURE_MEMORY_TTL) {
+            udpFailureMemory.remove(key, entry)
+            return null
+        }
+        return entry.reason
+    }
+
+    private fun recordUdpFailure(networkKey: String, hostIp: String, reason: String) {
+        udpFailureMemory[UdpFailureKey(networkKey, hostIp)] = UdpFailureEntry(
+            reason = reason,
+            recordedAt = timeSource.markNow(),
+        )
+    }
+
+    private suspend fun resolveInstallId(): String =
+        moshInstallIdProvider?.invoke()
+            ?: machineStore?.awaitInstallId()
+            ?: fallbackInstallId
+
+    private suspend fun stopMoshServers(machineId: String, processes: List<MoshServerProcess>) {
+        if (processes.isEmpty()) return
+        val (machine, route) = machineRoutes[machineId] ?: return
+        if (!client.hasLiveSession(machineId)) return
+        val installId = resolveInstallId()
+        withTimeoutOrNull(STOP_SERVERS_TIMEOUT) {
+            moshBootstrap.stopServers(
+                machine = machine,
+                route = route,
+                processes = processes,
+                installId = installId,
+            )
+        }
     }
 
     override suspend fun openSurface(
@@ -263,6 +538,9 @@ class RealSshBackend internal constructor(
     override fun <T> withFrameLock(machineId: String, block: () -> T): T = client.withFrameLock(machineId, block)
 
     override fun disconnect(machineId: String) {
+        moshUdpEngine?.closeLocalSessions(machineId)
+        machineRoutes.remove(machineId)
+        lastBackboneFailureReasons.remove(machineId)
         client.disconnect(machineId)
     }
 
@@ -286,6 +564,20 @@ class RealSshBackend internal constructor(
     }
 
     internal companion object {
+        /** The default network key when no Android network handle is provided. */
+        const val DEFAULT_NETWORK_KEY: String = "default"
+
+        /** The duration that UDP failure memory suppresses Mosh retries for a network and host IP (decision 6). */
+        val UDP_FAILURE_MEMORY_TTL: Duration = 10.minutes
+
+        /** The reason text when UDP works but no pane passes the attach check (decision 6 step 9). */
+        const val MOSH_ATTACH_FAILED_REASON: String = "Mosh attach failed"
+
+        /** The reason text when Target SDK 37 local network permission is off for the Mosh UDP socket (decision 6). */
+        const val LOCAL_NETWORK_OFF_REASON: String = "Local network access is off"
+
+        private val STOP_SERVERS_TIMEOUT: Duration = 8.seconds
+
         /** The maximum time that [authenticate] waits for the answer of the user to a user authentication prompt. */
         const val USER_AUTH_TIMEOUT_MS: Long = 60_000L
 

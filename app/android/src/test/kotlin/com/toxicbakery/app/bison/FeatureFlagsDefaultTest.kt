@@ -15,4 +15,10 @@ class FeatureFlagsDefaultTest {
         assertFalse(BuildConfig.HARDWARE_SECURITY_KEYS)
         assertFalse(FeatureFlags().hardwareSecurityKeys)
     }
+
+    @Test
+    fun moshTransportIsOffByDefault() {
+        assertFalse(BuildConfig.MOSH_TRANSPORT)
+        assertFalse(FeatureFlags().moshTransport)
+    }
 }

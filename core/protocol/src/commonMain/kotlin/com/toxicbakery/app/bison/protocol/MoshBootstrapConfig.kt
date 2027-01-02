@@ -25,18 +25,6 @@ object MoshBootstrapConfig {
     private val MOSH_CONNECT_REGEX = Regex("""^MOSH\s+CONNECT\s+(\d{1,5})\s+([A-Za-z0-9/+_=.-]+)$""")
     private val DETACHED_PID_REGEX = Regex("""^\[mosh-server detached, pid = (\d+)]$""")
 
-    private val FOCUS_METHODS_REQUIRING_API_SOCKET_IN_MOSH_MODE = setOf(
-        "workspace.focus",
-        "tab.focus",
-        "pane.focus",
-        "pane.focus_direction",
-        "agent.focus",
-        "workspace.create",
-        "worktree.create",
-        "worktree.open",
-        "tab.create",
-    )
-
     private val CLIENT_SHELL_SUPPORTED_METHODS = setOf(
         "client_shell.surface.set",
         "command.invoke",
@@ -168,14 +156,6 @@ object MoshBootstrapConfig {
         val payload = cleaned.substring(firstTab + 1)
         return firstPart to payload
     }
-
-    /**
-     * Returns `true` when [method] is a focus/navigation RPC that must be routed over
-     * `herdr remote-api-bridge` (`herdr.sock`) in Mosh mode so `focus_all_shell_clients_on_default_target()`
-     * switches the Mosh `herdr` client's active workspace/tab/pane.
-     */
-    fun isFocusRpcRequiringApiSocketInMoshMode(method: String): Boolean =
-        method in FOCUS_METHODS_REQUIRING_API_SOCKET_IN_MOSH_MODE
 
     /**
      * Returns `true` when [method] is permitted on `ClientMessage::ClientShellEndpointRequest` (`client_shell == true`).

@@ -205,6 +205,7 @@ class ModelSerializationTest {
             rttMs = 11,
             localEchoEnabled = true,
             roamedCount = 2,
+            sessionCount = 3,
         )
         val ssh: ActiveBackbone = ActiveBackbone.SshEndpoint(
             rttMs = 28,
@@ -217,5 +218,11 @@ class ModelSerializationTest {
         assertEquals(28, ssh.rttMs)
         assertEquals(7, ConnectionProgress.entries.size)
         assertEquals(3, RoamingStatus.entries.size)
+
+        // Old JSON without sessionCount must still decode with the default value of 1.
+        val legacyMoshJson = """{"type":"mosh_udp","udpPort":60004,"rttMs":14}"""
+        val decodedLegacy = assertIs<ActiveBackbone.MoshUdp>(json.decodeFromString<ActiveBackbone>(legacyMoshJson))
+        assertEquals(1, decodedLegacy.sessionCount)
+        assertFalse(FeatureFlags().moshTransport)
     }
 }
