@@ -46,6 +46,12 @@ sealed interface SshRequest {
         val cellHeightPx: Int = 36,
     ) : SshRequest
 
+    /** Requests a Mosh recovery resize for [paneId] on [machineId] so the server sends a full paint. */
+    data class RefreshPane(
+        val machineId: String,
+        val paneId: String,
+    ) : SshRequest
+
     data class TriggerNetworkRoam(val machineId: String? = null) : SshRequest
 
     /**

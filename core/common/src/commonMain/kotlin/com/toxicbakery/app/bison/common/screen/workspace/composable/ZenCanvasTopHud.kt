@@ -45,8 +45,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.toxicbakery.app.bison.common.screen.delegate.FederatedAgentItem
+import com.toxicbakery.app.bison.common.screen.machine.MoshControlLaneDisplay
+import com.toxicbakery.app.bison.common.screen.machine.MoshHudStatus
+import com.toxicbakery.app.bison.common.screen.machine.MoshPaneMarkDisplay
 import com.toxicbakery.app.bison.common.screen.machine.UPDATE_AVAILABLE_TAG
-import com.toxicbakery.app.bison.common.screen.machine.pollTimeText
+import com.toxicbakery.app.bison.common.screen.machine.backboneLatencyText
+import com.toxicbakery.app.bison.common.screen.machine.lastReplyText
+import com.toxicbakery.app.bison.common.screen.machine.moshControlLaneText
+import com.toxicbakery.app.bison.common.screen.machine.moshPaneMarkText
 import com.toxicbakery.app.bison.common.screen.workspace.HudSelection
 import com.toxicbakery.app.bison.common.screen.workspace.TerminalHudLayout
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
@@ -62,15 +68,17 @@ import com.toxicbakery.app.bison.resources.frame_update_available
 import com.toxicbakery.app.bison.resources.hud_agents_pill_label
 import com.toxicbakery.app.bison.resources.hud_back_to_hosts_description
 import com.toxicbakery.app.bison.resources.hud_host_switcher_description
-import com.toxicbakery.app.bison.resources.hud_switcher_host_workspace
-import com.toxicbakery.app.bison.resources.hud_switcher_tab_position
 import com.toxicbakery.app.bison.resources.hud_keyboard_description
 import com.toxicbakery.app.bison.resources.hud_pane_close
+import com.toxicbakery.app.bison.resources.hud_pane_refresh
 import com.toxicbakery.app.bison.resources.hud_pane_zoom_toggle
 import com.toxicbakery.app.bison.resources.hud_rename_description
 import com.toxicbakery.app.bison.resources.hud_split_down
 import com.toxicbakery.app.bison.resources.hud_split_right
 import com.toxicbakery.app.bison.resources.hud_splits_pill_label
+import com.toxicbakery.app.bison.resources.hud_switcher_host_workspace
+import com.toxicbakery.app.bison.resources.hud_switcher_tab_position
+import com.toxicbakery.app.bison.ssh.MoshPaneStatusMark
 import org.jetbrains.compose.resources.stringResource
 
 /** The corner radius of a pill in row 1 of the HUD. */
@@ -139,6 +147,9 @@ fun ZenCanvasTopHud(
     onRequestKeyboard: () -> Unit = {},
     availableUpdateVersion: String? = null,
     onAcknowledgeUpdate: () -> Unit = {},
+    moshStatus: MoshHudStatus = MoshHudStatus(),
+    onRefreshPane: () -> Unit = {},
+    onRetryControlLane: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalBisonPalette.current
@@ -196,11 +207,14 @@ fun ZenCanvasTopHud(
                 isCompact = isCompact,
                 federatedAgents = federatedAgents,
                 availableUpdateVersion = availableUpdateVersion,
+                canRefreshFocusedPane = moshStatus.canRefreshFocusedPane,
+                isControlLaneOffline = moshStatus.isControlLaneOffline,
                 onAcknowledgeUpdate = onAcknowledgeUpdate,
                 onRequestKeyboard = onRequestKeyboard,
                 onSplitRight = onSplitRight,
                 onSplitDown = onSplitDown,
                 onTogglePaneZoom = onTogglePaneZoom,
+                onRefreshPane = onRefreshPane,
                 onClosePane = onClosePane,
                 onToggleAgentDrawer = onToggleAgentDrawer,
             )
@@ -210,12 +224,21 @@ fun ZenCanvasTopHud(
             TabAndPaneStrip(
                 selection = selection,
                 focusedPaneId = focusedPaneId,
+                paneMarks = moshStatus.paneMarks,
                 shortPaneLabels = isCompact,
                 onFocusTab = onFocusTab,
                 onNewTab = onNewTab,
                 onRenameTab = onRenameTab,
                 onCloseTab = onCloseTab,
                 onFocusPane = onFocusPane,
+            )
+        }
+
+        if (moshStatus.hasBannerContent) {
+            MoshPaneHeaderStrip(
+                moshStatus = moshStatus,
+                onRefreshPane = onRefreshPane,
+                onRetryControlLane = onRetryControlLane,
             )
         }
     }
@@ -370,7 +393,7 @@ private fun HostPill(
             )
             if (activeBackbone != null) {
                 Text(
-                    text = " · ${pollTimeText(activeBackbone)}",
+                    text = " · ${backboneLatencyText(activeBackbone)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.text.copy(alpha = 0.65f),
                     maxLines = 1,
@@ -585,11 +608,14 @@ private fun HudActions(
     isCompact: Boolean,
     federatedAgents: List<FederatedAgentItem>,
     availableUpdateVersion: String?,
+    canRefreshFocusedPane: Boolean,
+    isControlLaneOffline: Boolean,
     onAcknowledgeUpdate: () -> Unit,
     onRequestKeyboard: () -> Unit,
     onSplitRight: () -> Unit,
     onSplitDown: () -> Unit,
     onTogglePaneZoom: () -> Unit,
+    onRefreshPane: () -> Unit,
     onClosePane: () -> Unit,
     onToggleAgentDrawer: () -> Unit,
 ) {
@@ -684,6 +710,16 @@ private fun HudActions(
                         onTogglePaneZoom()
                     },
                 )
+                if (canRefreshFocusedPane) {
+                    DropdownMenuItem(
+                        text = { Text("↻ " + stringResource(Res.string.hud_pane_refresh), color = palette.accent) },
+                        onClick = {
+                            showSplitMenu = false
+                            onRefreshPane()
+                        },
+                        modifier = Modifier.testTag("hudRefreshPaneItem"),
+                    )
+                }
                 HorizontalDivider(color = palette.text.copy(alpha = 0.14f))
                 DropdownMenuItem(
                     text = { Text("✕ " + stringResource(Res.string.hud_pane_close), color = palette.red) },
@@ -698,6 +734,7 @@ private fun HudActions(
         AgentAttentionPill(
             isCompact = isCompact,
             federatedAgents = federatedAgents,
+            isStale = isControlLaneOffline,
             onClick = onToggleAgentDrawer,
         )
     }
@@ -708,6 +745,7 @@ private fun HudActions(
 private fun AgentAttentionPill(
     isCompact: Boolean,
     federatedAgents: List<FederatedAgentItem>,
+    isStale: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = LocalBisonPalette.current
@@ -733,7 +771,11 @@ private fun AgentAttentionPill(
     }
     val agentsLabel = stringResource(Res.string.hud_agents_pill_label)
 
-    HudPillSurface(tag = "hudAgentAttentionPill", onClick = onClick) {
+    HudPillSurface(
+        tag = "hudAgentAttentionPill",
+        onClick = onClick,
+        modifier = if (isStale) Modifier.alpha(0.55f) else Modifier,
+    ) {
         Row(
             modifier = Modifier
                 .border(1.2.dp, agentBorderColor, HudPillShape)
@@ -779,6 +821,7 @@ private fun AgentAttentionPill(
 private fun TabAndPaneStrip(
     selection: HudSelection,
     focusedPaneId: String?,
+    paneMarks: Map<String, MoshPaneStatusMark>,
     shortPaneLabels: Boolean,
     onFocusTab: (tabId: String) -> Unit,
     onNewTab: () -> Unit,
@@ -851,6 +894,7 @@ private fun TabAndPaneStrip(
                             pane = pane,
                             number = idx + 1,
                             isFocused = pane.paneId == focusedPaneId || pane.focused,
+                            paneMark = paneMarks[pane.paneId],
                             shortLabel = shortPaneLabels,
                             onFocusPane = onFocusPane,
                         )
@@ -928,11 +972,33 @@ private fun PanePill(
     pane: ClientShellPane,
     number: Int,
     isFocused: Boolean,
+    paneMark: MoshPaneStatusMark?,
     shortLabel: Boolean,
     onFocusPane: (paneId: String) -> Unit,
 ) {
     val palette = LocalBisonPalette.current
-    val label = if (shortLabel && !isFocused) "#$number" else "#$number ${pane.label.ifBlank { pane.paneId }}"
+    val baseLabel = if (shortLabel && !isFocused) "#$number" else "#$number ${pane.label.ifBlank { pane.paneId }}"
+    val markPrefix = when (paneMark) {
+        MoshPaneStatusMark.Mosh -> "🔒 "
+        MoshPaneStatusMark.Failed -> "! "
+        MoshPaneStatusMark.InUseElsewhere,
+        MoshPaneStatusMark.OverLimit,
+        MoshPaneStatusMark.UdpBlocked,
+        MoshPaneStatusMark.NotConfirmed,
+        -> "• "
+        null -> ""
+    }
+    val borderColor = when (paneMark) {
+        MoshPaneStatusMark.Failed -> palette.red
+        MoshPaneStatusMark.InUseElsewhere,
+        MoshPaneStatusMark.OverLimit,
+        MoshPaneStatusMark.UdpBlocked,
+        MoshPaneStatusMark.NotConfirmed,
+        -> palette.accent
+        MoshPaneStatusMark.Mosh,
+        null,
+        -> null
+    }
     HudPillSurface(
         tag = "hudPanePill_${pane.paneId}",
         onClick = { onFocusPane(pane.paneId) },
@@ -940,13 +1006,165 @@ private fun PanePill(
         corner = HudStripPillCorner,
     ) {
         Text(
-            text = label,
+            text = "$markPrefix$baseLabel",
             style = MaterialTheme.typography.labelSmall,
             color = if (isFocused) palette.terminalBg else palette.text,
             fontWeight = if (isFocused) FontWeight.Bold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier
+                .then(
+                    if (borderColor != null && !isFocused) {
+                        Modifier.border(1.dp, borderColor, HudStripPillShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 7.dp, vertical = 3.dp),
+        )
+    }
+}
+
+/**
+ * Pane header strip for Mosh transport marks: control lane state, stale reply age, focused pane size lock and
+ * transport marks, fallback reason, and the "Refresh pane" recovery action.
+ */
+@Composable
+private fun MoshPaneHeaderStrip(
+    moshStatus: MoshHudStatus,
+    onRefreshPane: () -> Unit,
+    onRetryControlLane: () -> Unit,
+) {
+    val palette = LocalBisonPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.terminalBg.copy(alpha = 0.72f))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .testTag("moshPaneHeaderStrip"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        moshStatus.controlLane?.let { lane ->
+            val laneColor = when (lane) {
+                MoshControlLaneDisplay.NeedsLogin -> palette.red
+                MoshControlLaneDisplay.Offline,
+                is MoshControlLaneDisplay.OfflineWithCause,
+                -> palette.accent
+            }
+            HudPillSurface(
+                tag = "moshControlLaneMark",
+                onClick = onRetryControlLane,
+                color = laneColor.copy(alpha = 0.16f),
+                corner = HudStripPillCorner,
+            ) {
+                Text(
+                    text = moshControlLaneText(lane),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = laneColor,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .border(1.dp, laneColor.copy(alpha = 0.45f), HudStripPillShape)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+        }
+
+        moshStatus.staleReplySeconds?.let { seconds ->
+            MoshStatusBadge(
+                text = lastReplyText(seconds),
+                color = palette.accent,
+                tag = "moshLastReplyMark",
+            )
+        }
+
+        moshStatus.focusedPaneMarks.forEach { mark ->
+            when (mark) {
+                MoshPaneMarkDisplay.SizeLock -> MoshStatusBadge(
+                    text = "🔒 ${moshPaneMarkText(mark)}",
+                    color = palette.text.copy(alpha = 0.78f),
+                    tag = "moshPaneSizeLockMark",
+                )
+
+                MoshPaneMarkDisplay.InUseElsewhere,
+                MoshPaneMarkDisplay.OverLimit,
+                is MoshPaneMarkDisplay.UdpBlocked,
+                -> MoshStatusBadge(
+                    text = moshPaneMarkText(mark),
+                    color = palette.accent,
+                    tag = "moshPaneStatusMark",
+                )
+
+                is MoshPaneMarkDisplay.Failed -> MoshStatusBadge(
+                    text = moshPaneMarkText(mark),
+                    color = palette.red,
+                    tag = "moshPaneStatusMark",
+                )
+
+                is MoshPaneMarkDisplay.NotConfirmed -> MoshStatusBadge(
+                    text = moshPaneMarkText(mark),
+                    color = palette.accent,
+                    tag = "moshPaneNotConfirmedMark",
+                )
+            }
+        }
+
+        moshStatus.fallbackReason?.let { reason ->
+            MoshStatusBadge(
+                text = reason,
+                color = palette.accent,
+                tag = "moshFallbackReasonMark",
+            )
+        }
+
+        if (moshStatus.canRefreshFocusedPane) {
+            HudPillSurface(
+                tag = "moshRefreshPaneButton",
+                onClick = onRefreshPane,
+                color = palette.panelBg,
+                corner = HudStripPillCorner,
+            ) {
+                Text(
+                    text = "↻ ${stringResource(Res.string.hud_pane_refresh)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .border(1.dp, palette.accent.copy(alpha = 0.35f), HudStripPillShape)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MoshStatusBadge(
+    text: String,
+    color: Color,
+    tag: String,
+) {
+    Surface(
+        shape = HudStripPillShape,
+        color = color.copy(alpha = 0.14f),
+        modifier = Modifier
+            .semantics(mergeDescendants = true) {}
+            .testTag(tag),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier
+                .border(1.dp, color.copy(alpha = 0.35f), HudStripPillShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
         )
     }
 }

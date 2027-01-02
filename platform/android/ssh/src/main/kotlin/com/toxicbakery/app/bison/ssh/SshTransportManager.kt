@@ -182,6 +182,8 @@ class SshTransportManager(
                 cellHeightPx = request.cellHeightPx,
             )
 
+            is SshRequest.RefreshPane -> refreshPane(request.machineId, request.paneId)
+
             is SshRequest.TriggerNetworkRoam -> onNetworkAvailable(request.machineId)
             // Only a HardwareKeySigner call puts a touch prompt, because only the call can stop when the user closes
             // the prompt. A prompt from a request has no owner, so the manager ignores it.
@@ -665,6 +667,14 @@ class SshTransportManager(
             tag = "Resize",
             message = "Set the viewport to ${cols}x$rows (cell=${cellWidthPx}x${cellHeightPx}px)",
         )
+    }
+
+    /** Sends a Mosh recovery resize to [paneId] on [machineId] so the server paints the screen again. */
+    suspend fun refreshPane(machineId: String, paneId: String): Boolean {
+        val resolvedPaneId = paneId.takeIf { it.isNotBlank() }
+            ?: paneSurfaceBus.surfaceFor(machineId)?.panes?.firstOrNull { it.focused }?.paneId
+            ?: return false
+        return moshUdpEngine.refresh(machineId, resolvedPaneId)
     }
 
     /**

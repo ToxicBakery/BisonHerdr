@@ -58,6 +58,7 @@ class ConfigureMachineViewModel(
         existing = machineStore.getMachine(machineId),
         keystoreKeySupport = keystoreKeySupport,
         hardwareKeysEnabled = featureFlags.hardwareSecurityKeys && hardwareKeySigner != null,
+        moshTransportEnabled = featureFlags.moshTransport,
     ).copy(canShowPublicKey = sshPublicKeyProvider != null),
 ), MachineViewModelDelegate by machineViewModelDelegate {
 
@@ -82,6 +83,8 @@ class ConfigureMachineViewModel(
         val portText: String = "22",
         val username: String = "",
         val transportMode: TransportMode = TransportMode.AutoPreferMosh,
+        /** True when [FeatureFlags.moshTransport] is on in this build and [TransportMode.MoshOnly] is selectable. */
+        val moshTransportEnabled: Boolean = false,
         val moshServerPath: String = "",
         val moshUdpPortRange: String = HostMachine.DEFAULT_MOSH_UDP_PORT_RANGE,
         val herdrSessionName: String = "",
@@ -149,6 +152,10 @@ class ConfigureMachineViewModel(
 
         val canSave: Boolean
             get() = hostname.isNotBlank() && username.isNotBlank() && parsedPort != null && isHerdrSessionNameValid
+
+        /** True when the user can select [mode] in this build. [TransportMode.MoshOnly] requires [moshTransportEnabled]. */
+        fun isTransportModeSelectable(mode: TransportMode): Boolean =
+            moshTransportEnabled || mode != TransportMode.MoshOnly
 
         /** The login methods that the screen offers. */
         val authChoices: List<AuthType>
@@ -261,7 +268,9 @@ class ConfigureMachineViewModel(
             is Event.UpdateHostname -> updateState { it.copy(hostname = event.hostname, validationError = null) }
             is Event.UpdatePort -> updateState { it.copy(portText = event.portText, validationError = null) }
             is Event.UpdateUsername -> updateState { it.copy(username = event.username, validationError = null) }
-            is Event.UpdateTransportMode -> updateState { it.copy(transportMode = event.mode) }
+            is Event.UpdateTransportMode -> updateState { current ->
+                if (current.isTransportModeSelectable(event.mode)) current.copy(transportMode = event.mode) else current
+            }
             is Event.UpdateMoshServerPath -> updateState { it.copy(moshServerPath = event.path) }
             is Event.UpdateMoshUdpPortRange -> updateState { it.copy(moshUdpPortRange = event.range) }
             is Event.UpdateHerdrSessionName -> updateState { it.copy(herdrSessionName = event.sessionName) }
@@ -699,6 +708,7 @@ class ConfigureMachineViewModel(
             existing: HostMachine?,
             keystoreKeySupport: KeystoreKeySupport = KeystoreKeySupport.AllAlgorithms,
             hardwareKeysEnabled: Boolean = false,
+            moshTransportEnabled: Boolean = false,
         ): State {
             val available = keystoreKeySupport.supportedAlgorithms
             if (existing == null) {
@@ -706,6 +716,7 @@ class ConfigureMachineViewModel(
                 return State(
                     id = machineId,
                     isEditingExisting = false,
+                    moshTransportEnabled = moshTransportEnabled,
                     keyAlgorithm = algorithm,
                     keystoreAlias = algorithm.defaultKeystoreAlias,
                     availableKeyAlgorithms = available,
@@ -733,6 +744,7 @@ class ConfigureMachineViewModel(
                 portText = existing.port.toString(),
                 username = existing.username,
                 transportMode = existing.transportMode,
+                moshTransportEnabled = moshTransportEnabled,
                 moshServerPath = existing.moshServerPath.orEmpty(),
                 moshUdpPortRange = existing.moshUdpPortRange,
                 herdrSessionName = existing.herdrSessionName.orEmpty(),

@@ -38,9 +38,27 @@
     <string name="transport_badge_ssh_tcp">SSH &#8226; TCP</string>
     <string name="transport_poll_time_ms">poll %1$d ms</string>
     <string name="transport_poll_time_unmeasured">poll &#8211;</string>
+    <string name="transport_rtt_time_ms">RTT %1$d ms</string>
+    <string name="transport_rtt_time_unmeasured">RTT &#8211;</string>
+    <string name="transport_last_reply_seconds">Last reply %1$d s ago</string>
     <string name="roaming_status_healthy">Connected</string>
     <string name="roaming_status_parked">Background Parked (0 B/s)</string>
     <string name="roaming_status_reconnecting">Reconnecting&#8230;</string>
+
+    <!-- Mosh Transport Marks and Actions -->
+    <string name="mosh_control_lane_offline">control lane offline</string>
+    <string name="mosh_control_lane_offline_cause">control lane offline: %1$s</string>
+    <string name="mosh_control_lane_needs_login">control lane needs login</string>
+    <string name="mosh_pane_size_lock">size set by this tablet</string>
+    <string name="mosh_pane_mark_in_use_elsewhere">pane in use on another device</string>
+    <string name="mosh_pane_mark_over_limit">Mosh session limit reached</string>
+    <string name="mosh_pane_mark_udp_blocked">UDP blocked</string>
+    <string name="mosh_pane_mark_failed">Mosh failed</string>
+    <string name="mosh_pane_mark_failed_reason">Mosh failed: %1$s</string>
+    <string name="mosh_pane_mark_not_confirmed_one">1 key was not confirmed</string>
+    <string name="mosh_pane_mark_not_confirmed">%1$d keys were not confirmed</string>
+    <string name="mosh_pane_mark_not_confirmed_some">keys were not confirmed</string>
+    <string name="hud_pane_refresh">Refresh pane</string>
 
     <!-- Slide-Over Federated Agent Command Center -->
     <string name="agent_drawer_title">Federated Agent Command Center</string>
@@ -87,11 +105,15 @@
     <string name="machine_field_username_label">SSH Username</string>
     <string name="machine_field_transport_mode_label">Transport Backbone</string>
     <string name="machine_transport_auto_prefer_mosh">Auto (SSH, Mosh planned)</string>
+    <string name="machine_transport_auto_prefer_mosh_enabled">Auto (prefer Mosh)</string>
     <string name="machine_transport_mosh_only">Mosh Only (not available in this version)</string>
+    <string name="machine_transport_mosh_only_enabled">Mosh Only</string>
     <string name="machine_transport_ssh_only">SSH Only</string>
     <string name="machine_field_mosh_path_label">Custom mosh-server Path (Optional)</string>
     <string name="machine_transport_mosh_planned_hint">This version connects each machine over SSH. Mosh UDP is planned for a later version. The app only checks if the host has mosh-server.</string>
+    <string name="machine_transport_mosh_enabled_hint">Auto tries Mosh UDP first and uses SSH when UDP fails. Mosh Only stops if UDP fails.</string>
     <string name="machine_field_mosh_ports_label">Mosh UDP Port Range (planned)</string>
+    <string name="machine_field_mosh_ports_label_enabled">Mosh UDP Port Range</string>
     <string name="machine_field_herdr_session_invalid">Use only the letters A to Z and a to z, the digits 0 to 9, dots, underscores, and hyphens. Use a maximum of 64 characters. Herdr does not accept the names . and .. alone.</string>
     <string name="machine_field_auth_method_label">Authentication Method</string>
     <string name="machine_auth_keystore">Android Keystore Key</string>

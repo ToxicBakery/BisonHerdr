@@ -225,8 +225,8 @@ fun ConnectingMachineScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             val backboneBadge = when (val bb = activeBackbone) {
-                                is ActiveBackbone.MoshUdp -> "MOSH UDP :${bb.udpPort} (${pollTimeText(bb)})"
-                                is ActiveBackbone.SshEndpoint -> "SSH (${pollTimeText(bb)})"
+                                is ActiveBackbone.MoshUdp -> "MOSH UDP :${bb.udpPort} (${backboneLatencyText(bb)})"
+                                is ActiveBackbone.SshEndpoint -> "SSH (${backboneLatencyText(bb)})"
                                 null -> progress.name
                             }
                             Text(
@@ -234,6 +234,19 @@ fun ConnectingMachineScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.accentInfo,
                                 fontFamily = FontFamily.Monospace,
+                            )
+                        }
+
+                        val fallbackReason = (activeBackbone as? ActiveBackbone.SshEndpoint)
+                            ?.fallbackReason
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                        if (fallbackReason != null) {
+                            Text(
+                                text = fallbackReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.fgMuted,
+                                modifier = Modifier.testTag("connecting-fallback-reason"),
                             )
                         }
 

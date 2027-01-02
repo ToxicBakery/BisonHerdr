@@ -242,6 +242,18 @@ class MoshUdpEngine(
         return connection.sendKeys(bytes) != null
     }
 
+    override suspend fun refresh(machineId: String, paneId: String): Boolean {
+        val state = machines[machineId] ?: return false
+        val connection = synchronized(state) { state.sessions[paneId]?.connection } ?: return false
+        connection.refresh()
+        sshDebugLog.record(
+            machineId = machineId,
+            tag = LOG_TAG,
+            message = "Sent Mosh recovery refresh to $paneId.",
+        )
+        return true
+    }
+
     override suspend fun resize(machineId: String, cols: UShort, rows: UShort): Boolean {
         val state = machines[machineId] ?: return false
         val targetCols = cols.toInt().coerceIn(MIN_VIEWPORT_COLS, MAX_VIEWPORT_COLS)

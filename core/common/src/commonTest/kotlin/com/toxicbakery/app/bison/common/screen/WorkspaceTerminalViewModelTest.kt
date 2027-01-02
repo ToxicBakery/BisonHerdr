@@ -19,6 +19,10 @@ import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
+import com.toxicbakery.app.bison.ssh.MoshControlLaneState
+import com.toxicbakery.app.bison.ssh.MoshMachineState
+import com.toxicbakery.app.bison.ssh.MoshPaneState
+import com.toxicbakery.app.bison.ssh.MoshPaneStatusMark
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.SemanticNotificationBus
 import com.toxicbakery.app.bison.ssh.SshRequest
@@ -800,6 +804,46 @@ class WorkspaceTerminalViewModelTest {
         // The IDs in the target are of the old machine.
         val state = viewModel.state.value.copy(nameTarget = NameTarget.Tab(tabId = "w2:t1", currentName = "1"))
         assertNull(state.withActiveMachine(GPU_RIG).nameTarget)
+    }
+
+    @Test
+    fun refreshPaneEmitsRefreshRequestForExplicitOrFocusedPane() = testScope.runTest {
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.RefreshPane())
+        assertEquals(SshRequest.RefreshPane(WORKBOX, viewModel.focusedPaneId()), nextRequest())
+
+        viewModel.onEvent(Event.RefreshPane("w1:p2"))
+        assertEquals(SshRequest.RefreshPane(WORKBOX, "w1:p2"), nextRequest())
+    }
+
+    @Test
+    fun retryControlLaneEmitsNetworkRoamForActiveMachine() = testScope.runTest {
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.RetryControlLane)
+        assertEquals(SshRequest.TriggerNetworkRoam(WORKBOX), nextRequest())
+    }
+
+    @Test
+    fun activeMoshStateFollowsTheActiveMachine() = testScope.runTest {
+        val workboxMosh = MoshMachineState(
+            controlLane = MoshControlLaneState.NeedsLogin,
+            paneStates = mapOf("w1:p1" to MoshPaneState(MoshPaneStatusMark.Mosh)),
+        )
+        val gpuMosh = MoshMachineState(
+            controlLane = MoshControlLaneState.Offline,
+            controlLaneCause = "timeout",
+            paneStates = mapOf("w2:p1" to MoshPaneState(MoshPaneStatusMark.InUseElsewhere)),
+        )
+        stateManager.setMoshMachineState(WORKBOX, workboxMosh)
+        stateManager.setMoshMachineState(GPU_RIG, gpuMosh)
+        val viewModel = viewModel()
+
+        assertEquals(workboxMosh, viewModel.activeMoshState.value)
+
+        viewModel.onEvent(Event.SwitchMachine(GPU_RIG))
+        assertEquals(gpuMosh, viewModel.activeMoshState.value)
     }
 
     private fun agentItem(machineId: String) = FederatedAgentItem(

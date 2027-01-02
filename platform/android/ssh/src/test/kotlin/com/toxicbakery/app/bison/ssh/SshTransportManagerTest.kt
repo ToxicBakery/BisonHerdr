@@ -764,6 +764,16 @@ class SshTransportManagerTest {
         )
     }
 
+    @Test
+    fun refreshPaneRequestReturnsFalseWhenNoMoshSessionIsActive() = runTest {
+        val backend = RecordingSshBackend()
+        val manager = manager(backend)
+        connectAll(manager, backend, lanBox)
+
+        assertFalse(manager.refreshPane(lanBox.id, "w1:p1"))
+        manager.handleRequest(SshRequest.RefreshPane(lanBox.id, "w1:p1"))
+    }
+
     private fun knownHost(fingerprint: String): KnownHost = KnownHost(
         host = "192.168.1.42",
         port = 22,

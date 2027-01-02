@@ -61,6 +61,8 @@ interface MachineViewModelDelegate {
         cellWidthPx: Int = 18,
         cellHeightPx: Int = 36,
     )
+    suspend fun refreshPane(machineId: String, paneId: String)
+    suspend fun triggerNetworkRoam(machineId: String)
 }
 
 class MachineViewModelDelegateImpl(
@@ -222,6 +224,14 @@ class MachineViewModelDelegateImpl(
                 cellHeightPx = cellHeightPx,
             )
         )
+    }
+
+    override suspend fun refreshPane(machineId: String, paneId: String) {
+        sshRequestManager.emit(SshRequest.RefreshPane(machineId = machineId, paneId = paneId))
+    }
+
+    override suspend fun triggerNetworkRoam(machineId: String) {
+        sshRequestManager.emit(SshRequest.TriggerNetworkRoam(machineId = machineId))
     }
 
     private suspend fun sendEndpointCommand(machineId: String, request: ClientShellEndpointRequest) {

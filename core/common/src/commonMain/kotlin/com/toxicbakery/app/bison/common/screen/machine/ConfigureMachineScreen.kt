@@ -74,10 +74,15 @@ import com.toxicbakery.app.bison.resources.machine_auth_password
 import com.toxicbakery.app.bison.resources.machine_bastion_credentials_hint
 import com.toxicbakery.app.bison.resources.machine_bastion_host_name_hint
 import com.toxicbakery.app.bison.resources.machine_field_herdr_session_invalid
+import com.toxicbakery.app.bison.resources.machine_field_mosh_path_label
 import com.toxicbakery.app.bison.resources.machine_field_mosh_ports_label
+import com.toxicbakery.app.bison.resources.machine_field_mosh_ports_label_enabled
 import com.toxicbakery.app.bison.resources.machine_field_transport_mode_label
 import com.toxicbakery.app.bison.resources.machine_transport_auto_prefer_mosh
+import com.toxicbakery.app.bison.resources.machine_transport_auto_prefer_mosh_enabled
+import com.toxicbakery.app.bison.resources.machine_transport_mosh_enabled_hint
 import com.toxicbakery.app.bison.resources.machine_transport_mosh_only
+import com.toxicbakery.app.bison.resources.machine_transport_mosh_only_enabled
 import com.toxicbakery.app.bison.resources.machine_transport_mosh_planned_hint
 import com.toxicbakery.app.bison.resources.machine_transport_ssh_only
 import org.jetbrains.compose.resources.stringResource
@@ -248,7 +253,7 @@ fun ConfigureMachineScreen(
                     }
                 }
 
-                // 2. Transport selection. This version has no Mosh transport (issue #22).
+                // 2. Transport selection
                 SectionCard(title = stringResource(Res.string.machine_field_transport_mode_label)) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -256,8 +261,16 @@ fun ConfigureMachineScreen(
                     ) {
                         TransportMode.entries.forEach { mode ->
                             val label = when (mode) {
-                                TransportMode.AutoPreferMosh -> Res.string.machine_transport_auto_prefer_mosh
-                                TransportMode.MoshOnly -> Res.string.machine_transport_mosh_only
+                                TransportMode.AutoPreferMosh -> if (state.moshTransportEnabled) {
+                                    Res.string.machine_transport_auto_prefer_mosh_enabled
+                                } else {
+                                    Res.string.machine_transport_auto_prefer_mosh
+                                }
+                                TransportMode.MoshOnly -> if (state.moshTransportEnabled) {
+                                    Res.string.machine_transport_mosh_only_enabled
+                                } else {
+                                    Res.string.machine_transport_mosh_only
+                                }
                                 TransportMode.SshEndpointOnly -> Res.string.machine_transport_ssh_only
                             }
                             FilterChip(
@@ -265,9 +278,9 @@ fun ConfigureMachineScreen(
                                 onClick = {
                                     viewModel.onEvent(ConfigureMachineViewModel.Event.UpdateTransportMode(mode))
                                 },
-                                // Mosh is not available in this version (issue #22), so the user cannot select it.
-                                enabled = mode != TransportMode.MoshOnly,
+                                enabled = state.isTransportModeSelectable(mode),
                                 label = { Text(stringResource(label)) },
+                                modifier = Modifier.testTag("transportMode_${mode.name}"),
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = palette.accentPrimary.copy(alpha = 0.22f),
                                     selectedLabelColor = palette.accentPrimary,
@@ -276,7 +289,13 @@ fun ConfigureMachineScreen(
                         }
                     }
                     Text(
-                        text = stringResource(Res.string.machine_transport_mosh_planned_hint),
+                        text = stringResource(
+                            if (state.moshTransportEnabled) {
+                                Res.string.machine_transport_mosh_enabled_hint
+                            } else {
+                                Res.string.machine_transport_mosh_planned_hint
+                            },
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -290,7 +309,17 @@ fun ConfigureMachineScreen(
                             onValueChange = {
                                 viewModel.onEvent(ConfigureMachineViewModel.Event.UpdateMoshUdpPortRange(it))
                             },
-                            label = { Text(stringResource(Res.string.machine_field_mosh_ports_label)) },
+                            label = {
+                                Text(
+                                    stringResource(
+                                        if (state.moshTransportEnabled) {
+                                            Res.string.machine_field_mosh_ports_label_enabled
+                                        } else {
+                                            Res.string.machine_field_mosh_ports_label
+                                        },
+                                    ),
+                                )
+                            },
                             placeholder = { Text("60000:61000") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
@@ -310,6 +339,20 @@ fun ConfigureMachineScreen(
                             },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (state.moshTransportEnabled) {
+                        OutlinedTextField(
+                            value = state.moshServerPath,
+                            onValueChange = {
+                                viewModel.onEvent(ConfigureMachineViewModel.Event.UpdateMoshServerPath(it))
+                            },
+                            label = { Text(stringResource(Res.string.machine_field_mosh_path_label)) },
+                            placeholder = { Text("mosh-server") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("moshServerPathField"),
                         )
                     }
                 }
