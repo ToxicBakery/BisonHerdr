@@ -78,9 +78,6 @@ interface AgentActionDelegate {
     /** Sends one key, with `pane.send_keys` or as the terminal bytes of the key. */
     suspend fun sendKeyEvent(machineId: String, paneId: String, keyEvent: ClientKeyEvent)
 
-    /** Sends the Herdr key name [chord], for example `ctrl+c`. See [ClientPaneInputEvent.KeyChord]. */
-    suspend fun sendKeyChord(machineId: String, paneId: String, chord: String)
-
     /** Sends [text] as typed input. See [ClientPaneInputEvent.TextCommit]. */
     suspend fun sendLiteralText(machineId: String, paneId: String, text: String)
 
@@ -193,16 +190,6 @@ class AgentActionDelegateImpl(
                 machineId = machineId,
                 paneId = paneId,
                 event = ClientPaneInputEvent.Key(keyEvent),
-            )
-        )
-    }
-
-    override suspend fun sendKeyChord(machineId: String, paneId: String, chord: String) {
-        sshRequestManager.emit(
-            SshRequest.SendPaneInput(
-                machineId = machineId,
-                paneId = paneId,
-                event = ClientPaneInputEvent.KeyChord(chord),
             )
         )
     }

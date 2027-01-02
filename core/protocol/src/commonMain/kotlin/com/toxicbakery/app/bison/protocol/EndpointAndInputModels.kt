@@ -57,8 +57,8 @@ sealed interface ClientPaneInputEvent {
     data class Key(val event: ClientKeyEvent) : ClientPaneInputEvent
 
     /**
-     * A character with modifier keys, as a Herdr key name, for example `ctrl+a`. Use [Key] for a key that has a
-     * [ClientKeyCode]. The SSH client sends the two kinds with `pane.send_keys`, in the typed order with the text.
+     * A legacy character chord as a Herdr key name, for example `ctrl+a`. Kept for old JSON. New input uses [Key] with
+     * [ClientKeyCode.Character] or a named [ClientKeyCode].
      */
     @Serializable
     @SerialName("key_chord")
@@ -94,7 +94,23 @@ data class ClientKeyEvent(
     val alt: Boolean = false,
     val shift: Boolean = false,
     val superKey: Boolean = false,
-)
+    val character: String? = null,
+) {
+    /**
+     * Returns the character of this key when [code] is [ClientKeyCode.Character] or a legacy letter code, else null.
+     */
+    val resolvedCharacter: String?
+        get() = when (code) {
+            ClientKeyCode.Character -> character?.takeIf { it.isNotEmpty() }
+            ClientKeyCode.CharC -> "c"
+            ClientKeyCode.CharB -> "b"
+            ClientKeyCode.CharD -> "d"
+            ClientKeyCode.CharZ -> "z"
+            ClientKeyCode.CharY -> "y"
+            ClientKeyCode.CharN -> "n"
+            else -> null
+        }
+}
 
 @Serializable
 enum class ClientKeyCode {
@@ -109,6 +125,9 @@ enum class ClientKeyCode {
 
     @SerialName("backspace")
     Backspace,
+
+    @SerialName("space")
+    Space,
 
     @SerialName("up")
     Up,
@@ -139,6 +158,46 @@ enum class ClientKeyCode {
 
     @SerialName("insert")
     Insert,
+
+    @SerialName("f1")
+    F1,
+
+    @SerialName("f2")
+    F2,
+
+    @SerialName("f3")
+    F3,
+
+    @SerialName("f4")
+    F4,
+
+    @SerialName("f5")
+    F5,
+
+    @SerialName("f6")
+    F6,
+
+    @SerialName("f7")
+    F7,
+
+    @SerialName("f8")
+    F8,
+
+    @SerialName("f9")
+    F9,
+
+    @SerialName("f10")
+    F10,
+
+    @SerialName("f11")
+    F11,
+
+    @SerialName("f12")
+    F12,
+
+    /** A character key whose text is in [ClientKeyEvent.character]. */
+    @SerialName("char")
+    Character,
 
     @SerialName("char_c")
     CharC,

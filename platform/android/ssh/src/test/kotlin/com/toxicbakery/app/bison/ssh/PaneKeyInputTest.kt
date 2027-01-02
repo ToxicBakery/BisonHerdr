@@ -142,25 +142,143 @@ class PaneKeyInputTest {
     @Test
     fun eachKeyWithEachModifierHasAFormThatHerdrAccepts() {
         val flags = listOf(false, true)
-        for (code in ClientKeyCode.entries) for (ctrl in flags) for (alt in flags) for (shift in flags) {
-            val event = key(code, ctrl = ctrl, alt = alt, shift = shift)
-            when (val input = assertNotNull(HerdrKeys.encode(event), "No form for $event")) {
-                is HerdrKeyInput.Named -> assertTrue(HerdrKeys.isSupportedName(input.spec), input.spec)
-                is HerdrKeyInput.Raw -> assertTrue(input.bytes.startsWith("$ESC["), input.bytes)
+        for (code in ClientKeyCode.entries) {
+            val character = if (code == ClientKeyCode.Character) "a" else null
+            for (ctrl in flags) for (alt in flags) for (shift in flags) for (superKey in flags) {
+                val event = key(code, ctrl = ctrl, alt = alt, shift = shift, superKey = superKey, character = character)
+                when (val input = assertNotNull(HerdrKeys.encode(event), "No form for $event")) {
+                    is HerdrKeyInput.Named -> assertTrue(HerdrKeys.isSupportedName(input.spec), input.spec)
+                    is HerdrKeyInput.Raw -> assertTrue(input.bytes.startsWith("$ESC["), input.bytes)
+                }
             }
         }
         assertEquals(HerdrKeyInput.Named("Enter"), HerdrKeys.encode(key(ClientKeyCode.Enter)))
         assertEquals(HerdrKeyInput.Named("Esc"), HerdrKeys.encode(key(ClientKeyCode.Escape)))
+        assertEquals(HerdrKeyInput.Named("Space"), HerdrKeys.encode(key(ClientKeyCode.Space)))
         assertEquals(HerdrKeyInput.Named("shift+Tab"), HerdrKeys.encode(key(ClientKeyCode.Tab, shift = true)))
         assertEquals(
             HerdrKeyInput.Named("ctrl+alt+Right"),
             HerdrKeys.encode(key(ClientKeyCode.Right, ctrl = true, alt = true)),
         )
-        // The client sends no shift with a letter key.
         assertEquals(
-            HerdrKeyInput.Named("ctrl+c"),
+            HerdrKeyInput.Named("ctrl+shift+c"),
             HerdrKeys.encode(key(ClientKeyCode.CharC, ctrl = true, shift = true)),
         )
+    }
+
+    @Test
+    fun spaceFunctionKeysAndCharacterEventsMapToSupportedHerdrKeyNames() {
+        val functionKeys = listOf(
+            ClientKeyCode.F1 to "F1",
+            ClientKeyCode.F2 to "F2",
+            ClientKeyCode.F3 to "F3",
+            ClientKeyCode.F4 to "F4",
+            ClientKeyCode.F5 to "F5",
+            ClientKeyCode.F6 to "F6",
+            ClientKeyCode.F7 to "F7",
+            ClientKeyCode.F8 to "F8",
+            ClientKeyCode.F9 to "F9",
+            ClientKeyCode.F10 to "F10",
+            ClientKeyCode.F11 to "F11",
+            ClientKeyCode.F12 to "F12",
+        )
+        for ((code, name) in functionKeys) {
+            assertEquals(HerdrKeyInput.Named(name), HerdrKeys.encode(key(code)))
+            assertEquals(
+                HerdrKeyInput.Named("ctrl+shift+$name"),
+                HerdrKeys.encode(key(code, ctrl = true, shift = true)),
+            )
+        }
+
+        assertEquals(HerdrKeyInput.Named("Space"), HerdrKeys.encode(key(ClientKeyCode.Space)))
+        assertEquals(HerdrKeyInput.Named("ctrl+Space"), HerdrKeys.encode(key(ClientKeyCode.Space, ctrl = true)))
+        assertEquals(
+            HerdrKeyInput.Named("alt+shift+b"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, alt = true, shift = true, character = "b")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("super+x"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, superKey = true, character = "x")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+Space"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = " ")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("shift+Tab"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, shift = true, character = "\t")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+Enter"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = "\n")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+plus"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = "+")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+/"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = "/")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+["),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = "[")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+é"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = "é")),
+        )
+        assertEquals(
+            HerdrKeyInput.Named("ctrl+\uD83D\uDE00"),
+            HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = "\uD83D\uDE00")),
+        )
+    }
+
+    @Test
+    fun invalidCharacterKeyEventsReturnNull() {
+        val invalid = listOf(null, "", "ab", "c ", " c", "\u0000", "\u0007", "\u007f")
+        for (value in invalid) {
+            assertNull(HerdrKeys.encode(key(ClientKeyCode.Character, ctrl = true, character = value)), "\"$value\"")
+        }
+    }
+
+    @Test
+    fun coalescedInputCommandsIncludeNewKeyEventsInOrder() {
+        val unsupported = mutableListOf<ClientPaneInputEvent>()
+        val invalid = ClientPaneInputEvent.Key(key(ClientKeyCode.Character, ctrl = true, character = null))
+        val lines = client(FakeHerdr()).buildCoalescedInputCommands(
+            batch = listOf(
+                text("ls"),
+                RealHerdrSshClient.PendingPaneInput(
+                    seq = 0L,
+                    paneId = PANE,
+                    event = ClientPaneInputEvent.Key(key(ClientKeyCode.Space, ctrl = true)),
+                ),
+                RealHerdrSshClient.PendingPaneInput(
+                    seq = 0L,
+                    paneId = PANE,
+                    event = ClientPaneInputEvent.Key(key(ClientKeyCode.F5)),
+                ),
+                RealHerdrSshClient.PendingPaneInput(
+                    seq = 0L,
+                    paneId = PANE,
+                    event = ClientPaneInputEvent.Key(key(ClientKeyCode.Character, ctrl = true, character = "+")),
+                ),
+                RealHerdrSshClient.PendingPaneInput(seq = 0L, paneId = PANE, event = invalid),
+                keyInput(ClientKeyCode.Home),
+            ),
+            onUnsupportedKey = { unsupported += it },
+        )
+
+        assertEquals(
+            listOf(
+                InputRequest("pane.send_text", text = "ls"),
+                InputRequest("pane.send_keys", keys = listOf("ctrl+Space", "F5", "ctrl+plus")),
+                InputRequest("pane.send_text", text = "$ESC[H"),
+            ),
+            lines.map { inputRequest(it.ndjsonLine) },
+        )
+        assertEquals(listOf<ClientPaneInputEvent>(invalid), unsupported)
     }
 
     @Test
@@ -648,7 +766,16 @@ class PaneKeyInputTest {
             ctrl: Boolean = false,
             alt: Boolean = false,
             shift: Boolean = false,
-        ) = ClientKeyEvent(code = code, ctrl = ctrl, alt = alt, shift = shift)
+            superKey: Boolean = false,
+            character: String? = null,
+        ) = ClientKeyEvent(
+            code = code,
+            ctrl = ctrl,
+            alt = alt,
+            shift = shift,
+            superKey = superKey,
+            character = character,
+        )
 
         fun keyInput(code: ClientKeyCode) =
             RealHerdrSshClient.PendingPaneInput(seq = 0L, paneId = PANE, event = ClientPaneInputEvent.Key(key(code)))

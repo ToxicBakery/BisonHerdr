@@ -1,6 +1,8 @@
 package com.toxicbakery.app.bison.common.terminal
 
 import com.toxicbakery.app.bison.common.theme.BisonThemes
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientKeyEvent
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -47,6 +49,38 @@ class ModifierKeyStateTest {
         assertEquals("ctrl+plus", ctrl.formatKeyChord("+"))
         val ctrlAlt = ctrl.onSingleTap(TerminalModifierKey.Alt)
         assertEquals("ctrl+alt+space", ctrlAlt.formatKeyChord(" "))
+    }
+
+    @Test
+    fun keyEventHelpersKeepTheActiveModifiersAndMapSpecialCharacters() {
+        val ctrlAlt = ModifierKeyState()
+            .onSingleTap(TerminalModifierKey.Ctrl)
+            .onSingleTap(TerminalModifierKey.Alt)
+
+        assertEquals(
+            ClientKeyEvent(code = ClientKeyCode.F5, ctrl = true, alt = true),
+            ctrlAlt.keyEvent(ClientKeyCode.F5),
+        )
+        assertEquals(
+            ClientKeyEvent(code = ClientKeyCode.Space, ctrl = true, alt = true),
+            ctrlAlt.keyEventForCharacter(" "),
+        )
+        assertEquals(
+            ClientKeyEvent(code = ClientKeyCode.Tab, ctrl = true, alt = true),
+            ctrlAlt.keyEventForCharacter("\t"),
+        )
+        assertEquals(
+            ClientKeyEvent(code = ClientKeyCode.Enter, ctrl = true, alt = true),
+            ctrlAlt.keyEventForCharacter("\n"),
+        )
+        assertEquals(
+            ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, alt = true, character = "c"),
+            ctrlAlt.keyEventForCharacter("C"),
+        )
+        assertEquals(
+            ClientKeyEvent(code = ClientKeyCode.Character, ctrl = true, alt = true, character = "+"),
+            ctrlAlt.keyEventForCharacter("+"),
+        )
     }
 
     @Test

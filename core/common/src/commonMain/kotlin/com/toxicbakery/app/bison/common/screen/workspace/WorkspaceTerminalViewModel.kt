@@ -625,7 +625,7 @@ class WorkspaceTerminalViewModel(
         val targetMachineId = currentState.activeMachineId
         val paneId = focusedPaneId()
         val mods = currentState.modifierKeyState
-        val chord = mods.formatKeyChord(keyLabel)
+        val keyEvent = quickKeyEvent(keyLabel, mods)
         updateState {
             it.copy(
                 modifierKeyState = mods.consumeOneShot(),
@@ -634,54 +634,10 @@ class WorkspaceTerminalViewModel(
             )
         }
         viewModelScope.launch {
-            when (keyLabel.uppercase()) {
-                "ESC" -> sendKeyEvent(
-                    targetMachineId,
-                    paneId,
-                    ClientKeyEvent(
-                        code = ClientKeyCode.Escape,
-                        ctrl = mods.ctrl.isActive,
-                        alt = mods.alt.isActive,
-                        shift = mods.shift.isActive,
-                    ),
-                )
-                "TAB" -> sendKeyEvent(
-                    targetMachineId,
-                    paneId,
-                    ClientKeyEvent(
-                        code = ClientKeyCode.Tab,
-                        ctrl = mods.ctrl.isActive,
-                        alt = mods.alt.isActive,
-                        shift = mods.shift.isActive,
-                    ),
-                )
-                "^C" -> sendKeyEvent(
-                    targetMachineId,
-                    paneId,
-                    ClientKeyEvent(
-                        code = ClientKeyCode.CharC,
-                        ctrl = true,
-                        alt = mods.alt.isActive,
-                        shift = mods.shift.isActive,
-                    ),
-                )
-                "^B" -> sendKeyEvent(
-                    targetMachineId,
-                    paneId,
-                    ClientKeyEvent(
-                        code = ClientKeyCode.CharB,
-                        ctrl = true,
-                        alt = mods.alt.isActive,
-                        shift = mods.shift.isActive,
-                    ),
-                )
-                else -> {
-                    if (mods.hasActiveModifiers || keyLabel.startsWith("^")) {
-                        sendKeyChord(targetMachineId, paneId, chord)
-                    } else {
-                        sendLiteralText(targetMachineId, paneId, keyLabel)
-                    }
-                }
+            if (keyEvent != null) {
+                sendKeyEvent(targetMachineId, paneId, keyEvent)
+            } else {
+                sendLiteralText(targetMachineId, paneId, keyLabel)
             }
         }
     }
@@ -694,20 +650,12 @@ class WorkspaceTerminalViewModel(
         updateState { it.copy(modifierKeyState = mods.consumeOneShot(), selectionRange = null) }
         val active = mods.with(held)
         viewModelScope.launch {
-            sendKeyEvent(
-                targetMachineId,
-                paneId,
-                ClientKeyEvent(
-                    code = keyCode,
-                    ctrl = active.ctrl.isActive,
-                    alt = active.alt.isActive,
-                    shift = active.shift.isActive,
-                ),
-            )
+            sendKeyEvent(targetMachineId, paneId, active.keyEvent(keyCode))
         }
     }
 
     private fun handleKeyChord(character: String, held: HeldModifiers) {
+        if (!character.isSingleCodePoint()) return
         val currentState = state.value
         val targetMachineId = currentState.activeMachineId
         val paneId = focusedPaneId()
@@ -719,8 +667,9 @@ class WorkspaceTerminalViewModel(
                 isTypingHudFaded = appSettings.value.autoFadeHudWhileTyping,
             )
         }
+        val active = mods.with(held)
         viewModelScope.launch {
-            sendKeyChord(targetMachineId, paneId, mods.with(held).formatKeyChord(character))
+            sendKeyEvent(targetMachineId, paneId, active.keyEventForCharacter(character))
         }
     }
 
@@ -731,16 +680,7 @@ class WorkspaceTerminalViewModel(
         val mods = currentState.modifierKeyState
         updateState { it.copy(modifierKeyState = mods.consumeOneShot(), selectionRange = null) }
         viewModelScope.launch {
-            sendKeyEvent(
-                targetMachineId,
-                paneId,
-                ClientKeyEvent(
-                    code = ClientKeyCode.Enter,
-                    ctrl = mods.ctrl.isActive,
-                    alt = mods.alt.isActive,
-                    shift = mods.shift.isActive,
-                ),
-            )
+            sendKeyEvent(targetMachineId, paneId, mods.keyEvent(ClientKeyCode.Enter))
         }
     }
 
@@ -759,19 +699,9 @@ class WorkspaceTerminalViewModel(
         }
         viewModelScope.launch {
             if (text == "\n" || text == "\r") {
-                sendKeyEvent(
-                    targetMachineId,
-                    paneId,
-                    ClientKeyEvent(
-                        code = ClientKeyCode.Enter,
-                        ctrl = mods.ctrl.isActive,
-                        alt = mods.alt.isActive,
-                        shift = mods.shift.isActive,
-                    ),
-                )
-            } else if (mods.hasActiveModifiers && text.length == 1) {
-                val chord = mods.formatKeyChord(text)
-                sendKeyChord(targetMachineId, paneId, chord)
+                sendKeyEvent(targetMachineId, paneId, mods.keyEvent(ClientKeyCode.Enter))
+            } else if (mods.hasActiveModifiers && text.isSingleCodePoint()) {
+                sendKeyEvent(targetMachineId, paneId, mods.keyEventForCharacter(text))
             } else {
                 sendLiteralText(targetMachineId, paneId, text)
             }
@@ -866,4 +796,56 @@ class WorkspaceTerminalViewModel(
             )
         }
     }
+}
+
+/**
+ * Returns the [ClientKeyEvent] for a key bar button [keyLabel] with the modifiers [mods], or null when the button
+ * sends literal text.
+ */
+internal fun quickKeyEvent(keyLabel: String, mods: ModifierKeyState): ClientKeyEvent? {
+    namedQuickKeyCode(keyLabel)?.let { return mods.keyEvent(it) }
+    if (keyLabel.startsWith("^") && keyLabel.length == 2) {
+        return mods.with(HeldModifiers(ctrl = true)).keyEventForCharacter(keyLabel.substring(1))
+    }
+    if (mods.hasActiveModifiers && keyLabel.isSingleCodePoint()) {
+        return mods.keyEventForCharacter(keyLabel)
+    }
+    return null
+}
+
+private fun namedQuickKeyCode(keyLabel: String): ClientKeyCode? = when (keyLabel.uppercase()) {
+    "ESC", "ESCAPE" -> ClientKeyCode.Escape
+    "TAB" -> ClientKeyCode.Tab
+    "ENTER", "RETURN" -> ClientKeyCode.Enter
+    "BACKSPACE", "BS" -> ClientKeyCode.Backspace
+    "SPACE" -> ClientKeyCode.Space
+    "UP" -> ClientKeyCode.Up
+    "DOWN" -> ClientKeyCode.Down
+    "LEFT" -> ClientKeyCode.Left
+    "RIGHT" -> ClientKeyCode.Right
+    "HOME" -> ClientKeyCode.Home
+    "END" -> ClientKeyCode.End
+    "PGUP", "PAGEUP", "PAGE_UP" -> ClientKeyCode.PageUp
+    "PGDN", "PAGEDOWN", "PAGE_DOWN" -> ClientKeyCode.PageDown
+    "DEL", "DELETE" -> ClientKeyCode.Delete
+    "INS", "INSERT" -> ClientKeyCode.Insert
+    "F1" -> ClientKeyCode.F1
+    "F2" -> ClientKeyCode.F2
+    "F3" -> ClientKeyCode.F3
+    "F4" -> ClientKeyCode.F4
+    "F5" -> ClientKeyCode.F5
+    "F6" -> ClientKeyCode.F6
+    "F7" -> ClientKeyCode.F7
+    "F8" -> ClientKeyCode.F8
+    "F9" -> ClientKeyCode.F9
+    "F10" -> ClientKeyCode.F10
+    "F11" -> ClientKeyCode.F11
+    "F12" -> ClientKeyCode.F12
+    else -> null
+}
+
+private fun String.isSingleCodePoint(): Boolean = when (length) {
+    1 -> !this[0].isSurrogate()
+    2 -> this[0].isHighSurrogate() && this[1].isLowSurrogate()
+    else -> false
 }

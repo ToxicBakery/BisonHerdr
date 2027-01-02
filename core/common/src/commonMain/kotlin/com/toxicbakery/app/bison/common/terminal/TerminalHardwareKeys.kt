@@ -115,6 +115,18 @@ internal fun terminalSpecialKey(key: Key): ClientKeyCode? = when (key) {
     Key.MoveEnd -> ClientKeyCode.End
     Key.PageUp -> ClientKeyCode.PageUp
     Key.PageDown -> ClientKeyCode.PageDown
+    Key.F1 -> ClientKeyCode.F1
+    Key.F2 -> ClientKeyCode.F2
+    Key.F3 -> ClientKeyCode.F3
+    Key.F4 -> ClientKeyCode.F4
+    Key.F5 -> ClientKeyCode.F5
+    Key.F6 -> ClientKeyCode.F6
+    Key.F7 -> ClientKeyCode.F7
+    Key.F8 -> ClientKeyCode.F8
+    Key.F9 -> ClientKeyCode.F9
+    Key.F10 -> ClientKeyCode.F10
+    Key.F11 -> ClientKeyCode.F11
+    Key.F12 -> ClientKeyCode.F12
     else -> null
 }
 

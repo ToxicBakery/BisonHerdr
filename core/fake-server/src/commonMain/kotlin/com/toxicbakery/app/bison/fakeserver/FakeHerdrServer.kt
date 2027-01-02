@@ -10,6 +10,8 @@ import com.toxicbakery.app.bison.model.SshAuthMethod
 import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.CellData
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
+import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellCommand
 import com.toxicbakery.app.bison.protocol.ClientShellPane
@@ -971,16 +973,25 @@ class FakeHerdrServer(
     ): Boolean {
         if (!enabled) return false
         val state = machineStates[machineId] ?: return false
+        val decodedEvent = runCatching {
+            json.decodeFromString(ClientPaneInputEvent.serializer(), inputJson)
+        }.getOrNull()
+        val keyEvent = (decodedEvent as? ClientPaneInputEvent.Key)?.event
         val lower = inputJson.lowercase()
 
         when {
-            lower.contains("\"enter\"") ||
+            keyEvent?.code == ClientKeyCode.Enter ||
+                (keyEvent?.resolvedCharacter?.equals("y", ignoreCase = true) == true && !keyEvent.ctrl) ||
+                lower.contains("\"enter\"") ||
                 lower.contains("char_y") ||
                 lower.contains("approve") -> {
                 resolveAgentPermissionPrompt(machineId, state, paneId, approved = true)
             }
 
-            lower.contains("\"escape\"") ||
+            keyEvent?.code == ClientKeyCode.Escape ||
+                (keyEvent?.resolvedCharacter?.equals("n", ignoreCase = true) == true && !keyEvent.ctrl) ||
+                (keyEvent?.resolvedCharacter?.equals("c", ignoreCase = true) == true && keyEvent.ctrl) ||
+                lower.contains("\"escape\"") ||
                 lower.contains("char_n") ||
                 lower.contains("reject") ||
                 lower.contains("char_c") ||

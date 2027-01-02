@@ -417,7 +417,7 @@ The app uses the **Design 2 ("Zen Canvas")** architecture: **the full-bleed hard
    - A drag with the primary button selects text. The secondary button selects the word and shows the actions. The wheel or a two-finger swipe scrolls the pane below the pointer.
    - `Ctrl+Shift+C` or `Ctrl+Insert` copies, and `Ctrl+C` copies only during a selection. `Ctrl+V`, `Ctrl+Shift+V`, or `Shift+Insert` pastes. `Esc` closes the selection.
    - The keys of a hardware keyboard go to the terminal before the software keyboard gets them (`TerminalHardwareKeys.kt`). If not, the software keyboard can return the keys on two paths, and the letters of fast input change places.
-   - `Ctrl` or `Alt` with a character is a `ClientPaneInputEvent.KeyChord`, for example `ctrl+c`. It goes in the same queue as the typed text, so it keeps its place. A special key, for example an arrow, also keeps its `Ctrl`, `Alt`, and `Shift`.
+   - `Ctrl` or `Alt` with a character is a `ClientPaneInputEvent.Key` with `ClientKeyCode.Character` or `ClientKeyCode.Space`. It goes in the same queue as the typed text, so it keeps its place. A special key, for example an arrow or F1 to F12, also keeps its `Ctrl`, `Alt`, and `Shift`.
 
 ---
 
