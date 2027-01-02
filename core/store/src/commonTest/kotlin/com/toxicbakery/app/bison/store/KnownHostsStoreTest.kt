@@ -153,4 +153,26 @@ class KnownHostsStoreTest {
         assertEquals("devbox.local:22", entry(host = "devbox.local").hostPort)
         assertEquals("[fd7a:115c:a1e0::1]:2222", entry(host = "fd7a:115c:a1e0::1", port = 2222).hostPort)
     }
+
+    @Test
+    fun identicalPutSkipsDiskWrite() = runTest {
+        var writeCount = 0
+        val backing = InMemoryStoreIOProvider()
+        val countingIo = object : StoreIOProvider by backing {
+            override fun writeAtomic(fileName: String, content: String) {
+                writeCount++
+                backing.writeAtomic(fileName, content)
+            }
+        }
+        val store = store(countingIo)
+        store.awaitLoaded()
+
+        val devbox = entry()
+        store.put(devbox)
+        assertEquals(1, writeCount)
+
+        store.put(devbox)
+        assertEquals(1, writeCount)
+        assertEquals(devbox, store.find(devbox.host, devbox.port))
+    }
 }

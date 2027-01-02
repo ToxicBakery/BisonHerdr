@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.common.screen.workspace
 
+import androidx.compose.runtime.Immutable
 import com.toxicbakery.app.bison.protocol.ClientShellPane
 import com.toxicbakery.app.bison.protocol.ClientShellTab
 import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
@@ -8,6 +9,7 @@ import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
  * The part of a shell snapshot that the top HUD and the host sheet show: the active workspace, its tabs, the active
  * tab, and the panes of that tab.
  */
+@Immutable
 data class HudSelection(
     val activeWorkspace: ClientShellWorkspace? = null,
     val workspaceTabs: List<ClientShellTab> = emptyList(),

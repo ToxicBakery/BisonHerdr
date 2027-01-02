@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.common.navigation
 
+import androidx.compose.runtime.Stable
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavBackStack
@@ -31,6 +32,7 @@ internal val navConfig = SavedStateConfiguration {
     }
 }
 
+@Stable
 class NavigationController(
     private val backStack: NavBackStack<NavKey>,
 ) {

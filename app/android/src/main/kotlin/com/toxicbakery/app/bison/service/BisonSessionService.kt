@@ -102,8 +102,18 @@ class BisonSessionService : Service(), DIAware {
     private var lastStartId = 0
     private var lastActiveAgentCount = 0
     private var disconnectAllLabel: String? = null
+    private var lastForegroundNotificationState: ForegroundNotificationState? = null
 
     private val networkEvents = NetworkEventQueue()
+    private val networkEventGate = NetworkEventGate()
+
+    /** The visible fields of the foreground notification, used to skip duplicate updates. */
+    private data class ForegroundNotificationState(
+        val connectedCount: Int,
+        val transportSummary: String,
+        val activeAgentCount: Int,
+        val disconnectAllLabel: String?,
+    )
 
     /** The actions of the agent alerts in the order of the taps. [collectAgentAlertActions] runs them one at a time. */
     private val agentAlertActions = Channel<AgentAlertWork>(Channel.UNLIMITED)
@@ -175,6 +185,7 @@ class BisonSessionService : Service(), DIAware {
     override fun onDestroy() {
         unregisterNetworkCallback()
         serviceScope.cancel()
+        lastForegroundNotificationState = null
         // An update after stopForeground can post the session notification again as a normal
         // notification. The updates run on the main thread, so no update comes after this line.
         (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
@@ -213,12 +224,14 @@ class BisonSessionService : Service(), DIAware {
         serviceScope.launch {
             networkEvents.run(
                 handle = { event ->
-                    when (event) {
-                        NetworkEventQueue.Event.Available,
-                        NetworkEventQueue.Event.LinkPropertiesChanged,
-                        -> sshTransportManager.onNetworkAvailable()
+                    networkEventGate.ifTransportActive {
+                        when (event) {
+                            NetworkEventQueue.Event.Available,
+                            NetworkEventQueue.Event.LinkPropertiesChanged,
+                            -> sshTransportManager.onNetworkAvailable()
 
-                        NetworkEventQueue.Event.Lost -> sshTransportManager.onNetworkLost()
+                            NetworkEventQueue.Event.Lost -> sshTransportManager.onNetworkLost()
+                        }
                     }
                 },
                 onError = { event, error -> log.w(error) { "Could not handle the network event $event" } },
@@ -319,6 +332,7 @@ class BisonSessionService : Service(), DIAware {
             is SshRequest.PromptHardwareKeyTouch -> request.machineId
         }
         val machine = targetMachineId?.let { machineStore.getMachine(it) }
+        networkEventGate.markTransportActive()
         sshTransportManager.handleRequest(request, machine)
     }
 
@@ -458,7 +472,10 @@ class BisonSessionService : Service(), DIAware {
         } else {
             null
         }
-        return demoAnswer ?: sshTransportManager.sendEndpointCommand(machineId, request)
+        return demoAnswer ?: run {
+            networkEventGate.markTransportActive()
+            sshTransportManager.sendEndpointCommand(machineId, request)
+        }
     }
 
     /**
@@ -543,6 +560,7 @@ class BisonSessionService : Service(), DIAware {
         transportSummary: String,
         activeAgentCount: Int,
     ) {
+        val state = foregroundNotificationState(connectedCount, transportSummary, activeAgentCount)
         val notification = buildForegroundNotification(connectedCount, transportSummary, activeAgentCount)
         runCatching {
             // The manifest declares only the specialUse type. A type that the manifest does not
@@ -556,6 +574,7 @@ class BisonSessionService : Service(), DIAware {
             } else {
                 startForeground(FOREGROUND_NOTIFICATION_ID, notification)
             }
+            lastForegroundNotificationState = state
         }.onFailure { error ->
             log.w(error) { "Unable to promote BisonSessionService to foreground" }
         }
@@ -566,12 +585,26 @@ class BisonSessionService : Service(), DIAware {
         transportSummary: String,
         activeAgentCount: Int,
     ) {
+        val state = foregroundNotificationState(connectedCount, transportSummary, activeAgentCount)
+        if (state == lastForegroundNotificationState) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val notification = buildForegroundNotification(connectedCount, transportSummary, activeAgentCount)
         val _ = runCatching {
             manager.notify(FOREGROUND_NOTIFICATION_ID, notification)
+            lastForegroundNotificationState = state
         }
     }
+
+    private fun foregroundNotificationState(
+        connectedCount: Int,
+        transportSummary: String,
+        activeAgentCount: Int,
+    ): ForegroundNotificationState = ForegroundNotificationState(
+        connectedCount = connectedCount,
+        transportSummary = transportSummary,
+        activeAgentCount = activeAgentCount,
+        disconnectAllLabel = if (connectedCount > 0) disconnectAllLabel else null,
+    )
 
     private fun buildForegroundNotification(
         connectedCount: Int,

@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.store
 
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.logging.Arbor
+import kotlin.concurrent.Volatile
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -16,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 /**
@@ -56,10 +58,14 @@ class MachineStore(
 
     private val mutex = Mutex()
     private var writesBlocked = false
+    private var lastPersistedMachines: List<HostMachine>? = null
     private val initialLoad = CompletableDeferred<Unit>()
 
     private val _knownMachines = MutableStateFlow<List<HostMachine>>(emptyList())
     val knownMachines: StateFlow<List<HostMachine>> = _knownMachines.asStateFlow()
+
+    @Volatile
+    private var machinesById: Map<String, HostMachine> = emptyMap()
 
     private val _isLoaded = MutableStateFlow(false)
     val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
@@ -89,8 +95,7 @@ class MachineStore(
     /**
      * Returns the [HostMachine] matching [machineId] from the current in-memory snapshot, or `null`.
      */
-    fun getMachine(machineId: String): HostMachine? =
-        _knownMachines.value.firstOrNull { it.id == machineId }
+    fun getMachine(machineId: String): HostMachine? = machinesById[machineId]
 
     /**
      * Inserts a new [HostMachine] or updates an existing machine with the same [HostMachine.id],
@@ -98,15 +103,21 @@ class MachineStore(
      */
     suspend fun upsertMachine(machine: HostMachine) {
         initialLoad.await()
-        _knownMachines.update { current ->
+        val changed = updateMachines { current ->
             val index = current.indexOfFirst { it.id == machine.id }
             if (index >= 0) {
-                current.toMutableList().apply { this[index] = machine }
+                if (current[index] == machine) {
+                    current
+                } else {
+                    current.toMutableList().apply { this[index] = machine }
+                }
             } else {
                 current + machine
             }
         }
-        persistMachines()
+        if (changed) {
+            persistMachines()
+        }
     }
 
     /**
@@ -114,10 +125,16 @@ class MachineStore(
      */
     suspend fun removeMachine(machineId: String) {
         initialLoad.await()
-        _knownMachines.update { current ->
-            current.filterNot { it.id == machineId }
+        val changed = updateMachines { current ->
+            if (current.none { it.id == machineId }) {
+                current
+            } else {
+                current.filterNot { it.id == machineId }
+            }
         }
-        persistMachines()
+        if (changed) {
+            persistMachines()
+        }
     }
 
     /**
@@ -126,15 +143,12 @@ class MachineStore(
     suspend fun updateFontSize(machineId: String, fontSizeSp: Float) {
         initialLoad.await()
         val clamped = fontSizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
-        var changed = false
-        _knownMachines.update { current ->
-            current.map { machine ->
-                if (machine.id == machineId) {
-                    changed = true
-                    machine.copy(fontSizeSp = clamped)
-                } else {
-                    machine
-                }
+        val changed = updateMachines { current ->
+            val index = current.indexOfFirst { it.id == machineId }
+            if (index < 0 || current[index].fontSizeSp == clamped) {
+                current
+            } else {
+                current.toMutableList().apply { this[index] = current[index].copy(fontSizeSp = clamped) }
             }
         }
         if (changed) {
@@ -147,15 +161,12 @@ class MachineStore(
      */
     suspend fun updateThemeOverride(machineId: String, themeId: String?) {
         initialLoad.await()
-        var changed = false
-        _knownMachines.update { current ->
-            current.map { machine ->
-                if (machine.id == machineId) {
-                    changed = true
-                    machine.copy(themeOverrideId = themeId)
-                } else {
-                    machine
-                }
+        val changed = updateMachines { current ->
+            val index = current.indexOfFirst { it.id == machineId }
+            if (index < 0 || current[index].themeOverrideId == themeId) {
+                current
+            } else {
+                current.toMutableList().apply { this[index] = current[index].copy(themeOverrideId = themeId) }
             }
         }
         if (changed) {
@@ -167,11 +178,38 @@ class MachineStore(
      * Batch-updates the machine list via a side-effect-free [transform] and schedules an atomic write.
      */
     fun update(transform: (List<HostMachine>) -> List<HostMachine>) {
-        _knownMachines.update(transform)
+        if (!updateMachines(transform)) return
         scope.launch {
             initialLoad.await()
             persistMachines()
         }
+    }
+
+    /** Updates [_knownMachines] and [machinesById], and returns true when the list changes. */
+    private fun updateMachines(transform: (List<HostMachine>) -> List<HostMachine>): Boolean {
+        var changed = false
+        _knownMachines.update { current ->
+            val next = transform(current)
+            changed = next != current
+            if (changed) {
+                machinesById = buildMachineIndex(next)
+                next
+            } else {
+                current
+            }
+        }
+        return changed
+    }
+
+    private fun buildMachineIndex(machines: List<HostMachine>): Map<String, HostMachine> {
+        val index = LinkedHashMap<String, HostMachine>(machines.size)
+        for (machine in machines) {
+            // Keep the first entry for each ID.
+            if (machine.id !in index) {
+                index[machine.id] = machine
+            }
+        }
+        return index
     }
 
     private suspend fun loadMachinesFromDisk() {
@@ -180,7 +218,7 @@ class MachineStore(
                 val rawText = storeIOProvider.readText(MACHINES_FILE_NAME)
                 if (rawText != null) {
                     val loaded = try {
-                        json.decodeFromString<List<HostMachine>>(rawText)
+                        json.decodeFromString(machinesListSerializer, rawText)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -190,7 +228,7 @@ class MachineStore(
                     }
                     if (loaded != null) {
                         val migrated = migrate(loaded)
-                        _knownMachines.update { current ->
+                        updateMachines { current ->
                             val currentIds = current.mapTo(mutableSetOf()) { it.id }
                             current + migrated.filter { it.id !in currentIds }
                         }
@@ -198,6 +236,8 @@ class MachineStore(
                             writeMigratedMachinesLocked()
                             // A corrupt copy can hold the old values, for example a plain-text password.
                             storeIOProvider.deleteCorruptCopies(MACHINES_FILE_NAME)
+                        } else {
+                            lastPersistedMachines = loaded
                         }
                     }
                 }
@@ -224,8 +264,10 @@ class MachineStore(
             return
         }
         val snapshot = _knownMachines.value
-        val encoded = json.encodeToString(snapshot)
+        if (snapshot == lastPersistedMachines) return
+        val encoded = json.encodeToString(machinesListSerializer, snapshot)
         storeIOProvider.writeAtomic(MACHINES_FILE_NAME, encoded)
+        lastPersistedMachines = snapshot
     }
 
     /** Writes the machines that [loadMigration] changed. A failed write does not stop the load. */
@@ -292,6 +334,7 @@ class MachineStore(
         const val MAX_FONT_SIZE_SP: Float = 32f
 
         private val log = Arbor.tag("MachineStore")
+        private val machinesListSerializer = ListSerializer(HostMachine.serializer())
 
         /** Returns a new random identifier for the device marker. */
         private fun newDeviceId(): String =

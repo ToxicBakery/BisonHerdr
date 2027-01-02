@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.store
 
 import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.logging.Arbor
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -15,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 /**
@@ -41,14 +43,20 @@ class KnownHostsStore(
         scope = CoroutineScope(SupervisorJob() + dispatcher),
     )
 
+    private data class HostPortKey(val normalizedHost: String, val port: Int)
+
     private val mutex = Mutex()
     private var writesBlocked = false
+    private var lastPersistedKnownHosts: List<KnownHost>? = null
     private val initialLoad = CompletableDeferred<Unit>()
 
     private val _knownHosts = MutableStateFlow<List<KnownHost>>(emptyList())
 
     /** The accepted host keys, in the order that the user accepted them. */
     val knownHosts: StateFlow<List<KnownHost>> = _knownHosts.asStateFlow()
+
+    @Volatile
+    private var knownHostsByKey: Map<HostPortKey, KnownHost> = emptyMap()
 
     private val _isLoaded = MutableStateFlow(false)
     val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
@@ -73,7 +81,7 @@ class KnownHostsStore(
      * This function does not block, so a JSch thread can call it.
      */
     fun find(host: String, port: Int): KnownHost? =
-        _knownHosts.value.firstOrNull { it.isFor(host, port) }
+        knownHostsByKey[hostPortKey(host, port)]
 
     /**
      * Saves [entry] and persists `known_hosts.json` atomically. The entry replaces the entry
@@ -81,10 +89,13 @@ class KnownHostsStore(
      */
     suspend fun put(entry: KnownHost) {
         initialLoad.await()
-        _knownHosts.update { current ->
-            current.filterNot { it.isFor(entry.host, entry.port) } + entry
+        val changed = updateKnownHosts { current ->
+            val next = current.filterNot { it.isFor(entry.host, entry.port) } + entry
+            if (next == current) current else next
         }
-        persistKnownHosts()
+        if (changed) {
+            persistKnownHosts()
+        }
     }
 
     /**
@@ -93,11 +104,9 @@ class KnownHostsStore(
      */
     suspend fun remove(host: String, port: Int): Boolean {
         initialLoad.await()
-        var removed = false
-        _knownHosts.update { current ->
+        val removed = updateKnownHosts { current ->
             val remaining = current.filterNot { it.isFor(host, port) }
-            removed = remaining.size != current.size
-            remaining
+            if (remaining.size != current.size) remaining else current
         }
         if (removed) {
             persistKnownHosts()
@@ -105,13 +114,44 @@ class KnownHostsStore(
         return removed
     }
 
+    /** Updates [_knownHosts] and [knownHostsByKey], and returns true when the list changes. */
+    private fun updateKnownHosts(transform: (List<KnownHost>) -> List<KnownHost>): Boolean {
+        var changed = false
+        _knownHosts.update { current ->
+            val next = transform(current)
+            changed = next != current
+            if (changed) {
+                knownHostsByKey = buildKeyIndex(next)
+                next
+            } else {
+                current
+            }
+        }
+        return changed
+    }
+
+    private fun buildKeyIndex(entries: List<KnownHost>): Map<HostPortKey, KnownHost> {
+        val index = LinkedHashMap<HostPortKey, KnownHost>(entries.size)
+        for (entry in entries) {
+            val key = hostPortKey(entry.host, entry.port)
+            // Keep the first entry for each key.
+            if (key !in index) {
+                index[key] = entry
+            }
+        }
+        return index
+    }
+
+    private fun hostPortKey(host: String, port: Int): HostPortKey =
+        HostPortKey(host.trim().lowercase(), port)
+
     private suspend fun loadKnownHostsFromDisk() {
         try {
             mutex.withLock {
                 val rawText = storeIOProvider.readText(KNOWN_HOSTS_FILE_NAME)
                 if (rawText != null) {
                     val loaded = try {
-                        json.decodeFromString<List<KnownHost>>(rawText)
+                        json.decodeFromString(knownHostsListSerializer, rawText)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -120,7 +160,8 @@ class KnownHostsStore(
                         null
                     }
                     if (loaded != null) {
-                        _knownHosts.value = loaded
+                        updateKnownHosts { loaded }
+                        lastPersistedKnownHosts = loaded
                     }
                 }
             }
@@ -138,8 +179,10 @@ class KnownHostsStore(
                     return@withLock
                 }
                 val snapshot = _knownHosts.value
-                val encoded = json.encodeToString(snapshot)
+                if (snapshot == lastPersistedKnownHosts) return@withLock
+                val encoded = json.encodeToString(knownHostsListSerializer, snapshot)
                 storeIOProvider.writeAtomic(KNOWN_HOSTS_FILE_NAME, encoded)
+                lastPersistedKnownHosts = snapshot
             }
         }
     }
@@ -159,5 +202,6 @@ class KnownHostsStore(
         const val KNOWN_HOSTS_FILE_NAME: String = "known_hosts.json"
 
         private val log = Arbor.tag("KnownHostsStore")
+        private val knownHostsListSerializer = ListSerializer(KnownHost.serializer())
     }
 }

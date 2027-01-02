@@ -53,6 +53,10 @@ private val DrawerMaxWidth = 388.dp
 /** The content padding of the Approve and Reject buttons. It leaves the width for the full label. */
 private val CardButtonPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
 
+private val DrawerShape = RoundedCornerShape(20.dp)
+private val AgentCardShape = RoundedCornerShape(14.dp)
+private val SnippetBoxShape = RoundedCornerShape(8.dp)
+
 /**
  * Slide-Over Floating Agent Command Center Drawer on the right edge of the Zen Canvas.
  *
@@ -98,9 +102,9 @@ fun AgentCommandCenterDrawer(
             .fillMaxWidth()
             .fillMaxHeight()
             .padding(8.dp)
-            .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+            .border(1.dp, palette.accent.copy(alpha = 0.45f), DrawerShape)
             .testTag("agentCommandCenterDrawer"),
-        shape = RoundedCornerShape(20.dp),
+        shape = DrawerShape,
         color = palette.panelBg.copy(alpha = 0.96f),
         tonalElevation = 10.dp,
     ) {
@@ -200,9 +204,9 @@ private fun AgentCommandCard(
             .border(
                 width = if (status == AgentStatus.Blocked) 1.5.dp else 1.dp,
                 color = statusColor.copy(alpha = if (status == AgentStatus.Blocked) 0.85f else 0.35f),
-                shape = RoundedCornerShape(14.dp),
+                shape = AgentCardShape,
             ),
-        shape = RoundedCornerShape(14.dp),
+        shape = AgentCardShape,
         color = palette.terminalBg.copy(alpha = 0.88f),
     ) {
         Column(
@@ -235,18 +239,22 @@ private fun AgentCommandCard(
                 ?: item.agent.title
                 ?: item.agent.terminalTitleStripped
             if (!snippetText.isNullOrBlank()) {
+                val baseBodySmall = MaterialTheme.typography.bodySmall
+                val snippetStyle = remember(baseBodySmall) {
+                    baseBodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.panelBg.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                        .background(palette.panelBg.copy(alpha = 0.75f), SnippetBoxShape)
                         .padding(8.dp)
                 ) {
                     Text(
                         text = snippetText,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        ),
+                        style = snippetStyle,
                         color = palette.text.copy(alpha = 0.90f),
                         maxLines = 4,
                     )

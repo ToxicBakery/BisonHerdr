@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
@@ -56,21 +57,76 @@ fun App(
     val machineStore: MachineStore by rememberInstance()
     val appSettingsStore: AppSettingsStore by rememberInstance()
     val versionWatcher: VersionWatcher by rememberInstance()
-    val knownMachinesCount by remember(machineStore) {
-        machineStore.knownMachines.map { it.size }.distinctUntilChanged()
-    }.collectAsState(initial = 0)
-    val appSettings by appSettingsStore.settings.collectAsState()
+    val themeId by remember(appSettingsStore) {
+        appSettingsStore.settings.map { it.themeId }.distinctUntilChanged()
+    }.collectAsState(initial = remember(appSettingsStore) { currentThemeId(appSettingsStore) })
 
-    val globalPalette = remember(appSettings.themeId) {
-        resolveTheme(globalThemeId = appSettings.themeId, hostOverrideThemeId = null)
+    val globalPalette = remember(themeId) {
+        resolveTheme(globalThemeId = themeId, hostOverrideThemeId = null)
     }
 
     LaunchedEffect(versionWatcher) {
         versionWatcher.start(this)
     }
 
-    LaunchedEffect(knownMachinesCount) {
-        log.d { "BisonHerdr fleet has $knownMachinesCount configured hosts" }
+    LaunchedEffect(machineStore) {
+        machineStore.knownMachines
+            .map { it.size }
+            .distinctUntilChanged()
+            .collect { count ->
+                log.d { "BisonHerdr fleet has $count configured hosts" }
+            }
+    }
+
+    val saveableDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
+    val viewModelDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
+    val entryDecorators = remember(saveableDecorator, viewModelDecorator) {
+        listOf(saveableDecorator, viewModelDecorator)
+    }
+    val onBack: () -> Unit = remember(backStack, onExitRequested) {
+        {
+            if (backStack.size == 1) {
+                onExitRequested()
+            } else {
+                backStack.removeLastOrNull()
+            }
+        }
+    }
+    val navEntryProvider = remember(navigationController) {
+        entryProvider<NavKey> {
+            entry<ScreenKeyMachineFederation> {
+                MachineFederationScreen(
+                    navigationController = navigationController,
+                )
+            }
+            entry<ScreenKeyWorkspaceTerminal> { screenKey ->
+                // The terminal screen can have the theme of its host.
+                SystemBarThemeWhileInView {
+                    WorkspaceTerminalScreen(
+                        navigationController = navigationController,
+                        machineId = screenKey.machineId,
+                    )
+                }
+            }
+            entry<ScreenKeyConnectingMachine> { screenKey ->
+                ConnectingMachineScreen(
+                    navigationController = navigationController,
+                    machineId = screenKey.machineId,
+                )
+            }
+            entry<ScreenKeyMachineConfigure> { screenKey ->
+                ConfigureMachineScreen(
+                    navigationController = navigationController,
+                    machineId = screenKey.machineId,
+                )
+            }
+            entry<ScreenKeyMachineKeyStep> { screenKey ->
+                KeyStepScreen(
+                    navigationController = navigationController,
+                    machineId = screenKey.machineId,
+                )
+            }
+        }
     }
 
     BisonTheme(palette = globalPalette) {
@@ -81,51 +137,9 @@ fun App(
             Box(modifier = Modifier.fillMaxSize()) {
                 NavDisplay(
                     backStack = backStack,
-                    entryDecorators = listOf(
-                        rememberSaveableStateHolderNavEntryDecorator(),
-                        rememberViewModelStoreNavEntryDecorator(),
-                    ),
-                    onBack = {
-                        if (backStack.size == 1) {
-                            onExitRequested()
-                        } else {
-                            backStack.removeLastOrNull()
-                        }
-                    },
-                    entryProvider = entryProvider {
-                        entry<ScreenKeyMachineFederation> {
-                            MachineFederationScreen(
-                                navigationController = navigationController,
-                            )
-                        }
-                        entry<ScreenKeyWorkspaceTerminal> { screenKey ->
-                            // The terminal screen can have the theme of its host.
-                            SystemBarThemeWhileInView {
-                                WorkspaceTerminalScreen(
-                                    navigationController = navigationController,
-                                    machineId = screenKey.machineId,
-                                )
-                            }
-                        }
-                        entry<ScreenKeyConnectingMachine> { screenKey ->
-                            ConnectingMachineScreen(
-                                navigationController = navigationController,
-                                machineId = screenKey.machineId,
-                            )
-                        }
-                        entry<ScreenKeyMachineConfigure> { screenKey ->
-                            ConfigureMachineScreen(
-                                navigationController = navigationController,
-                                machineId = screenKey.machineId,
-                            )
-                        }
-                        entry<ScreenKeyMachineKeyStep> { screenKey ->
-                            KeyStepScreen(
-                                navigationController = navigationController,
-                                machineId = screenKey.machineId,
-                            )
-                        }
-                    },
+                    entryDecorators = entryDecorators,
+                    onBack = onBack,
+                    entryProvider = navEntryProvider,
                 )
                 // The questions of an SSH login show above each screen.
                 KeyboardInteractivePromptHost()
@@ -135,6 +149,9 @@ fun App(
         }
     }
 }
+
+private fun currentThemeId(appSettingsStore: AppSettingsStore): String =
+    appSettingsStore.settings.value.themeId
 
 /**
  * Shows [content], a screen of the [NavDisplay] that has its own theme. While the screen goes out of view, its

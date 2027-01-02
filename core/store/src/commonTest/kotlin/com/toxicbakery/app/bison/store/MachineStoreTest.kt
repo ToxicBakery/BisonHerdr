@@ -354,4 +354,46 @@ class MachineStoreTest {
 
         assertEquals(setOf("machines.json", "settings.json.corrupt.1"), io.files.keys)
     }
+
+    @Test
+    fun noOpMutationsSkipDiskWritesAndIndexStaysAccurate() = runTest {
+        var writeCount = 0
+        val backing = InMemoryStoreIOProvider()
+        val countingIo = object : StoreIOProvider by backing {
+            override fun writeAtomic(fileName: String, content: String) {
+                writeCount++
+                backing.writeAtomic(fileName, content)
+            }
+        }
+        val store = MachineStore(
+            storeIOProvider = countingIo,
+            json = appJson,
+            scope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler)),
+        )
+        store.awaitLoaded()
+
+        val workbox = sampleMachine(id = "workbox")
+        store.upsertMachine(workbox)
+        assertEquals(1, writeCount)
+        assertEquals(workbox, store.getMachine("workbox"))
+
+        // Identical upsert, clamped no-op font size, identical theme override, and absent remove perform no write.
+        store.upsertMachine(workbox)
+        store.updateFontSize("workbox", HostMachine.DEFAULT_FONT_SIZE_SP)
+        store.updateThemeOverride("workbox", null)
+        store.removeMachine("missing-id")
+        assertEquals(1, writeCount)
+
+        // Clamp limit writes once, then skips repeated values past the limit.
+        store.updateFontSize("workbox", 99f)
+        assertEquals(2, writeCount)
+        assertEquals(MachineStore.MAX_FONT_SIZE_SP, store.getMachine("workbox")?.fontSizeSp)
+
+        store.updateFontSize("workbox", 120f)
+        assertEquals(2, writeCount)
+
+        store.removeMachine("workbox")
+        assertEquals(3, writeCount)
+        assertNull(store.getMachine("workbox"))
+    }
 }

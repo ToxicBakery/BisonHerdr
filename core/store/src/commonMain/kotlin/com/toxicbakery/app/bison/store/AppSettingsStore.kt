@@ -39,6 +39,7 @@ class AppSettingsStore(
 
     private val mutex = Mutex()
     private var writesBlocked = false
+    private var lastPersistedSettings: AppSettings? = null
     private val initialLoad = CompletableDeferred<Unit>()
 
     private val _settings = MutableStateFlow(AppSettings(themeId = DEFAULT_THEME_ID))
@@ -65,8 +66,15 @@ class AppSettingsStore(
      */
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
         initialLoad.await()
-        _settings.update(transform)
-        persistSettings()
+        var changed = false
+        _settings.update { current ->
+            val next = transform(current)
+            changed = next != current
+            next
+        }
+        if (changed) {
+            persistSettings()
+        }
     }
 
     /**
@@ -113,7 +121,7 @@ class AppSettingsStore(
                 val rawText = storeIOProvider.readText(SETTINGS_FILE_NAME)
                 if (rawText != null) {
                     val loaded = try {
-                        json.decodeFromString<AppSettings>(rawText)
+                        json.decodeFromString(AppSettings.serializer(), rawText)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -123,6 +131,7 @@ class AppSettingsStore(
                     }
                     if (loaded != null) {
                         _settings.value = loaded
+                        lastPersistedSettings = loaded
                     }
                 }
             }
@@ -140,8 +149,10 @@ class AppSettingsStore(
                     return@withLock
                 }
                 val snapshot = _settings.value
-                val encoded = json.encodeToString(snapshot)
+                if (snapshot == lastPersistedSettings) return@withLock
+                val encoded = json.encodeToString(AppSettings.serializer(), snapshot)
                 storeIOProvider.writeAtomic(SETTINGS_FILE_NAME, encoded)
+                lastPersistedSettings = snapshot
             }
         }
     }

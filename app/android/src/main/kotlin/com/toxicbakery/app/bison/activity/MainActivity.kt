@@ -97,12 +97,7 @@ class MainActivity : FragmentActivity(), DIAware {
         showNotificationRationale = savedInstanceState?.getBoolean(STATE_SHOW_NOTIFICATION_RATIONALE) ?: false
 
         setContent {
-            // The icons of the system bars follow the theme of the visible screen. The configuration is a key,
-            // because `enableEdgeToEdge` applies its first styles again after each configuration change, and
-            // that turns on the contrast scrim of the navigation bar again.
-            val isDarkTheme = systemBarThemeStack.isDark
-            val configuration = LocalConfiguration.current
-            LaunchedEffect(isDarkTheme, configuration) { applySystemBarStyle() }
+            SystemBarStyleEffect()
 
             CompositionLocalProvider(LocalSystemBarThemeStack provides systemBarThemeStack) {
                 withDI(di) {
@@ -113,16 +108,7 @@ class MainActivity : FragmentActivity(), DIAware {
                             onExitRequested = { finish() }
                         )
                         ReportDrawn()
-                        if (showNotificationRationale) {
-                            NotificationPermissionRationale(
-                                onContinue = {
-                                    showNotificationRationale = false
-                                    launchNotificationPermissionRequest()
-                                },
-                                onDismiss = { showNotificationRationale = false },
-                            )
-                        }
-                        localNetworkRequester.openDialog?.let { LocalNetworkPermissionDialog(it) }
+                        ActivityPermissionDialogs()
                     }
                 }
             }
@@ -194,12 +180,14 @@ class MainActivity : FragmentActivity(), DIAware {
         // The service can stop itself while this activity is stopped.
         startSessionService()
         // The user can allow the local network permission in the app settings while this activity is stopped.
-        if (hasLocalNetworkPermission(this)) {
+        if (sshStateManager.needsUser.value.isNotEmpty() && hasLocalNetworkPermission(this)) {
             lifecycleScope.launch { reconnectAfterLocalNetworkGrant(sshStateManager, sshRequestManager) }
         }
         // Turn the surface leases on again, so that the poll reads the snapshot and the panes again.
-        lifecycleScope.launch {
-            sendSurfaceLeaseRequests(active = true, startedActivityCounter, sshStateManager, sshRequestManager)
+        if (sshStateManager.connectedMachines.value.isNotEmpty()) {
+            lifecycleScope.launch {
+                sendSurfaceLeaseRequests(active = true, startedActivityCounter, sshStateManager, sshRequestManager)
+            }
         }
     }
 
@@ -210,9 +198,37 @@ class MainActivity : FragmentActivity(), DIAware {
         startedActivityCounter.onActivityStopped()
         // When no activity is started, turn the surface leases off, so that the poll reads no snapshot and no panes.
         // The SSH sessions stay open.
-        lifecycleScope.launch {
-            sendSurfaceLeaseRequests(active = false, startedActivityCounter, sshStateManager, sshRequestManager)
+        if (sshStateManager.connectedMachines.value.isNotEmpty()) {
+            lifecycleScope.launch {
+                sendSurfaceLeaseRequests(active = false, startedActivityCounter, sshStateManager, sshRequestManager)
+            }
         }
+    }
+
+    /** Updates the system bar icons when the visible theme or the configuration changes. */
+    @Composable
+    private fun SystemBarStyleEffect() {
+        // The icons of the system bars follow the theme of the visible screen. The configuration is a key,
+        // because `enableEdgeToEdge` applies its first styles again after each configuration change, and
+        // that turns on the contrast scrim of the navigation bar again.
+        val isDarkTheme = systemBarThemeStack.isDark
+        val configuration = LocalConfiguration.current
+        LaunchedEffect(isDarkTheme, configuration) { applySystemBarStyle() }
+    }
+
+    /** Shows the activity permission dialogs in an isolated scope so dialog toggles do not recompose [App]. */
+    @Composable
+    private fun ActivityPermissionDialogs() {
+        if (showNotificationRationale) {
+            NotificationPermissionRationale(
+                onContinue = {
+                    showNotificationRationale = false
+                    launchNotificationPermissionRequest()
+                },
+                onDismiss = { showNotificationRationale = false },
+            )
+        }
+        localNetworkRequester.openDialog?.let { LocalNetworkPermissionDialog(it) }
     }
 
     /**
