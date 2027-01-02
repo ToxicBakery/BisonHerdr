@@ -40,8 +40,14 @@ class SurfaceDeltaAssembler {
      * Commits a full [PaneSurfaceFrame] as the new baseline for [machineId].
      */
     fun commitFullFrame(machineId: String, frame: PaneSurfaceFrame): AssembledSurfaceResult {
-        val normalizedCells = normalizeCellGrid(frame.frame.width, frame.frame.height, frame.frame.cells)
-        val committed = frame.copy(frame = frame.frame.copy(cells = normalizedCells))
+        val width = frame.frame.width.toInt()
+        val height = frame.frame.height.toInt()
+        val committed = if (frame.frame.cells.size == width * height) {
+            frame
+        } else {
+            val normalizedCells = RowBackedCellList.fromFlatList(width, height, frame.frame.cells)
+            frame.copy(frame = frame.frame.copy(cells = normalizedCells))
+        }
         baselines[machineId] = committed
         return AssembledSurfaceResult(
             frame = committed,
@@ -55,25 +61,33 @@ class SurfaceDeltaAssembler {
      */
     fun applySurfaceReuse(machineId: String, metadataFrame: PaneSurfaceFrame): AssembledSurfaceResult {
         val previous = baselines[machineId]
+        val width = metadataFrame.frame.width.toInt()
+        val height = metadataFrame.frame.height.toInt()
         val reusedCells = if (
             previous != null &&
             previous.frame.width == metadataFrame.frame.width &&
             previous.frame.height == metadataFrame.frame.height
         ) {
             previous.frame.cells
+        } else if (metadataFrame.frame.cells.size == width * height) {
+            metadataFrame.frame.cells
         } else {
-            normalizeCellGrid(
-                metadataFrame.frame.width,
-                metadataFrame.frame.height,
-                metadataFrame.frame.cells,
+            RowBackedCellList.fromFlatList(width, height, metadataFrame.frame.cells)
+        }
+        val resolvedCursor = metadataFrame.frame.cursor ?: previous?.frame?.cursor
+        val committed = if (
+            reusedCells === metadataFrame.frame.cells &&
+            resolvedCursor == metadataFrame.frame.cursor
+        ) {
+            metadataFrame
+        } else {
+            metadataFrame.copy(
+                frame = metadataFrame.frame.copy(
+                    cells = reusedCells,
+                    cursor = resolvedCursor,
+                ),
             )
         }
-        val committed = metadataFrame.copy(
-            frame = metadataFrame.frame.copy(
-                cells = reusedCells,
-                cursor = metadataFrame.frame.cursor ?: previous?.frame?.cursor,
-            ),
-        )
         baselines[machineId] = committed
         return AssembledSurfaceResult(
             frame = committed,
@@ -89,16 +103,17 @@ class SurfaceDeltaAssembler {
         val previous = baselines[machineId] ?: return null
         val width = patch.width.toInt()
         val height = patch.height.toInt()
-        val mutableCells = if (
-            previous.frame.width == patch.width &&
-            previous.frame.height == patch.height
-        ) {
-            previous.frame.cells.toMutableList()
+        val sameSize = previous.frame.width == patch.width && previous.frame.height == patch.height
+        val updatedCells: List<CellData> = if (sameSize) {
+            if (patch.rows.isEmpty()) {
+                previous.frame.cells
+            } else {
+                RowBackedCellList.fromFlatList(width, height, previous.frame.cells)
+                    .applyPatchRows(patch.rows)
+            }
         } else {
-            MutableList(width * height) { CellData.EMPTY }
+            RowBackedCellList.empty(width, height).applyPatchRows(patch.rows)
         }
-
-        applyPatchRowsInPlace(mutableCells, width, height, patch.rows)
 
         val committed = previous.copy(
             bootId = patch.bootId,
@@ -106,7 +121,7 @@ class SurfaceDeltaAssembler {
             frame = FrameData(
                 width = patch.width,
                 height = patch.height,
-                cells = mutableCells,
+                cells = updatedCells,
                 cursor = patch.cursor ?: previous.frame.cursor,
             ),
             panes = patch.panes ?: previous.panes,
@@ -140,47 +155,25 @@ class SurfaceDeltaAssembler {
         patch: PaneSurfacePatch? = null,
     ): AssembledSurfaceResult? {
         val previous = baselines[machineId] ?: return null
-        val gridWidth = previous.frame.width.toInt()
-        val gridHeight = previous.frame.height.toInt()
-        val mutableCells = previous.frame.cells.toMutableList()
-
-        val rx = region.x.toInt().coerceIn(0, gridWidth)
-        val ry = region.y.toInt().coerceIn(0, gridHeight)
-        val rw = region.width.toInt().coerceAtMost(gridWidth - rx)
-        val rh = region.height.toInt().coerceAtMost(gridHeight - ry)
-
-        if (rw > 0 && rh > 0 && deltaRows != 0) {
-            val rowProgression = if (deltaRows > 0) 0..<rh else (rh - 1) downTo 0
-            for (localRow in rowProgression) {
-                val targetRowOffset = (ry + localRow) * gridWidth
-                val sourceLocalRow = localRow + deltaRows
-                if (sourceLocalRow in 0..<rh) {
-                    val sourceRowOffset = (ry + sourceLocalRow) * gridWidth
-                    for (localCol in 0..<rw) {
-                        val col = rx + localCol
-                        mutableCells[targetRowOffset + col] = mutableCells[sourceRowOffset + col]
-                    }
-                } else {
-                    for (localCol in 0..<rw) {
-                        val col = rx + localCol
-                        mutableCells[targetRowOffset + col] = CellData.EMPTY
-                    }
-                }
-            }
-        }
-
         val committed = if (patch != null) {
             val patchWidth = patch.width.toInt()
             val patchHeight = patch.height.toInt()
-            val targetCells = if (
+            val targetCells: List<CellData> = if (
                 previous.frame.width == patch.width &&
                 previous.frame.height == patch.height
             ) {
-                mutableCells
+                val noScroll = deltaRows == 0 ||
+                    region.width == 0u.toUShort() ||
+                    region.height == 0u.toUShort()
+                if (noScroll && patch.rows.isEmpty()) {
+                    previous.frame.cells
+                } else {
+                    RowBackedCellList.fromFlatList(patchWidth, patchHeight, previous.frame.cells)
+                        .scrollAndPatch(region, deltaRows, patch.rows)
+                }
             } else {
-                MutableList(patchWidth * patchHeight) { CellData.EMPTY }
+                RowBackedCellList.empty(patchWidth, patchHeight).applyPatchRows(patch.rows)
             }
-            applyPatchRowsInPlace(targetCells, patchWidth, patchHeight, patch.rows)
             previous.copy(
                 bootId = patch.bootId,
                 revision = patch.revision,
@@ -197,9 +190,21 @@ class SurfaceDeltaAssembler {
                 presentationEpoch = patch.presentationEpoch ?: previous.presentationEpoch,
             )
         } else {
-            previous.copy(
-                frame = previous.frame.copy(cells = mutableCells),
-            )
+            val gridWidth = previous.frame.width.toInt()
+            val gridHeight = previous.frame.height.toInt()
+            val rx = region.x.toInt().coerceIn(0, gridWidth)
+            val ry = region.y.toInt().coerceIn(0, gridHeight)
+            val rw = region.width.toInt().coerceAtMost(gridWidth - rx)
+            val rh = region.height.toInt().coerceAtMost(gridHeight - ry)
+            if (rw <= 0 || rh <= 0 || deltaRows == 0) {
+                previous
+            } else {
+                val scrolledCells = RowBackedCellList.fromFlatList(gridWidth, gridHeight, previous.frame.cells)
+                    .scrollAndPatch(region, deltaRows, null)
+                previous.copy(
+                    frame = previous.frame.copy(cells = scrolledCells),
+                )
+            }
         }
 
         baselines[machineId] = committed
@@ -214,30 +219,11 @@ class SurfaceDeltaAssembler {
         pendingPresentationEpochs.remove(machineId)
     }
 
-    private fun applyPatchRowsInPlace(
-        mutableCells: MutableList<CellData>,
-        width: Int,
-        height: Int,
-        rows: List<PaneSurfacePatchRow>,
-    ) {
-        for (rowPatch in rows) {
-            val y = rowPatch.y.toInt()
-            if (y !in 0..<height) continue
-            val startX = rowPatch.startX.toInt()
-            val rowOffset = y * width
-            for ((offset, cell) in rowPatch.cells.withIndex()) {
-                val x = startX + offset
-                if (x in 0..<width) {
-                    mutableCells[rowOffset + x] = cell
-                }
-            }
-        }
-    }
-
     private fun consumeReadyFenceIfSatisfied(
         machineId: String,
         frame: PaneSurfaceFrame,
     ): EndpointControlEnvelope? {
+        if (pendingPresentationEpochs.isEmpty()) return null
         val pendingEpoch = pendingPresentationEpochs[machineId] ?: return null
         val frameEpoch = frame.presentationEpoch
         if (frameEpoch == null || frameEpoch >= pendingEpoch) {
@@ -249,16 +235,6 @@ class SurfaceDeltaAssembler {
             )
         }
         return null
-    }
-
-    private fun normalizeCellGrid(
-        width: UShort,
-        height: UShort,
-        cells: List<CellData>,
-    ): List<CellData> {
-        val total = width.toInt() * height.toInt()
-        if (cells.size == total) return cells
-        return List(total) { index -> cells.getOrElse(index) { CellData.EMPTY } }
     }
 
     companion object {

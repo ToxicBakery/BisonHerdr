@@ -32,12 +32,22 @@ data class FrameData(
     val cells: List<CellData> = emptyList(),
     val cursor: CursorState? = null,
 ) {
+    @Transient
+    private val gridRows: Array<Array<CellData>>? =
+        if (cells is RowBackedCellList && cells.width == width.toInt() && cells.height == height.toInt()) {
+            cells.rows
+        } else {
+            null
+        }
+
     fun cellAt(col: Int, row: Int): CellData? {
         val w = width.toInt()
         val h = height.toInt()
-        if (col !in 0..<w || row !in 0..<h) return null
+        if ((col or row) < 0 || col >= w || row >= h) return null
+        val rows = gridRows
+        if (rows != null) return rows[row][col]
         val index = row * w + col
-        return cells.getOrNull(index)
+        return if (index >= 0 && index < cells.size) cells[index] else null
     }
 }
 

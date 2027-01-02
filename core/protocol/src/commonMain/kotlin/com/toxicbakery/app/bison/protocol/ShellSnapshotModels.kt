@@ -3,6 +3,7 @@ package com.toxicbakery.app.bison.protocol
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -38,8 +39,27 @@ enum class AgentStatus(
         get() = this == Blocked || this == Done
 
     companion object {
-        fun fromWireName(value: String?): AgentStatus =
-            entries.firstOrNull { it.wireName.equals(value, ignoreCase = true) } ?: Unknown
+        fun fromWireName(value: String?): AgentStatus = when (value) {
+            null -> Unknown
+            "blocked" -> Blocked
+            "done" -> Done
+            "working" -> Working
+            "idle" -> Idle
+            "unknown" -> Unknown
+            else -> when (value.length) {
+                4 -> when {
+                    value.equals("done", ignoreCase = true) -> Done
+                    value.equals("idle", ignoreCase = true) -> Idle
+                    else -> Unknown
+                }
+                7 -> when {
+                    value.equals("blocked", ignoreCase = true) -> Blocked
+                    value.equals("working", ignoreCase = true) -> Working
+                    else -> Unknown
+                }
+                else -> Unknown
+            }
+        }
     }
 }
 
@@ -75,15 +95,33 @@ data class ClientShellSnapshot(
     @SerialName("agent_view_label") val agentViewLabel: String? = null,
     @SerialName("agent_order") val agentOrder: List<String> = emptyList(),
 ) {
+    @Transient
+    private var cachedPrioritizedAgents: List<ClientShellAgent>? = null
+
     /** Agents sorted by attention priority (`Blocked` -> `Done` -> `Working` -> `Idle` -> `Unknown`). */
     val prioritizedAgents: List<ClientShellAgent>
-        get() = agents.sortedWith(AGENT_PRIORITY_COMPARATOR)
+        get() {
+            if (agents.size <= 1) return agents
+            cachedPrioritizedAgents?.let { return it }
+            var alreadySorted = true
+            for (i in 1..<agents.size) {
+                if (AGENT_PRIORITY_COMPARATOR.compare(agents[i - 1], agents[i]) > 0) {
+                    alreadySorted = false
+                    break
+                }
+            }
+            val result = if (alreadySorted) agents else agents.sortedWith(AGENT_PRIORITY_COMPARATOR)
+            cachedPrioritizedAgents = result
+            return result
+        }
 
     companion object {
-        private val AGENT_PRIORITY_COMPARATOR: Comparator<ClientShellAgent> =
-            compareBy<ClientShellAgent> { it.agentStatus.priorityOrder }
-                .thenByDescending { it.focused }
-                .thenBy { it.paneId }
+        private val AGENT_PRIORITY_COMPARATOR: Comparator<ClientShellAgent> = Comparator { a, b ->
+            val statusCmp = a.agentStatus.priorityOrder - b.agentStatus.priorityOrder
+            if (statusCmp != 0) return@Comparator statusCmp
+            if (a.focused != b.focused) return@Comparator if (a.focused) -1 else 1
+            a.paneId.compareTo(b.paneId)
+        }
     }
 }
 
