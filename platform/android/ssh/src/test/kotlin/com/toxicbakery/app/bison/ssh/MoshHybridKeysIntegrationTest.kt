@@ -270,7 +270,7 @@ class MoshHybridKeysIntegrationTest {
                 assertTrue(h.transport.sendPaneInput(machine.id, "w1:p1", ClientPaneInputEvent.TextCommit("d4_b")))
 
                 h.transport.onNetworkAvailable(machine.id, NetworkBinding("net-d4-test16"))
-                withTimeout(8.seconds) {
+                withTimeout(12.seconds) {
                     while (h.stateManager.activeTransportBackbone.value[machine.id] !is ActiveBackbone.SshEndpoint) {
                         delay(50.milliseconds)
                     }

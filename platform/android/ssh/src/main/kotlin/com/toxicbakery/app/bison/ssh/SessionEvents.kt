@@ -1,5 +1,6 @@
 package com.toxicbakery.app.bison.ssh
 
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import kotlin.time.Duration
 
 /**
@@ -30,4 +31,21 @@ interface SessionEvents {
      * the machine can connect again.
      */
     suspend fun onNeedsUser(machineId: String, result: SshAuthResult)
+
+    /**
+     * Reports a state change of a lazy [SessionSupervisor] for a Mosh machine (decision 6). Non-lazy supervisors do
+     * not call this function.
+     */
+    fun onLazyStateChanged(
+        machineId: String,
+        laneState: MoshControlLaneState,
+        sshLaneState: SshLaneState,
+        cause: String? = null,
+    ) = Unit
+
+    /**
+     * Reports that a liveness check passed at the end of `NetworkSettle` and returned the lazy supervisor of
+     * [machineId] to [SessionSupervisor.State.Live].
+     */
+    suspend fun onLivenessVerified(machineId: String, afterNetworkChange: Boolean) = Unit
 }

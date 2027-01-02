@@ -246,7 +246,7 @@ class MoshEngineLifecycleIntegrationTest {
                 forceStopMoshPids(listOf(pidBeforeKill))
                 h.transport.onNetworkAvailable(machine.id, NetworkBinding("net-dead-pid"))
 
-                val restartedPid = withTimeout(10.seconds) {
+                val restartedPid = withTimeout(15.seconds) {
                     while (true) {
                         val pid = h.moshEngine.activeServerProcesses(machine.id).firstOrNull()?.pid
                         if (pid != null && pid != pidBeforeKill) return@withTimeout pid
@@ -261,6 +261,8 @@ class MoshEngineLifecycleIntegrationTest {
                 assertTrue(isProcessAlive(restartedPid))
 
                 // Part B: Drop all UDP datagrams with server ALIVE, type an unacknowledged key, trigger network change.
+                // With the lease on, the control lane enters 5 s NetworkSettle; D4 fires after the settle and
+                // liveness check pass (decision 6, test 10 with settle).
                 dropUdp.set(true)
                 assertTrue(
                     h.transport.sendPaneInput(
@@ -272,13 +274,16 @@ class MoshEngineLifecycleIntegrationTest {
                 val changeStartedMs = System.nanoTime() / 1_000_000L
                 h.transport.onNetworkAvailable(machine.id, NetworkBinding("net-udp-blocked"))
 
-                withTimeout(8.seconds) {
+                withTimeout(12.seconds) {
                     while (h.stateManager.activeTransportBackbone.value[machine.id] !is ActiveBackbone.SshEndpoint) {
                         delay(50.milliseconds)
                     }
                 }
                 val elapsedMs = (System.nanoTime() / 1_000_000L) - changeStartedMs
-                assertTrue(elapsedMs >= 2_800L, "D4 must wait the 3 s window, fired after $elapsedMs ms")
+                assertTrue(
+                    elapsedMs >= 4_800L,
+                    "D4 with foreground settle must wait 5 s settle and 3 s D4 window, fired after $elapsedMs ms",
+                )
 
                 val backbone = assertIs<ActiveBackbone.SshEndpoint>(
                     h.stateManager.activeTransportBackbone.value[machine.id],

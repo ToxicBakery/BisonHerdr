@@ -107,8 +107,15 @@ internal interface MoshHostOperations {
     /** Returns true when the SSH control session of [machineId] is currently live. */
     fun isControlLaneLive(machineId: String): Boolean
 
+    /** Returns the current [SshLaneState] for [machineId] from the supervisor, or [isControlLaneLive]. */
+    fun controlLaneSshState(machineId: String): SshLaneState =
+        if (isControlLaneLive(machineId)) SshLaneState.Live else SshLaneState.Dormant
+
     /** Requests a control-lane reconnect (called only when an SSH key meets [SshLaneState.Dormant]). */
     fun requestControlLaneReconnect(machineId: String) = Unit
+
+    /** Requests a control-lane reconnect for an SSH-only operation (new pane start or non-Mosh pane read). */
+    fun requestControlLaneReconnectForOperation(machineId: String) = requestControlLaneReconnect(machineId)
 
     /**
      * Closes the input worker after a post-write reply deadline, and starts a control-lane liveness check when
@@ -901,7 +908,7 @@ class MoshUdpEngine(
             val recorded = synchronized(state) { state.sshLaneState }
             if (recorded != SshLaneState.Live) return recorded
             val ops = hostOps ?: return SshLaneState.Live
-            return if (ops.isControlLaneLive(state.machineId)) SshLaneState.Live else SshLaneState.Dormant
+            return ops.controlLaneSshState(state.machineId)
         }
 
         override fun requestReconnect() {
@@ -1184,6 +1191,7 @@ class MoshUdpEngine(
         val resizeActions: List<Triple<MoshConnection<MoshScreen>, Int, Int>>
         val newPanesToStart = mutableListOf<MoshPaneTarget>()
         val hiddenPanesToSchedule = mutableListOf<String>()
+        var triggerReconnectForNewOrFallbackPane = false
         var marksChanged = false
 
         synchronized(state) {
@@ -1238,13 +1246,23 @@ class MoshUdpEngine(
             }
 
             // Auto-attach new panes that appeared on screen while live and unparked.
-            val canStartNew = !state.parked &&
+            val canStartIfLive = !state.parked &&
                 !state.detachedInBackground &&
                 !state.d4FallbackActive &&
                 !state.moshOnlyRetryPending &&
                 !state.needsFreshSessionsOnLive &&
-                state.controlLane == MoshControlLaneState.Open &&
                 hostOps != null
+            val canStartNew = canStartIfLive && state.controlLane == MoshControlLaneState.Open
+            if (canStartIfLive && state.controlLane != MoshControlLaneState.Open) {
+                // Decision 6: a new pane or a non-Mosh pane on screen triggers a control-lane reconnect from
+                // Dormant, LossHold, or NetworkSettle (and does nothing in NeedsLogin, Failed, or Stopped).
+                val hasVisibleNonMoshPane = visibleRects.keys.any { paneId ->
+                    paneId !in state.sessions && paneId !in state.startingPanes && paneId !in state.r10PoisonedPanes
+                }
+                if (hasVisibleNonMoshPane) {
+                    triggerReconnectForNewOrFallbackPane = true
+                }
+            }
             if (canStartNew) {
                 var plannedCount = state.sessions.size + state.startingPanes.size
                 for ((paneId, rect) in visibleRects) {
@@ -1293,6 +1311,9 @@ class MoshUdpEngine(
 
         for (paneId in hiddenPanesToSchedule) {
             scheduleHiddenPaneDetach(state, paneId)
+        }
+        if (triggerReconnectForNewOrFallbackPane) {
+            hostOps?.requestControlLaneReconnectForOperation(state.machineId)
         }
         if (newPanesToStart.isNotEmpty()) {
             sessionScope.launch {
@@ -1633,6 +1654,26 @@ class MoshUdpEngine(
             startFreshSessionsAfterLifecycleEvent(state)
         } else if (isMoshOnlyRetry) {
             scheduleMoshOnlyRetries(state)
+        }
+    }
+
+    /**
+     * Synchronously marks the SSH control lane of [machineId] as open and clears any post-write stall on its input
+     * queues (used on synchronous `State.Live` transitions before suspending lifecycle hooks run).
+     */
+    internal fun markControlLaneOpen(machineId: String) {
+        val state = machines[machineId] ?: return
+        val queues: List<OrderedInputQueue>
+        synchronized(state) {
+            state.controlLane = MoshControlLaneState.Open
+            state.sshLaneState = SshLaneState.Live
+            state.controlLaneCause = null
+            state.controlLaneFlow.value = MoshControlLaneState.Open
+            queues = state.inputQueues.values.toList()
+        }
+        publishMachineState(state)
+        for (queue in queues) {
+            queue.onControlLaneVerified()
         }
     }
 

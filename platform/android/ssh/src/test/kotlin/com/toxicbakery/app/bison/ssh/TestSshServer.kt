@@ -22,6 +22,7 @@ import org.apache.sshd.common.config.keys.PublicKeyEntry
 import org.apache.sshd.common.config.keys.PublicKeyEntryResolver
 import org.apache.sshd.common.keyprovider.KeyPairProvider
 import org.apache.sshd.common.session.Session
+import org.apache.sshd.common.session.SessionListener
 import org.apache.sshd.common.util.net.SshdSocketAddress
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
@@ -168,6 +169,8 @@ internal class TestSshServer(
     var offerPasswordMethod: Boolean = true
 
     private val credentialCheckCount = AtomicInteger()
+    private val openedSessionCount = AtomicInteger()
+    private val authenticatedSessionCount = AtomicInteger()
 
     private val directTcpipRequests = CopyOnWriteArrayList<String>()
 
@@ -181,6 +184,14 @@ internal class TestSshServer(
     /** The number of login requests that got to an authenticator of the server, for all users and methods. */
     val credentialChecks: Int
         get() = credentialCheckCount.get()
+
+    /** The total number of SSH sessions opened on this server across its lifetime. */
+    val openedSessions: Int
+        get() = openedSessionCount.get()
+
+    /** The total number of SSH sessions that completed authentication on this server across its lifetime. */
+    val authenticatedSessions: Int
+        get() = authenticatedSessionCount.get()
 
     /** The number of open sessions on the server. It is 0 when the server is stopped. */
     val activeSessionCount: Int
@@ -250,6 +261,19 @@ internal class TestSshServer(
             } else {
                 RejectAllForwardingFilter.INSTANCE
             }
+            addSessionListener(
+                object : SessionListener {
+                    override fun sessionCreated(session: Session) {
+                        openedSessionCount.incrementAndGet()
+                    }
+
+                    override fun sessionEvent(session: Session, event: SessionListener.Event) {
+                        if (event == SessionListener.Event.Authenticated) {
+                            authenticatedSessionCount.incrementAndGet()
+                        }
+                    }
+                },
+            )
         }
         server.start()
         port = (server.boundAddresses.single() as InetSocketAddress).port

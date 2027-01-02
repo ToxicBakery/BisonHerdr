@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import java.util.concurrent.ConcurrentHashMap
@@ -43,6 +44,9 @@ class SelectingSshBackend(
 
     override suspend fun negotiateBackbone(machine: HostMachine, route: ResolvedSshRoute): ActiveBackbone? =
         backendFor(machine.id).negotiateBackbone(machine, route)
+
+    override fun lastBackboneFailureReason(machineId: String): String? =
+        backendFor(machineId).lastBackboneFailureReason(machineId)
 
     override suspend fun openSurface(
         machine: HostMachine,
@@ -98,4 +102,25 @@ class SelectingSshBackend(
 
     override fun <T> withFrameLock(machineId: String, block: () -> T): T =
         backendFor(machineId).withFrameLock(machineId, block)
+
+    override fun releaseControlLane(machineId: String, stopSupervisor: Boolean) =
+        backendFor(machineId).releaseControlLane(machineId, stopSupervisor)
+
+    override fun onControlLaneNetworkChanged(machineId: String): Boolean =
+        backendFor(machineId).onControlLaneNetworkChanged(machineId)
+
+    override fun onControlLaneForegroundChanged(machineId: String, active: Boolean): Boolean =
+        backendFor(machineId).onControlLaneForegroundChanged(machineId, active)
+
+    override fun onControlLaneLivenessFailed(machineId: String, deadSessionId: Long?) =
+        backendFor(machineId).onControlLaneLivenessFailed(machineId, deadSessionId)
+
+    override fun retryControlLane(machineId: String) =
+        backendFor(machineId).retryControlLane(machineId)
+
+    override fun triggerControlLaneForOperation(machineId: String) =
+        backendFor(machineId).triggerControlLaneForOperation(machineId)
+
+    override fun controlLaneSshState(machineId: String): SshLaneState? =
+        backendFor(machineId).controlLaneSshState(machineId)
 }

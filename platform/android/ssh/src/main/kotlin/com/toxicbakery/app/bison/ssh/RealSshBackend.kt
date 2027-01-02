@@ -10,6 +10,7 @@ import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.app.bison.model.SshAuthMethod
 import com.toxicbakery.app.bison.model.TransportMode
 import com.toxicbakery.app.bison.mosh.input.SshCallResult
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.mosh.ssp.DatagramPort
 import com.toxicbakery.app.bison.mosh.ssp.JvmDatagramPort
 import com.toxicbakery.app.bison.mosh.ssp.MoshConnection
@@ -101,6 +102,9 @@ class RealSshBackend internal constructor(
     private val moshWakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
     private val moshAttachCheckWindow: Duration = MoshBootstrap.ATTACH_CHECK_WINDOW,
     private val moshInstallIdProvider: (() -> String)? = null,
+    private val lossHoldDelay: Duration = SessionSupervisor.DEFAULT_LOSS_HOLD_DELAY,
+    private val networkSettleDelay: Duration = SessionSupervisor.DEFAULT_NETWORK_SETTLE_DELAY,
+    private val networkSettleCap: Duration = SessionSupervisor.DEFAULT_NETWORK_SETTLE_CAP,
 ) : SshBackend {
 
     constructor(
@@ -133,6 +137,9 @@ class RealSshBackend internal constructor(
         moshWakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
         moshAttachCheckWindow: Duration = MoshBootstrap.ATTACH_CHECK_WINDOW,
         moshInstallIdProvider: (() -> String)? = null,
+        lossHoldDelay: Duration = SessionSupervisor.DEFAULT_LOSS_HOLD_DELAY,
+        networkSettleDelay: Duration = SessionSupervisor.DEFAULT_NETWORK_SETTLE_DELAY,
+        networkSettleCap: Duration = SessionSupervisor.DEFAULT_NETWORK_SETTLE_CAP,
     ) : this(
         client = RealHerdrSshClient(
             sshDebugLog = sshDebugLog,
@@ -162,6 +169,9 @@ class RealSshBackend internal constructor(
         moshWakeTimeout = moshWakeTimeout,
         moshAttachCheckWindow = moshAttachCheckWindow,
         moshInstallIdProvider = moshInstallIdProvider,
+        lossHoldDelay = lossHoldDelay,
+        networkSettleDelay = networkSettleDelay,
+        networkSettleCap = networkSettleCap,
     )
 
     private data class UdpFailureKey(val networkKey: String, val hostIp: String)
@@ -249,8 +259,14 @@ class RealSshBackend internal constructor(
 
         override fun isControlLaneLive(machineId: String): Boolean = client.hasLiveSession(machineId)
 
+        override fun controlLaneSshState(machineId: String): SshLaneState = client.controlLaneSshState(machineId)
+
         override fun requestControlLaneReconnect(machineId: String) {
-            client.reconnectNow(machineId, deadSessionId = null)
+            client.triggerControlLaneReconnect(machineId, SessionSupervisor.ReconnectTrigger.SshKey)
+        }
+
+        override fun requestControlLaneReconnectForOperation(machineId: String) {
+            client.triggerControlLaneReconnect(machineId, SessionSupervisor.ReconnectTrigger.SshOperation)
         }
 
         override fun onInputWriteDeadlineExceeded(machineId: String, inLiveState: Boolean) {
@@ -260,10 +276,7 @@ class RealSshBackend internal constructor(
             engine.sessionScope.launch {
                 when (val liveness = client.checkLiveness(machineId, SshTransportManager.LIVENESS_TIMEOUT)) {
                     LivenessResult.Live -> engine.onControlLaneLive(machineId, verifiedAfterChange = false)
-                    is LivenessResult.Dead -> {
-                        engine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
-                        client.reconnectNow(machineId, liveness.sessionId)
-                    }
+                    is LivenessResult.Dead -> client.onControlLaneLivenessFailed(machineId, liveness.sessionId)
                 }
             }
         }
@@ -346,6 +359,60 @@ class RealSshBackend internal constructor(
 
     override suspend fun authenticate(machine: HostMachine, route: ResolvedSshRoute): SshAuthResult =
         authenticate(machine, route, mayRetryAfterGrant = true)
+
+    /**
+     * Reconnects only the SSH control lane of a Mosh [machine] over [route] (decision 6).
+     *
+     * Runs the user-authentication step of [authenticate] (asking for biometric unlock in the foreground only) and
+     * opens a new SSH session without running [negotiateBackbone] or stopping Mosh sessions. When [allowUserPrompt]
+     * is false (in the background), shows no prompt and returns [SshAuthResult.UserAuthRequired] with
+     * [UserAuthOutcome.NoUi] for keys that need a prompt.
+     */
+    internal suspend fun reconnectControlLane(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        allowUserPrompt: Boolean = true,
+    ): SshAuthResult {
+        val guard = client.localNetworkGuard
+        if (withContext(Dispatchers.IO) { guard.needsPermission(route.entryHost) }) {
+            val hostPort = KnownHost.formatHostPort(route.entryHost, route.entryPort)
+            return SshAuthResult.LocalNetworkBlocked(hostPort)
+        }
+        val keyAuth = machine.authMethod as? SshAuthMethod.KeystoreKey
+        var promptOutcome: UserAuthOutcome? = null
+        if (keyAuth != null) {
+            val keyUserAuth = withContext(Dispatchers.IO) { keystoreKeyManager.storedKeyUserAuth(keyAuth.keyAlias) }
+            if (keyUserAuth == KeyUserAuth.EachSign) {
+                return SshAuthResult.UserAuthRequired(keyAuth.keyAlias, keyNeedsUserForEachSign = true)
+            }
+            val needsPrompt = keyUserAuth == KeyUserAuth.TimeBound ||
+                (keyUserAuth == KeyUserAuth.Unknown && keyAuth.requireBiometric)
+            if (needsPrompt) {
+                if (!allowUserPrompt) {
+                    return SshAuthResult.UserAuthRequired(keyAuth.keyAlias, UserAuthOutcome.NoUi)
+                }
+                val outcome = sshStateManager.requestUserAuth(
+                    machineId = machine.id,
+                    machineName = machine.name.ifBlank { machine.displayAddress },
+                    keyAlias = keyAuth.keyAlias,
+                    timeoutMs = USER_AUTH_TIMEOUT_MS,
+                )
+                if (outcome != UserAuthOutcome.Confirmed) {
+                    return SshAuthResult.UserAuthRequired(keyAuth.keyAlias, outcome)
+                }
+                promptOutcome = outcome
+            }
+        }
+        return when (val result = client.reconnectAttempt(machine, route, allowUserPrompt = allowUserPrompt)) {
+            is SshAuthResult.UserAuthRequired ->
+                result.copy(
+                    keyAlias = result.keyAlias ?: keyAuth?.keyAlias,
+                    promptOutcome = result.promptOutcome ?: promptOutcome,
+                )
+
+            else -> result
+        }
+    }
 
     /**
      * Does the login steps of [authenticate]. When [mayRetryAfterGrant] is true and the connect to a private address
@@ -667,7 +734,21 @@ class RealSshBackend internal constructor(
         isSurfaceActive: () -> Boolean,
     ) {
         client.refreshSnapshotAndSurface(machine, route)
-        client.startLivePolling(machine, route, isSurfaceActive)
+        val useLazyControl = backbone is ActiveBackbone.MoshUdp || moshUdpEngine?.hasMoshMachine(machine.id) == true
+        if (useLazyControl) {
+            client.startLivePolling(
+                machine = machine,
+                route = route,
+                isSurfaceActive = isSurfaceActive,
+                lazyMode = true,
+                reconnectAttempt = { reconnectControlLane(machine, route, allowUserPrompt = isSurfaceActive()) },
+                lossHoldDelay = lossHoldDelay,
+                networkSettleDelay = networkSettleDelay,
+                networkSettleCap = networkSettleCap,
+            )
+        } else {
+            client.startLivePolling(machine, route, isSurfaceActive)
+        }
     }
 
     override suspend fun sendEndpointCommand(
@@ -723,6 +804,41 @@ class RealSshBackend internal constructor(
     override suspend fun refreshSurface(machine: HostMachine, route: ResolvedSshRoute) {
         client.refreshSnapshotAndSurface(machine, route)
     }
+
+    override fun releaseControlLane(machineId: String, stopSupervisor: Boolean) {
+        client.releaseControlLane(machineId, stopSupervisor = stopSupervisor)
+    }
+
+    override fun onControlLaneNetworkChanged(machineId: String): Boolean {
+        if (client.onControlLaneNetworkChanged(machineId)) return true
+        return moshUdpEngine?.hasMoshMachine(machineId) == true
+    }
+
+    override fun onControlLaneForegroundChanged(machineId: String, active: Boolean): Boolean {
+        if (client.hasLazySupervisor(machineId)) {
+            return client.onControlLaneForegroundChanged(machineId, active)
+        }
+        if (moshUdpEngine?.hasMoshMachine(machineId) == true) {
+            // A Stopped control lane does not start an attempt or liveness check on a foreground move.
+            return false
+        }
+        return active
+    }
+
+    override fun onControlLaneLivenessFailed(machineId: String, deadSessionId: Long?) {
+        client.onControlLaneLivenessFailed(machineId, deadSessionId)
+    }
+
+    override fun retryControlLane(machineId: String) {
+        client.triggerControlLaneReconnect(machineId, SessionSupervisor.ReconnectTrigger.UserOrForeground)
+    }
+
+    override fun triggerControlLaneForOperation(machineId: String) {
+        client.triggerControlLaneReconnect(machineId, SessionSupervisor.ReconnectTrigger.SshOperation)
+    }
+
+    override fun controlLaneSshState(machineId: String): SshLaneState =
+        client.controlLaneSshState(machineId)
 
     internal companion object {
         /** The default network key when no Android network handle is provided. */
