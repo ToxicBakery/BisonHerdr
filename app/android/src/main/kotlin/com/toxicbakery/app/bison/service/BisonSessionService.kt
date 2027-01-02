@@ -110,12 +110,21 @@ class BisonSessionService : Service(), DIAware {
     private val networkEvents = NetworkEventQueue()
     private val networkEventGate = NetworkEventGate()
 
-    /** The visible fields of the foreground notification, used to skip duplicate updates. */
+    /** The visible fields and tap target of the foreground notification, used to skip duplicate updates. */
     private data class ForegroundNotificationState(
         val connectedCount: Int,
+        val singleConnectedMachineId: String?,
         val transportSummary: String,
         val activeAgentCount: Int,
         val disconnectAllLabel: String?,
+    )
+
+    /** Summary of connected sessions and active agents for the foreground notification. */
+    private data class ForegroundSessionSummary(
+        val connectedCount: Int,
+        val singleConnectedMachineId: String?,
+        val transportSummary: String,
+        val activeAgentCount: Int,
     )
 
     /** The actions of the agent alerts in the order of the taps. [collectAgentAlertActions] runs them one at a time. */
@@ -172,8 +181,10 @@ class BisonSessionService : Service(), DIAware {
         lastStartId = startId
         // Each startForegroundService call needs a startForeground call. This is also true for a
         // start that arrives after stopIdleService removed the foreground state.
+        val connected = sshStateManager.connectedMachines.value
         promoteToForeground(
-            connectedCount = sshStateManager.connectedMachines.value.size,
+            connectedCount = connected.size,
+            singleConnectedMachineId = connected.singleOrNull(),
             transportSummary = resolveTransportSummary(sshStateManager.activeTransportBackbone.value),
             activeAgentCount = lastActiveAgentCount,
         )
@@ -395,13 +406,23 @@ class BisonSessionService : Service(), DIAware {
                         agent.agentStatus == AgentStatus.Working || agent.agentStatus == AgentStatus.Blocked
                     }
                 }
-                Triple(connected.size, resolveTransportSummary(backbones), activeAgents)
+                ForegroundSessionSummary(
+                    connectedCount = connected.size,
+                    singleConnectedMachineId = connected.singleOrNull(),
+                    transportSummary = resolveTransportSummary(backbones),
+                    activeAgentCount = activeAgents,
+                )
             }
                 .distinctUntilChanged()
                 .flowOn(Dispatchers.Default)
-                .collect { (connectedCount, transportSummary, activeAgents) ->
-                    lastActiveAgentCount = activeAgents
-                    updateForegroundNotification(connectedCount, transportSummary, activeAgents)
+                .collect { summary ->
+                    lastActiveAgentCount = summary.activeAgentCount
+                    updateForegroundNotification(
+                        connectedCount = summary.connectedCount,
+                        singleConnectedMachineId = summary.singleConnectedMachineId,
+                        transportSummary = summary.transportSummary,
+                        activeAgentCount = summary.activeAgentCount,
+                    )
                 }
         }
     }
@@ -563,12 +584,22 @@ class BisonSessionService : Service(), DIAware {
         val title = getString(Res.string.agent_alert_action_failed_title, work.agentLabel ?: paneId)
         val text = getString(Res.string.agent_alert_action_failed_text, machineLabel(work.machineId), cause)
         log.w { "The agent alert action ${work.action::class.simpleName} for $paneId failed: $cause" }
+        val workspaceId = NotificationLaunchIntent.resolveWorkspaceIdForPane(
+            snapshot = endpointSnapshotBus.snapshotFor(work.machineId),
+            paneId = paneId,
+        )
         val builder = NotificationCompat.Builder(this, CHANNEL_AGENT_ALERTS_ID)
             .setSmallIcon(R.drawable.ic_stat_bison)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setContentIntent(launchAppPendingIntent())
+            .setContentIntent(
+                agentAlertLaunchPendingIntent(
+                    machineId = work.machineId,
+                    workspaceId = workspaceId,
+                    paneId = paneId,
+                )
+            )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
         val alertId = agentAlertNotificationId(work.machineId, paneId)
@@ -586,18 +617,26 @@ class BisonSessionService : Service(), DIAware {
         return machineStore.getMachine(machineId)?.name?.takeIf { it.isNotBlank() } ?: machineId
     }
 
-    /** Returns an intent that opens the app. */
-    private fun launchAppPendingIntent(): PendingIntent {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        return PendingIntent.getActivity(
-            this,
-            0,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    /** Returns an intent that opens the source machine, workspace, and pane of an alert. */
+    private fun agentAlertLaunchPendingIntent(
+        machineId: String,
+        workspaceId: String?,
+        paneId: String?,
+    ): PendingIntent = NotificationLaunchIntent.buildPendingIntent(
+        context = this,
+        spec = NotificationLaunchIntent.agentAlertLaunchSpec(
+            machineId = machineId,
+            workspaceId = workspaceId,
+            paneId = paneId,
+        ),
+    )
+
+    /** Returns an intent that opens the app or its single connected machine. */
+    private fun sessionLaunchPendingIntent(singleConnectedMachineId: String?): PendingIntent =
+        NotificationLaunchIntent.buildPendingIntent(
+            context = this,
+            spec = NotificationLaunchIntent.sessionLaunchSpec(singleConnectedMachineId),
         )
-    }
 
     private fun disconnectAllMachines() {
         // A connect that waits for a user authentication, for keyboard-interactive answers, or for the local network
@@ -619,11 +658,22 @@ class BisonSessionService : Service(), DIAware {
 
     private fun promoteToForeground(
         connectedCount: Int,
+        singleConnectedMachineId: String?,
         transportSummary: String,
         activeAgentCount: Int,
     ) {
-        val state = foregroundNotificationState(connectedCount, transportSummary, activeAgentCount)
-        val notification = buildForegroundNotification(connectedCount, transportSummary, activeAgentCount)
+        val state = foregroundNotificationState(
+            connectedCount = connectedCount,
+            singleConnectedMachineId = singleConnectedMachineId,
+            transportSummary = transportSummary,
+            activeAgentCount = activeAgentCount,
+        )
+        val notification = buildForegroundNotification(
+            connectedCount = connectedCount,
+            singleConnectedMachineId = singleConnectedMachineId,
+            transportSummary = transportSummary,
+            activeAgentCount = activeAgentCount,
+        )
         runCatching {
             // The manifest declares only the specialUse type. A type that the manifest does not
             // declare makes startForeground throw. API 33 and lower have no specialUse type.
@@ -644,13 +694,24 @@ class BisonSessionService : Service(), DIAware {
 
     private fun updateForegroundNotification(
         connectedCount: Int,
+        singleConnectedMachineId: String?,
         transportSummary: String,
         activeAgentCount: Int,
     ) {
-        val state = foregroundNotificationState(connectedCount, transportSummary, activeAgentCount)
+        val state = foregroundNotificationState(
+            connectedCount = connectedCount,
+            singleConnectedMachineId = singleConnectedMachineId,
+            transportSummary = transportSummary,
+            activeAgentCount = activeAgentCount,
+        )
         if (state == lastForegroundNotificationState) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val notification = buildForegroundNotification(connectedCount, transportSummary, activeAgentCount)
+        val notification = buildForegroundNotification(
+            connectedCount = connectedCount,
+            singleConnectedMachineId = singleConnectedMachineId,
+            transportSummary = transportSummary,
+            activeAgentCount = activeAgentCount,
+        )
         val _ = runCatching {
             manager.notify(FOREGROUND_NOTIFICATION_ID, notification)
             lastForegroundNotificationState = state
@@ -659,10 +720,12 @@ class BisonSessionService : Service(), DIAware {
 
     private fun foregroundNotificationState(
         connectedCount: Int,
+        singleConnectedMachineId: String?,
         transportSummary: String,
         activeAgentCount: Int,
     ): ForegroundNotificationState = ForegroundNotificationState(
         connectedCount = connectedCount,
+        singleConnectedMachineId = singleConnectedMachineId,
         transportSummary = transportSummary,
         activeAgentCount = activeAgentCount,
         disconnectAllLabel = if (connectedCount > 0) disconnectAllLabel else null,
@@ -670,10 +733,11 @@ class BisonSessionService : Service(), DIAware {
 
     private fun buildForegroundNotification(
         connectedCount: Int,
+        singleConnectedMachineId: String?,
         transportSummary: String,
         activeAgentCount: Int,
     ): Notification {
-        val contentPendingIntent = launchAppPendingIntent()
+        val contentPendingIntent = sessionLaunchPendingIntent(singleConnectedMachineId)
         val builder = NotificationCompat.Builder(this, CHANNEL_SESSION_ID)
             .setSmallIcon(R.drawable.ic_stat_bison)
             .setContentTitle("BisonHerdr: $connectedCount machines ($transportSummary)")
@@ -775,11 +839,22 @@ class BisonSessionService : Service(), DIAware {
             replyPendingIntent,
         ).addRemoteInput(remoteInput).build()
 
+        val targetPaneId = notification.paneId?.takeIf { it.isNotBlank() }
+        val workspaceId = NotificationLaunchIntent.resolveWorkspaceIdForPane(
+            snapshot = endpointSnapshotBus.snapshotFor(machineId),
+            paneId = targetPaneId,
+        )
         val builder = NotificationCompat.Builder(this, CHANNEL_AGENT_ALERTS_ID)
             .setSmallIcon(R.drawable.ic_stat_bison)
             .setContentTitle(title)
             .setContentText(notification.body.ifBlank { "$machineLabel · $paneId" })
-            .setContentIntent(launchAppPendingIntent())
+            .setContentIntent(
+                agentAlertLaunchPendingIntent(
+                    machineId = machineId,
+                    workspaceId = workspaceId,
+                    paneId = targetPaneId,
+                )
+            )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .addAction(android.R.drawable.checkbox_on_background, "Approve (Enter)", approvePendingIntent)

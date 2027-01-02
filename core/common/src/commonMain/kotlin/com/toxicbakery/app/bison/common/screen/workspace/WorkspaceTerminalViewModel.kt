@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 
 class WorkspaceTerminalViewModel(
@@ -113,6 +114,13 @@ class WorkspaceTerminalViewModel(
 
     sealed interface Event {
         data class SwitchMachine(val targetMachineId: String) : Event
+
+        /** Moves to [machineId] and focuses optional [workspaceId] and [paneId] once the snapshot loads. */
+        data class NavigateToTarget(
+            val machineId: String,
+            val workspaceId: String? = null,
+            val paneId: String? = null,
+        ) : Event
         data object ToggleAgentDrawer : Event
         data class SetAgentDrawerOpen(val open: Boolean) : Event
         data class SetComposerExpanded(val expanded: Boolean) : Event
@@ -199,8 +207,18 @@ class WorkspaceTerminalViewModel(
         data class OpenConnectingMachine(val machineId: String) : Action
     }
 
+    private data class PendingFocusTarget(
+        val machineId: String,
+        val workspaceId: String?,
+        val paneId: String?,
+        val requestId: Long,
+    )
+
     private val defaultSettingsFlow = MutableStateFlow(AppSettings())
     val appSettings: StateFlow<AppSettings> = appSettingsStore?.settings ?: defaultSettingsFlow
+
+    private val nextFocusRequestId = MutableStateFlow(0L)
+    private val pendingFocusTargetFlow = MutableStateFlow<PendingFocusTarget?>(null)
 
     private val activeMachineIdFlow = state.map { it.activeMachineId }.distinctUntilChanged()
 
@@ -303,6 +321,27 @@ class WorkspaceTerminalViewModel(
                     if (!enabled) updateState { it.copy(isComposerExpanded = false) }
                 }
         }
+        // Apply a notification target as soon as the snapshot for that machine is ready.
+        viewModelScope.launch {
+            combine(
+                activeMachineIdFlow,
+                activeSnapshot,
+                pendingFocusTargetFlow,
+            ) { activeId, snapshot, pending ->
+                if (pending != null && pending.machineId == activeId && snapshot != null) {
+                    pending to snapshot
+                } else {
+                    null
+                }
+            }
+                .distinctUntilChanged()
+                .collect { match ->
+                    val (pending, snapshot) = match ?: return@collect
+                    if (pendingFocusTargetFlow.compareAndSet(pending, null)) {
+                        applyFocusTarget(pending, snapshot)
+                    }
+                }
+        }
     }
 
     fun focusedPaneId(): String {
@@ -323,6 +362,7 @@ class WorkspaceTerminalViewModel(
     override fun onEvent(event: Event) {
         when (event) {
             is Event.SwitchMachine -> {
+                pendingFocusTargetFlow.value = null
                 val targetId = event.targetMachineId
                 updateState { it.withActiveMachine(targetId).copy(isTypingHudFaded = false) }
                 // A machine that needs the user does not connect again on its own. The init block opens its
@@ -335,6 +375,42 @@ class WorkspaceTerminalViewModel(
                             connect(targetId)
                         }
                         setSurfaceLease(targetId, active = true)
+                    }
+                }
+            }
+
+            is Event.NavigateToTarget -> {
+                val targetMachineId = event.machineId
+                val machineChanged = targetMachineId != state.value.activeMachineId
+                updateState {
+                    it.withActiveMachine(targetMachineId).copy(
+                        isAgentDrawerOpen = false,
+                        isTypingHudFaded = false,
+                    )
+                }
+                val cleanWorkspaceId = event.workspaceId?.takeIf { it.isNotBlank() }
+                val cleanPaneId = event.paneId?.takeIf { it.isNotBlank() }
+                if (cleanWorkspaceId != null || cleanPaneId != null) {
+                    val requestId = nextFocusRequestId.updateAndGet { it + 1L }
+                    pendingFocusTargetFlow.value = PendingFocusTarget(
+                        machineId = targetMachineId,
+                        workspaceId = cleanWorkspaceId,
+                        paneId = cleanPaneId,
+                        requestId = requestId,
+                    )
+                } else {
+                    pendingFocusTargetFlow.value = null
+                }
+                if (machineChanged) {
+                    val needsUser = targetMachineId in sshStateManager.hostKeyPrompts.value ||
+                        targetMachineId in sshStateManager.needsUser.value
+                    if (!needsUser) {
+                        viewModelScope.launch {
+                            if (!sshStateManager.isMachineConnected(targetMachineId)) {
+                                connect(targetMachineId)
+                            }
+                            setSurfaceLease(targetMachineId, active = true)
+                        }
                     }
                 }
             }
@@ -455,6 +531,7 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.JumpToFederatedAgent -> {
+                pendingFocusTargetFlow.value = null
                 val item = event.item
                 updateState { it.withActiveMachine(item.machineId).copy(isAgentDrawerOpen = false) }
                 viewModelScope.launch {
@@ -479,6 +556,7 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.FocusWorkspace -> {
+                pendingFocusTargetFlow.value = null
                 val targetMachineId = state.value.activeMachineId
                 viewModelScope.launch {
                     focusWorkspace(targetMachineId, event.workspaceId)
@@ -513,6 +591,7 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.FocusTab -> {
+                pendingFocusTargetFlow.value = null
                 val targetMachineId = state.value.activeMachineId
                 viewModelScope.launch {
                     focusTab(targetMachineId, event.tabId)
@@ -535,6 +614,7 @@ class WorkspaceTerminalViewModel(
             }
 
             is Event.FocusPane -> {
+                pendingFocusTargetFlow.value = null
                 val targetMachineId = state.value.activeMachineId
                 viewModelScope.launch {
                     focusPane(targetMachineId, event.paneId)
@@ -637,6 +717,36 @@ class WorkspaceTerminalViewModel(
     fun acknowledgeReleaseUpdate() {
         viewModelScope.launch {
             appSettingsStore?.updateSettings(VersionCheck::acknowledgeRelease)
+        }
+    }
+
+    /**
+     * Focuses the pane or workspace of [target] against [snapshot].
+     *
+     * `pane.focus` selects the pane together with its workspace and tab on Herdr. When the pane is
+     * absent from [snapshot], the function falls back to the target workspace.
+     */
+    private suspend fun applyFocusTarget(
+        target: PendingFocusTarget,
+        snapshot: ClientShellSnapshot,
+    ) {
+        val targetPaneId = target.paneId?.takeIf { it.isNotBlank() }
+        val targetWorkspaceId = target.workspaceId?.takeIf { it.isNotBlank() }
+        if (targetPaneId != null && snapshot.panes.any { it.paneId == targetPaneId }) {
+            focusPane(target.machineId, targetPaneId)
+            return
+        }
+        val matchedWorkspaceId = targetWorkspaceId?.let { id ->
+            snapshot.workspaces.firstOrNull { it.workspaceId == id || it.label == id }?.workspaceId
+        }
+        if (matchedWorkspaceId != null) {
+            focusWorkspace(target.machineId, matchedWorkspaceId)
+            return
+        }
+        if (targetPaneId != null) {
+            focusPane(target.machineId, targetPaneId)
+        } else if (targetWorkspaceId != null) {
+            focusWorkspace(target.machineId, targetWorkspaceId)
         }
     }
 
