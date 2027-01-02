@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import java.util.concurrent.ConcurrentHashMap
@@ -119,4 +120,7 @@ class SelectingSshBackend(
 
     override fun triggerControlLaneForOperation(machineId: String) =
         backendFor(machineId).triggerControlLaneForOperation(machineId)
+
+    override fun controlLaneSshState(machineId: String): SshLaneState? =
+        backendFor(machineId).controlLaneSshState(machineId)
 }

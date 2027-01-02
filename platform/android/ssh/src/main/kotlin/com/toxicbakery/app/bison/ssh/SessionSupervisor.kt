@@ -117,7 +117,21 @@ internal class SessionSupervisor(
         Failed,
     }
 
+    private data class LoopStart(
+        val epoch: Long,
+        val state: State,
+        val job: Job,
+    )
+
+    private data class TimerTransition(
+        val epoch: Long,
+        val state: State,
+        val timer: Job?,
+        val cancelledTimer: Job?,
+    )
+
     private val lock = Any()
+    private val notifyLock = Any()
     private val mutableState = MutableStateFlow<State>(State.Live)
 
     /** The current state. Only the supervisor changes it. */
@@ -130,8 +144,12 @@ internal class SessionSupervisor(
     private var loop: Job? = null
     private var timerJob: Job? = null
     private var timerGeneration: Long = 0L
+    private var stateEpoch: Long = 0L
     private var settleCapStart: TimeMark? = null
     private var pendingSshOperations: Int = 0
+
+    // Only a block that holds [notifyLock] reads and writes this field.
+    private var lastNotifiedEpoch: Long = 0L
 
     /** True while the device has no default network (non-lazy mode). Only a block that holds [lock] writes it. */
     @Volatile
@@ -147,12 +165,19 @@ internal class SessionSupervisor(
     fun sessionLost(cause: Throwable? = null) {
         if (!lazyMode) {
             val started = synchronized(lock) {
-                mutableState.value == State.Live && !isSessionLive() && startLoopLocked(attemptRunning = true)
+                if (mutableState.value == State.Live && !isSessionLive()) {
+                    startLoopLocked(attemptRunning = true)
+                } else {
+                    null
+                }
             }
-            if (started) events.onReconnecting(machineId, cause)
+            if (started != null) {
+                notifyLoopStarted(started, cause)
+                started.job.start()
+            }
             return
         }
-        val next = synchronized(lock) {
+        val transition = synchronized(lock) {
             if (mutableState.value != State.Live || isSessionLive()) {
                 null
             } else if (isInForeground()) {
@@ -161,7 +186,11 @@ internal class SessionSupervisor(
                 enterDormantLocked()
             }
         }
-        next?.let { notifyLazyState(it) }
+        if (transition != null) {
+            transition.cancelledTimer?.cancel()
+            notifyLazyStateIfFresh(transition.epoch, transition.state)
+            transition.timer?.start()
+        }
     }
 
     /**
@@ -176,7 +205,7 @@ internal class SessionSupervisor(
             reconnectNow()
             return
         }
-        val next = synchronized(lock) {
+        val transition = synchronized(lock) {
             if (mutableState.value != State.Live) {
                 null
             } else if (isInForeground()) {
@@ -185,7 +214,11 @@ internal class SessionSupervisor(
                 enterDormantLocked()
             }
         }
-        next?.let { notifyLazyState(it) }
+        if (transition != null) {
+            transition.cancelledTimer?.cancel()
+            notifyLazyStateIfFresh(transition.epoch, transition.state)
+            transition.timer?.start()
+        }
     }
 
     /**
@@ -204,8 +237,10 @@ internal class SessionSupervisor(
             return
         }
         var stateToNotify: State? = null
+        var notifyEpoch = 0L
         var shouldCancelJob: Job? = null
         var shouldCancelLoop: Job? = null
+        var startedTimer: Job? = null
         var runSettleExpiryNow = false
         var expiryGen = 0L
 
@@ -227,8 +262,8 @@ internal class SessionSupervisor(
                             timeSource.markNow().also { settleCapStart = it }
                         }
                         val remainingCap = (networkSettleCap - capStart.elapsedNow()).coerceAtLeast(Duration.ZERO)
-                        mutableState.value = State.NetworkSettle
                         if (current != State.NetworkSettle) {
+                            notifyEpoch = setStateLocked(State.NetworkSettle)
                             stateToNotify = State.NetworkSettle
                         }
                         val gen = ++timerGeneration
@@ -237,14 +272,16 @@ internal class SessionSupervisor(
                             expiryGen = gen
                         } else {
                             val wait = minOf(networkSettleDelay, remainingCap)
-                            timerJob = launchSettleTimerLocked(gen, wait)
+                            val job = createSettleTimerLocked(gen, wait)
+                            timerJob = job
+                            startedTimer = job
                         }
                     } else {
                         // In the background, do not start NetworkSettle or run a liveness check.
                         when (current) {
                             State.LossHold -> {
                                 shouldCancelJob = detachTimerLocked()
-                                mutableState.value = State.Dormant
+                                notifyEpoch = setStateLocked(State.Dormant)
                                 stateToNotify = State.Dormant
                             }
 
@@ -252,14 +289,14 @@ internal class SessionSupervisor(
                                 shouldCancelJob = detachTimerLocked()
                                 settleCapStart = null
                                 val next = if (isSessionLive()) State.Live else State.Dormant
-                                mutableState.value = next
+                                notifyEpoch = setStateLocked(next)
                                 stateToNotify = next
                             }
 
                             is State.Reconnecting -> {
                                 if (pendingSshOperations == 0) {
                                     shouldCancelLoop = detachLoopLocked()
-                                    mutableState.value = State.Dormant
+                                    notifyEpoch = setStateLocked(State.Dormant)
                                     stateToNotify = State.Dormant
                                 } else {
                                     wakeUp.trySend(Unit)
@@ -283,7 +320,8 @@ internal class SessionSupervisor(
 
         shouldCancelLoop?.cancel()
         shouldCancelJob?.cancel()
-        stateToNotify?.let { notifyLazyState(it) }
+        stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
+        startedTimer?.start()
         if (runSettleExpiryNow) {
             scope.launch { onNetworkSettleElapsed(expiryGen) }
         }
@@ -299,8 +337,7 @@ internal class SessionSupervisor(
     fun onForegroundChanged(inForeground: Boolean): Boolean {
         if (!lazyMode) return inForeground
         if (inForeground) {
-            var startedLoop = false
-            var stateToNotify: State? = null
+            var startedLoop: LoopStart? = null
             var checkLiveInForeground = false
             var cancelledTimer: Job? = null
             synchronized(lock) {
@@ -315,12 +352,11 @@ internal class SessionSupervisor(
                         cancelledTimer = detachTimerLocked()
                         settleCapStart = null
                         startedLoop = startLoopLocked(attemptRunning = true)
-                        stateToNotify = mutableState.value
                     }
 
                     is State.Reconnecting -> {
                         if (!current.attemptRunning) {
-                            mutableState.value = State.Reconnecting(current.failures, attemptRunning = true)
+                            setStateLocked(State.Reconnecting(current.failures, attemptRunning = true))
                         }
                         wakeUp.trySend(Unit)
                     }
@@ -331,18 +367,21 @@ internal class SessionSupervisor(
                 }
             }
             cancelledTimer?.cancel()
-            stateToNotify?.let { notifyLazyState(it) }
-            if (startedLoop) events.onReconnecting(machineId, null)
+            startedLoop?.let { started ->
+                notifyLoopStarted(started)
+                started.job.start()
+            }
             return checkLiveInForeground
         } else {
             var stateToNotify: State? = null
+            var notifyEpoch = 0L
             var cancelledTimer: Job? = null
             var cancelledLoop: Job? = null
             synchronized(lock) {
                 when (mutableState.value) {
                     State.LossHold -> {
                         cancelledTimer = detachTimerLocked()
-                        mutableState.value = State.Dormant
+                        notifyEpoch = setStateLocked(State.Dormant)
                         stateToNotify = State.Dormant
                     }
 
@@ -350,14 +389,14 @@ internal class SessionSupervisor(
                         cancelledTimer = detachTimerLocked()
                         settleCapStart = null
                         val next = if (isSessionLive()) State.Live else State.Dormant
-                        mutableState.value = next
+                        notifyEpoch = setStateLocked(next)
                         stateToNotify = next
                     }
 
                     is State.Reconnecting -> {
                         if (pendingSshOperations == 0) {
                             cancelledLoop = detachLoopLocked()
-                            mutableState.value = State.Dormant
+                            notifyEpoch = setStateLocked(State.Dormant)
                             stateToNotify = State.Dormant
                         }
                     }
@@ -373,7 +412,7 @@ internal class SessionSupervisor(
             }
             cancelledLoop?.cancel()
             cancelledTimer?.cancel()
-            stateToNotify?.let { notifyLazyState(it) }
+            stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
             return false
         }
     }
@@ -392,14 +431,12 @@ internal class SessionSupervisor(
             reconnectNow()
             return
         }
-        var startedLoop = false
-        var stateToNotify: State? = null
+        var startedLoop: LoopStart? = null
         var cancelledTimer: Job? = null
         synchronized(lock) {
             when (val current = mutableState.value) {
                 State.Dormant -> {
                     startedLoop = startLoopLocked(attemptRunning = true)
-                    stateToNotify = mutableState.value
                 }
 
                 State.LossHold,
@@ -409,7 +446,6 @@ internal class SessionSupervisor(
                         cancelledTimer = detachTimerLocked()
                         settleCapStart = null
                         startedLoop = startLoopLocked(attemptRunning = true)
-                        stateToNotify = mutableState.value
                     }
                 }
 
@@ -418,14 +454,13 @@ internal class SessionSupervisor(
                 -> {
                     if (trigger == ReconnectTrigger.UserOrForeground) {
                         startedLoop = startLoopLocked(attemptRunning = true)
-                        stateToNotify = mutableState.value
                     }
                 }
 
                 is State.Reconnecting -> {
                     if (trigger != ReconnectTrigger.SshKey) {
                         if (!current.attemptRunning) {
-                            mutableState.value = State.Reconnecting(current.failures, attemptRunning = true)
+                            setStateLocked(State.Reconnecting(current.failures, attemptRunning = true))
                         }
                         wakeUp.trySend(Unit)
                     }
@@ -434,7 +469,6 @@ internal class SessionSupervisor(
                 State.Live -> {
                     if (trigger == ReconnectTrigger.UserOrForeground && !isSessionLive()) {
                         startedLoop = startLoopLocked(attemptRunning = true)
-                        stateToNotify = mutableState.value
                     }
                 }
 
@@ -444,8 +478,10 @@ internal class SessionSupervisor(
             }
         }
         cancelledTimer?.cancel()
-        stateToNotify?.let { notifyLazyState(it) }
-        if (startedLoop) events.onReconnecting(machineId, null)
+        startedLoop?.let { started ->
+            notifyLoopStarted(started)
+            started.job.start()
+        }
     }
 
     /**
@@ -459,6 +495,7 @@ internal class SessionSupervisor(
             block()
         } finally {
             var stateToNotify: State? = null
+            var notifyEpoch = 0L
             var cancelledLoop: Job? = null
             synchronized(lock) {
                 pendingSshOperations = (pendingSshOperations - 1).coerceAtLeast(0)
@@ -466,13 +503,13 @@ internal class SessionSupervisor(
                     val current = mutableState.value
                     if (current is State.Reconnecting && !current.attemptRunning) {
                         cancelledLoop = detachLoopLocked()
-                        mutableState.value = State.Dormant
+                        notifyEpoch = setStateLocked(State.Dormant)
                         stateToNotify = State.Dormant
                     }
                 }
             }
             cancelledLoop?.cancel()
-            stateToNotify?.let { notifyLazyState(it) }
+            stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
         }
     }
 
@@ -499,7 +536,7 @@ internal class SessionSupervisor(
                 is State.Reconnecting -> {
                     networkLost = false
                     wakeUp.trySend(Unit)
-                    false
+                    null
                 }
 
                 State.LossHold,
@@ -509,10 +546,13 @@ internal class SessionSupervisor(
                 is State.Failed,
                 is State.NeedsUser,
                 State.Stopped,
-                -> false
+                -> null
             }
         }
-        if (started) events.onReconnecting(machineId, null)
+        if (started != null) {
+            notifyLoopStarted(started)
+            started.job.start()
+        }
     }
 
     /**
@@ -534,7 +574,7 @@ internal class SessionSupervisor(
 
                     is State.Reconnecting -> {
                         networkLost = true
-                        false
+                        null
                     }
 
                     State.LossHold,
@@ -544,14 +584,18 @@ internal class SessionSupervisor(
                     is State.Failed,
                     is State.NeedsUser,
                     State.Stopped,
-                    -> false
+                    -> null
                 }
             }
-            if (started) events.onReconnecting(machineId, cause)
+            if (started != null) {
+                notifyLoopStarted(started, cause)
+                started.job.start()
+            }
             return
         }
 
         var stateToNotify: State? = null
+        var notifyEpoch = 0L
         var cancelledTimer: Job? = null
         var cancelledLoop: Job? = null
         synchronized(lock) {
@@ -564,7 +608,7 @@ internal class SessionSupervisor(
                     cancelledLoop = detachLoopLocked()
                     cancelledTimer = detachTimerLocked()
                     settleCapStart = null
-                    mutableState.value = State.Dormant
+                    notifyEpoch = setStateLocked(State.Dormant)
                     stateToNotify = State.Dormant
                 }
 
@@ -578,7 +622,7 @@ internal class SessionSupervisor(
         }
         cancelledLoop?.cancel()
         cancelledTimer?.cancel()
-        stateToNotify?.let { notifyLazyState(it) }
+        stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
     }
 
     /**
@@ -613,65 +657,69 @@ internal class SessionSupervisor(
             cancelledLoop = detachLoopLocked()
             cancelledTimer = detachTimerLocked()
             settleCapStart = null
-            mutableState.value = State.Stopped
+            setStateLocked(State.Stopped)
         }
         cancelledLoop?.cancel()
         cancelledTimer?.cancel()
     }
 
     /**
-     * Moves to [State.LossHold] and starts the 2 s timer (D2). Call only while holding [lock].
+     * Moves to [State.LossHold] and creates the lazy 2 s timer (D2). Call only while the caller holds [lock].
      */
-    private fun enterLossHoldLocked(): State {
-        detachTimerLocked()?.cancel()
+    private fun enterLossHoldLocked(): TimerTransition {
+        val cancelledTimer = detachTimerLocked()
         settleCapStart = null
-        mutableState.value = State.LossHold
+        val epoch = setStateLocked(State.LossHold)
         val gen = ++timerGeneration
-        timerJob = scope.launch(start = CoroutineStart.LAZY) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             delay(lossHoldDelay)
             onLossHoldElapsed(gen)
-        }.also { it.start() }
-        return State.LossHold
+        }
+        timerJob = job
+        return TimerTransition(epoch = epoch, state = State.LossHold, timer = job, cancelledTimer = cancelledTimer)
     }
 
     /**
-     * Moves to [State.Dormant] and cancels any timer. Call only while holding [lock].
+     * Moves to [State.Dormant] and detaches any timer. Call only while the caller holds [lock].
      */
-    private fun enterDormantLocked(): State {
-        detachTimerLocked()?.cancel()
+    private fun enterDormantLocked(): TimerTransition {
+        val cancelledTimer = detachTimerLocked()
         settleCapStart = null
-        mutableState.value = State.Dormant
-        return State.Dormant
+        val epoch = setStateLocked(State.Dormant)
+        return TimerTransition(epoch = epoch, state = State.Dormant, timer = null, cancelledTimer = cancelledTimer)
     }
 
     private fun onLossHoldElapsed(gen: Long) {
-        var startedLoop = false
+        var startedLoop: LoopStart? = null
         var stateToNotify: State? = null
+        var notifyEpoch = 0L
         synchronized(lock) {
             if (timerGeneration != gen || mutableState.value != State.LossHold) return
             timerJob = null
             if (isInForeground()) {
                 startedLoop = startLoopLocked(attemptRunning = true)
-                stateToNotify = mutableState.value
             } else {
-                mutableState.value = State.Dormant
+                notifyEpoch = setStateLocked(State.Dormant)
                 stateToNotify = State.Dormant
             }
         }
-        stateToNotify?.let { notifyLazyState(it) }
-        if (startedLoop) events.onReconnecting(machineId, null)
+        startedLoop?.let { started ->
+            notifyLoopStarted(started)
+            started.job.start()
+        } ?: stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
     }
 
-    private fun launchSettleTimerLocked(gen: Long, wait: Duration): Job =
+    private fun createSettleTimerLocked(gen: Long, wait: Duration): Job =
         scope.launch(start = CoroutineStart.LAZY) {
             delay(wait)
             onNetworkSettleElapsed(gen)
-        }.also { it.start() }
+        }
 
     private suspend fun onNetworkSettleElapsed(gen: Long) {
         var shouldRunCheck = false
-        var startedLoop = false
+        var startedLoop: LoopStart? = null
         var stateToNotify: State? = null
+        var notifyEpoch = 0L
 
         synchronized(lock) {
             if (timerGeneration != gen || mutableState.value != State.NetworkSettle) return
@@ -679,21 +727,22 @@ internal class SessionSupervisor(
                 timerJob = null
                 settleCapStart = null
                 val next = if (isSessionLive()) State.Live else State.Dormant
-                mutableState.value = next
+                notifyEpoch = setStateLocked(next)
                 stateToNotify = next
             } else if (!isSessionLive()) {
                 timerJob = null
                 settleCapStart = null
                 startedLoop = startLoopLocked(attemptRunning = true)
-                stateToNotify = mutableState.value
             } else {
                 shouldRunCheck = true
             }
         }
 
         if (!shouldRunCheck) {
-            stateToNotify?.let { notifyLazyState(it) }
-            if (startedLoop) events.onReconnecting(machineId, null)
+            startedLoop?.let { started ->
+                notifyLoopStarted(started)
+                started.job.start()
+            } ?: stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
             return
         }
 
@@ -706,7 +755,7 @@ internal class SessionSupervisor(
             settleCapStart = null
             when (livenessResult) {
                 LivenessResult.Live -> {
-                    mutableState.value = State.Live
+                    notifyEpoch = setStateLocked(State.Live)
                     stateToNotify = State.Live
                     verifiedLive = true
                 }
@@ -714,20 +763,22 @@ internal class SessionSupervisor(
                 is LivenessResult.Dead -> {
                     if (isInForeground()) {
                         startedLoop = startLoopLocked(attemptRunning = true)
-                        stateToNotify = mutableState.value
                     } else {
-                        mutableState.value = State.Dormant
+                        notifyEpoch = setStateLocked(State.Dormant)
                         stateToNotify = State.Dormant
                     }
                 }
             }
         }
 
-        stateToNotify?.let { notifyLazyState(it) }
+        startedLoop?.let { started ->
+            notifyLoopStarted(started)
+            started.job.start()
+            return
+        }
+        stateToNotify?.let { notifyLazyStateIfFresh(notifyEpoch, it) }
         if (verifiedLive) {
             events.onLivenessVerified(machineId, afterNetworkChange = true)
-        } else if (startedLoop) {
-            events.onReconnecting(machineId, null)
         }
     }
 
@@ -758,19 +809,27 @@ internal class SessionSupervisor(
         return existing
     }
 
+    /** Updates [mutableState] and increments [stateEpoch]. Call only while the caller holds [lock]. */
+    private fun setStateLocked(next: State): Long {
+        mutableState.value = next
+        return ++stateEpoch
+    }
+
     /**
-     * Starts the loop and returns true. [attemptRunning] is false when the loop starts with a wait for the network.
-     * Call it only while [lock] is held.
+     * Creates a lazy reconnect loop and records it in [loop]. Call only while the caller holds [lock].
+     *
+     * The caller notifies [events] before it starts [LoopStart.job], so that a fast attempt cannot outrun the
+     * initial reconnect notification.
      */
-    private fun startLoopLocked(attemptRunning: Boolean): Boolean {
-        mutableState.value = State.Reconnecting(failures = 0, attemptRunning = attemptRunning)
+    private fun startLoopLocked(attemptRunning: Boolean): LoopStart {
+        val nextState = State.Reconnecting(failures = 0, attemptRunning = attemptRunning)
+        val epoch = setStateLocked(nextState)
         // Remove a signal of an earlier loop.
         wakeUp.tryReceive()
-        // Record the job before it starts, so that the loop can compare itself with [loop].
+        // Record the lazy job before the caller starts it, so that the loop can compare itself with [loop].
         val job = scope.launch(start = CoroutineStart.LAZY) { runLoop() }
         loop = job
-        job.start()
-        return true
+        return LoopStart(epoch = epoch, state = nextState, job = job)
     }
 
     private suspend fun runLoop() {
@@ -780,16 +839,17 @@ internal class SessionSupervisor(
             while (true) {
                 if (!lazyMode && networkLost) {
                     // Each attempt fails with no network. Wait for reconnectNow, and then start the delays again.
-                    if (!setStateIfCurrentLoop(job, State.Reconnecting(failures, attemptRunning = false))) return
+                    if (setStateIfCurrentLoop(job, State.Reconnecting(failures, attemptRunning = false)) == null) return
                     wakeUp.receive()
                     failures = 0
                     continue
                 }
-                if (!setStateIfCurrentLoop(job, State.Reconnecting(failures, attemptRunning = true))) return
+                if (setStateIfCurrentLoop(job, State.Reconnecting(failures, attemptRunning = true)) == null) return
                 when (val result = runAttempt()) {
                     SshAuthResult.Success -> {
-                        if (setStateIfCurrentLoop(job, State.Live, finishLoop = true)) {
-                            if (lazyMode) notifyLazyState(State.Live)
+                        val epoch = setStateIfCurrentLoop(job, State.Live, finishLoop = true)
+                        if (epoch != null) {
+                            notifyLazyStateIfFresh(epoch, State.Live)
                             events.onReconnected(machineId)
                         }
                         return
@@ -797,26 +857,27 @@ internal class SessionSupervisor(
 
                     is SshAuthResult.NetworkError -> {
                         if (lazyMode) {
-                            val goDormant = synchronized(lock) {
+                            val dormantEpoch = synchronized(lock) {
                                 if (loop !== job || mutableState.value == State.Stopped) {
                                     return
                                 }
                                 if (!isInForeground() && pendingSshOperations == 0) {
                                     loop = null
-                                    mutableState.value = State.Dormant
-                                    true
+                                    setStateLocked(State.Dormant)
                                 } else {
-                                    false
+                                    null
                                 }
                             }
-                            if (goDormant) {
-                                notifyLazyState(State.Dormant)
+                            if (dormantEpoch != null) {
+                                notifyLazyStateIfFresh(dormantEpoch, State.Dormant)
                                 return
                             }
                         }
                         failures++
                         val nextDelay = delayAfter(failures)
-                        if (!setStateIfCurrentLoop(job, State.Reconnecting(failures, attemptRunning = false))) return
+                        if (setStateIfCurrentLoop(job, State.Reconnecting(failures, attemptRunning = false)) == null) {
+                            return
+                        }
                         events.onReconnectFailed(machineId, failures, result, nextDelay)
                         // A signal from reconnectNow or triggerReconnect stops the delay and resets backoff.
                         if (withTimeoutOrNull(nextDelay) { wakeUp.receive() } != null) failures = 0
@@ -825,7 +886,7 @@ internal class SessionSupervisor(
                     // All other results are non-network failures.
                     else -> {
                         if (!lazyMode) {
-                            if (setStateIfCurrentLoop(job, State.NeedsUser(result), finishLoop = true)) {
+                            if (setStateIfCurrentLoop(job, State.NeedsUser(result), finishLoop = true) != null) {
                                 events.onNeedsUser(machineId, result)
                             }
                             return
@@ -835,9 +896,10 @@ internal class SessionSupervisor(
                             LazyFailureClass.Stopped -> State.Stopped
                             LazyFailureClass.Failed -> State.Failed(result)
                         }
-                        if (setStateIfCurrentLoop(job, nextState, finishLoop = true)) {
-                            notifyLazyState(nextState)
+                        val epoch = setStateIfCurrentLoop(job, nextState, finishLoop = true)
+                        if (epoch != null) {
                             events.onNeedsUser(machineId, result)
+                            notifyLazyStateIfFresh(epoch, nextState)
                         }
                         return
                     }
@@ -849,7 +911,7 @@ internal class SessionSupervisor(
             synchronized(lock) {
                 if (loop === job && mutableState.value is State.Reconnecting) {
                     loop = null
-                    mutableState.value = State.Stopped
+                    setStateLocked(State.Stopped)
                 }
             }
         }
@@ -872,20 +934,45 @@ internal class SessionSupervisor(
         }
 
     /**
-     * Sets [next] and returns true only when [job] is still the active [loop] and the state is not [State.Stopped].
+     * Sets [next] and returns the new epoch only when [job] is still the active [loop] and the state is not
+     * [State.Stopped].
      */
     private fun setStateIfCurrentLoop(
         job: Job?,
         next: State,
         finishLoop: Boolean = false,
-    ): Boolean = synchronized(lock) {
+    ): Long? = synchronized(lock) {
         if (loop !== job || mutableState.value == State.Stopped) {
-            false
+            null
         } else {
-            mutableState.value = next
+            val epoch = setStateLocked(next)
             if (next == State.Live) networkLost = false
             if (finishLoop) loop = null
-            true
+            epoch
+        }
+    }
+
+    /** Sends [state] to [events] only when no newer transition replaced [epoch]. */
+    private fun notifyLazyStateIfFresh(epoch: Long, state: State) {
+        if (!lazyMode) return
+        synchronized(notifyLock) {
+            if (epoch <= lastNotifiedEpoch) return
+            val currentEpoch = synchronized(lock) { stateEpoch }
+            if (currentEpoch != epoch) return
+            lastNotifiedEpoch = epoch
+            notifyLazyState(state)
+        }
+    }
+
+    /** Sends the initial reconnect notifications only when no newer transition replaced [started]. */
+    private fun notifyLoopStarted(started: LoopStart, cause: Throwable? = null) {
+        synchronized(notifyLock) {
+            if (started.epoch <= lastNotifiedEpoch) return
+            val currentEpoch = synchronized(lock) { stateEpoch }
+            if (currentEpoch != started.epoch) return
+            lastNotifiedEpoch = started.epoch
+            if (lazyMode) notifyLazyState(started.state)
+            events.onReconnecting(machineId, cause)
         }
     }
 

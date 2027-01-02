@@ -16,12 +16,19 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 
 /**
  * Unit tests of the full lazy control-lane state table of [SessionSupervisor] in virtual time (decision 6,
@@ -520,6 +527,92 @@ class LazySessionSupervisorTest {
         runCurrent()
         assertEquals(SessionSupervisor.State.Stopped, supervisor.state.value)
         assertFalse(pollStopped.await(), "Poll must exit on Stopped")
+    }
+
+    @Test
+    fun fastFailureInLazyAttemptNeverOvertakesInitialReconnectingNotification() = runBlocking {
+        // Real threads: a fast non-network failure on Dispatchers.IO must not finish before onReconnecting runs.
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            repeat(200) {
+                val trace = CopyOnWriteArrayList<String>()
+                var observedLane: MoshControlLaneState = MoshControlLaneState.Open
+                var observedSshLane: SshLaneState = SshLaneState.Live
+                val needsUserDone = CompletableDeferred<Unit>()
+                val lazyNeedsLoginDone = CompletableDeferred<Unit>()
+                val raceEvents = object : SessionEvents {
+                    override fun onReconnecting(machineId: String, cause: Throwable?) {
+                        trace += "reconnecting"
+                        observedLane = MoshControlLaneState.Offline
+                        observedSshLane = SshLaneState.Reconnecting
+                    }
+
+                    override fun onReconnectFailed(
+                        machineId: String,
+                        failures: Int,
+                        result: SshAuthResult.NetworkError,
+                        nextDelay: Duration,
+                    ) = Unit
+
+                    override suspend fun onReconnected(machineId: String) = Unit
+
+                    override suspend fun onNeedsUser(machineId: String, result: SshAuthResult) {
+                        trace += "needs_user"
+                        needsUserDone.complete(Unit)
+                    }
+
+                    override fun onLazyStateChanged(
+                        machineId: String,
+                        laneState: MoshControlLaneState,
+                        sshLaneState: SshLaneState,
+                        cause: String?,
+                    ) {
+                        trace += "state:$laneState/$sshLaneState"
+                        observedLane = laneState
+                        observedSshLane = sshLaneState
+                        if (laneState == MoshControlLaneState.NeedsLogin) {
+                            lazyNeedsLoginDone.complete(Unit)
+                        }
+                    }
+                }
+                val supervisor = SessionSupervisor(
+                    machineId = MACHINE_ID,
+                    scope = ioScope,
+                    delayAfter = ::noJitterDelay,
+                    isSessionLive = { false },
+                    attempt = { SshAuthResult.UserAuthRequired("k1", UserAuthOutcome.NoUi) },
+                    events = raceEvents,
+                    lazyMode = true,
+                    isInForeground = { false },
+                )
+                try {
+                    supervisor.sessionLost()
+                    assertEquals(SessionSupervisor.State.Dormant, supervisor.state.value)
+                    supervisor.triggerReconnect(SessionSupervisor.ReconnectTrigger.SshOperation)
+                    withTimeout(2.seconds) {
+                        supervisor.state.first { it is SessionSupervisor.State.NeedsLogin }
+                        needsUserDone.await()
+                        lazyNeedsLoginDone.await()
+                    }
+                    assertEquals(
+                        listOf(
+                            "state:Offline/Dormant",
+                            "state:Offline/Reconnecting",
+                            "reconnecting",
+                            "needs_user",
+                            "state:NeedsLogin/NeedsLogin",
+                        ),
+                        trace,
+                    )
+                    assertEquals(MoshControlLaneState.NeedsLogin, observedLane)
+                    assertEquals(SshLaneState.NeedsLogin, observedSshLane)
+                } finally {
+                    supervisor.stop()
+                }
+            }
+        } finally {
+            ioScope.cancel()
+        }
     }
 
     private fun TestScope.lazySupervisor(

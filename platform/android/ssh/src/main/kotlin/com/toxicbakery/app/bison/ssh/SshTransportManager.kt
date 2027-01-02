@@ -220,7 +220,7 @@ class SshTransportManager(
                 tag = "Roaming",
                 message = "The session works on the new network",
             )
-            if (moshUdpEngine.hasMoshMachine(machineId)) {
+            if (moshUdpEngine.hasMoshMachine(machineId) && isControlLaneLive(machineId)) {
                 moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = afterNetworkChange)
             }
             if (sshStateManager.roamingState.value[machineId] == RoamingStatus.RoamingReconnect) {
@@ -457,22 +457,28 @@ class SshTransportManager(
     ) = withContext(NonCancellable) {
         when (SessionSupervisor.classifyLazyFailure(result)) {
             SessionSupervisor.LazyFailureClass.NeedsLogin -> {
-                releaseControlLane(machineId, stopSupervisor = false)
-                moshUdpEngine.onControlLaneOffline(
-                    machineId = machineId,
-                    laneState = MoshControlLaneState.NeedsLogin,
-                    sshLaneState = SshLaneState.NeedsLogin,
-                )
+                val currentLane = backend.controlLaneSshState(machineId)
+                if (currentLane == null || currentLane == SshLaneState.NeedsLogin) {
+                    releaseControlLane(machineId, stopSupervisor = false)
+                    moshUdpEngine.onControlLaneOffline(
+                        machineId = machineId,
+                        laneState = MoshControlLaneState.NeedsLogin,
+                        sshLaneState = SshLaneState.NeedsLogin,
+                    )
+                }
             }
 
             SessionSupervisor.LazyFailureClass.Failed -> {
-                releaseControlLane(machineId, stopSupervisor = false)
-                moshUdpEngine.onControlLaneOffline(
-                    machineId = machineId,
-                    laneState = MoshControlLaneState.Offline,
-                    cause = failureCauseText(result),
-                    sshLaneState = SshLaneState.Failed,
-                )
+                val currentLane = backend.controlLaneSshState(machineId)
+                if (currentLane == null || currentLane == SshLaneState.Failed) {
+                    releaseControlLane(machineId, stopSupervisor = false)
+                    moshUdpEngine.onControlLaneOffline(
+                        machineId = machineId,
+                        laneState = MoshControlLaneState.Offline,
+                        cause = failureCauseText(result),
+                        sshLaneState = SshLaneState.Failed,
+                    )
+                }
             }
 
             SessionSupervisor.LazyFailureClass.Stopped -> {
@@ -626,7 +632,9 @@ class SshTransportManager(
         if (!backend.onControlLaneForegroundChanged(machineId, active = true)) return
         when (val liveness = backend.checkLiveness(machineId, LIVENESS_TIMEOUT)) {
             LivenessResult.Live -> {
-                moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
+                if (isControlLaneLive(machineId)) {
+                    moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
+                }
             }
 
             is LivenessResult.Dead -> {
@@ -1071,7 +1079,7 @@ class SshTransportManager(
                     tag = "Roaming",
                     message = "The session works on the new network",
                 )
-                if (isMoshMachine) {
+                if (isMoshMachine && isControlLaneLive(machineId)) {
                     moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
                 }
                 if (sshStateManager.roamingState.value[machineId] == RoamingStatus.RoamingReconnect) {
@@ -1206,18 +1214,24 @@ class SshTransportManager(
      * keeps [RoamingStatus.SurfaceParked] and reads no surface: the poll reads the new state when the lease comes on.
      * Then it sends the queued prompts.
      */
+    /** Returns true when the backend has no control-lane supervisor or reports [SshLaneState.Live]. */
+    private fun isControlLaneLive(machineId: String): Boolean {
+        val state = backend.controlLaneSshState(machineId)
+        return state == null || state == SshLaneState.Live
+    }
+
     private suspend fun restoreAfterReconnect(machineId: String) {
         val machine = activeMachines[machineId] ?: return
         val isMoshMachine = moshUdpEngine.hasMoshMachine(machineId)
         if (!isLeaseOn(machineId)) {
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.SurfaceParked)
-            if (isMoshMachine) {
+            if (isMoshMachine && isControlLaneLive(machineId)) {
                 moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
             }
         } else {
             // This also sets RoamingStatus.Healthy, so that the queued prompts do not go back into the queue.
             setSurfaceLease(machineId, active = true)
-            if (isMoshMachine) {
+            if (isMoshMachine && isControlLaneLive(machineId)) {
                 moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
             }
             refreshSurfaceAfterReconnect(machine)

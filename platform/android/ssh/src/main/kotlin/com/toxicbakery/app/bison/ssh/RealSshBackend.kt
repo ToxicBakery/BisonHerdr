@@ -837,6 +837,9 @@ class RealSshBackend internal constructor(
         client.triggerControlLaneReconnect(machineId, SessionSupervisor.ReconnectTrigger.SshOperation)
     }
 
+    override fun controlLaneSshState(machineId: String): SshLaneState =
+        client.controlLaneSshState(machineId)
+
     internal companion object {
         /** The default network key when no Android network handle is provided. */
         const val DEFAULT_NETWORK_KEY: String = "default"

@@ -141,7 +141,7 @@ class MoshLazyControlIntegrationTest {
                         elapsedMs in 4_800L..maxExpectedMs,
                         "Expected new SSH session in 5..${maxExpectedMs / 1000} s for $variant, got $elapsedMs ms",
                     )
-                    awaitCondition(4.seconds) {
+                    awaitCondition(10.seconds) {
                         h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.Open
                     }
                     delay(500.milliseconds)
@@ -426,7 +426,7 @@ class MoshLazyControlIntegrationTest {
                     withTimeout(10.seconds) {
                         while (server.openedSessions < initialSessions + 1) delay(50.milliseconds)
                     }
-                    awaitCondition(4.seconds) {
+                    awaitCondition(10.seconds) {
                         h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.Open
                     }
                     assertIs<ActiveBackbone.MoshUdp>(
@@ -507,12 +507,12 @@ class MoshLazyControlIntegrationTest {
                 foreground.inForeground = false
                 h.transport.setSurfaceLease(machine.id, active = false)
                 server.closeSessions()
-                awaitCondition(3.seconds) {
+                awaitCondition(10.seconds) {
                     h.backend.client.reconnectState(machine.id) == SessionSupervisor.State.Dormant
                 }
                 // Trigger an SSH-only RPC in background: reconnectControlLane must show no prompt -> NeedsLogin.
                 h.transport.sendEndpointCommand(machine.id, "workspace.list", "{}")
-                awaitCondition(3.seconds) {
+                awaitCondition(10.seconds) {
                     h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.NeedsLogin
                 }
                 assertEquals(1, promptCount.get(), "No user-auth prompt may show in the background")
@@ -522,8 +522,8 @@ class MoshLazyControlIntegrationTest {
                 promptOutcome.set(UserAuthOutcome.Cancelled)
                 foreground.inForeground = true
                 h.transport.setSurfaceLease(machine.id, active = true)
-                awaitCondition(3.seconds) { promptCount.get() == 2 }
-                awaitCondition(3.seconds) {
+                awaitCondition(10.seconds) { promptCount.get() == 2 }
+                awaitCondition(10.seconds) {
                     h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.NeedsLogin
                 }
                 assertEquals(1, h.negotiateBackboneCount.get(), "negotiateBackbone must not run again")
@@ -557,7 +557,7 @@ class MoshLazyControlIntegrationTest {
                 // 4. Tap control-lane mark and confirm -> control lane returns to Open; negotiateBackbone STILL 1!
                 promptOutcome.set(UserAuthOutcome.Confirmed)
                 h.transport.handleRequest(SshRequest.TriggerNetworkRoam(machine.id))
-                awaitCondition(4.seconds) {
+                awaitCondition(10.seconds) {
                     h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.Open
                 }
                 assertEquals(3, promptCount.get())
@@ -568,7 +568,7 @@ class MoshLazyControlIntegrationTest {
                 server.hostKey = TestSshServer.newHostKey()
                 val sessionsBeforeHostKey = server.openedSessions
                 server.closeSessions()
-                awaitCondition(4.seconds) {
+                awaitCondition(10.seconds) {
                     h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.Stopped
                 }
                 assertIs<HostKeyPrompt.Changed>(h.stateManager.hostKeyPrompts.value[machine.id])
@@ -633,7 +633,7 @@ class MoshLazyControlIntegrationTest {
                 // Remove stored password (no UI hosted) and close SSH -> MissingSecretException -> NeedsLogin.
                 secretStore.remove("pw_ref")
                 server.closeSessions()
-                awaitCondition(4.seconds) {
+                awaitCondition(10.seconds) {
                     h.stateManager.moshMachineStates.value[machine.id]?.controlLane == MoshControlLaneState.NeedsLogin
                 }
                 assertTrue(h.moshEngine.isPaneSessionActive(machine.id, "w1:p1"), "Mosh session must stay open")

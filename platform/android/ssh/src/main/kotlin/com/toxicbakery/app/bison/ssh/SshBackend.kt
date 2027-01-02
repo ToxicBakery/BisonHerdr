@@ -2,6 +2,7 @@ package com.toxicbakery.app.bison.ssh
 
 import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
 import kotlin.time.Duration
@@ -186,4 +187,10 @@ interface SshBackend {
      * `NetworkSettle`; does nothing in `NeedsLogin`, `Failed`, or `Stopped`).
      */
     fun triggerControlLaneForOperation(machineId: String) = Unit
+
+    /**
+     * Returns the current [SshLaneState] of the control lane of [machineId], or null when this backend has no
+     * control-lane supervisor for it.
+     */
+    fun controlLaneSshState(machineId: String): SshLaneState? = null
 }
