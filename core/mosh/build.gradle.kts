@@ -30,6 +30,12 @@ kotlin {
     }
 
     sourceSets {
+        commonMain {
+            dependencies {
+                api(libs.kotlinx.coroutines.core)
+                implementation(libs.arbor)
+            }
+        }
         getByName("jvmSharedMain") {
             dependencies {
                 implementation(libs.bouncycastle.bcprov)
@@ -38,6 +44,7 @@ kotlin {
         commonTest {
             dependencies {
                 implementation(libs.kotlin.test)
+                implementation(libs.kotlinx.coroutines.test)
             }
         }
         jvmTest {
