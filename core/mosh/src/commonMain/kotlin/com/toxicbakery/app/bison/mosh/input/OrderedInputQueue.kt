@@ -34,6 +34,7 @@ enum class SshLaneState {
     Dormant,
     LossHold,
     NetworkSettle,
+    Reconnecting,
     NeedsLogin,
     Failed,
     Stopped,

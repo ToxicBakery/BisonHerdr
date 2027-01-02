@@ -146,4 +146,44 @@ interface SshBackend {
      * default backend has no lock, and runs [block] at once. Returns the result of [block].
      */
     fun <T> withFrameLock(machineId: String, block: () -> T): T = block()
+
+    /**
+     * Releases only the SSH control lane of [machineId], and keeps its Mosh sessions open (decision 6). When
+     * [stopSupervisor] is true (for example on a `Stopped`-class cause), this also stops the supervisor and poll
+     * loop. When false (for `NeedsLogin` or `Failed`), the supervisor stays so a tap on the mark or a foreground move
+     * can start an attempt.
+     */
+    fun releaseControlLane(machineId: String, stopSupervisor: Boolean = false) = Unit
+
+    /**
+     * Tells a lazy control-lane supervisor of [machineId] that the default network became available or changed its
+     * properties. Returns true when a lazy supervisor owns the machine (so the caller does not run an immediate
+     * liveness check), and false otherwise.
+     */
+    fun onControlLaneNetworkChanged(machineId: String): Boolean = false
+
+    /**
+     * Tells a lazy control-lane supervisor of [machineId] that the app moved to the foreground ([active] = true) or
+     * to the background ([active] = false). Returns true when [active] is true and the caller must run the foreground
+     * liveness check once (state is `Live`, or no lazy supervisor exists).
+     */
+    fun onControlLaneForegroundChanged(machineId: String, active: Boolean): Boolean = active
+
+    /**
+     * Tells a lazy control-lane supervisor of [machineId] that a foreground liveness check failed in `Live`. Moves
+     * the supervisor to `LossHold` in the foreground, or `Dormant` in the background.
+     */
+    fun onControlLaneLivenessFailed(machineId: String, deadSessionId: Long?) = reconnectNow(machineId, deadSessionId)
+
+    /**
+     * Starts a control-lane reconnect for [machineId] on a tap on the mark. Starts an attempt from `Dormant`,
+     * `LossHold`, `NetworkSettle`, `NeedsLogin`, or `Failed`. Does nothing in `Stopped`.
+     */
+    fun retryControlLane(machineId: String) = Unit
+
+    /**
+     * Triggers a control-lane reconnect for [machineId] for an SSH-only operation (from `Dormant`, `LossHold`, or
+     * `NetworkSettle`; does nothing in `NeedsLogin`, `Failed`, or `Stopped`).
+     */
+    fun triggerControlLaneForOperation(machineId: String) = Unit
 }

@@ -13,6 +13,8 @@ import com.toxicbakery.app.bison.model.KnownHost
 import com.toxicbakery.app.bison.model.SshAuthMethod
 import com.toxicbakery.app.bison.mosh.input.OrderedInputQueue
 import com.toxicbakery.app.bison.mosh.input.SshCallResult
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
+import com.toxicbakery.app.bison.ssh.SessionSupervisor.Companion.toSshLaneState
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.AgentStatusTransitions
 import com.toxicbakery.app.bison.protocol.AgentStatusUpdate
@@ -514,6 +516,19 @@ internal class RealHerdrSshClient(
         override suspend fun onNeedsUser(machineId: String, result: SshAuthResult) {
             sessionEvents?.onNeedsUser(machineId, result)
         }
+
+        override fun onLazyStateChanged(
+            machineId: String,
+            laneState: MoshControlLaneState,
+            sshLaneState: SshLaneState,
+            cause: String?,
+        ) {
+            sessionEvents?.onLazyStateChanged(machineId, laneState, sshLaneState, cause)
+        }
+
+        override suspend fun onLivenessVerified(machineId: String, afterNetworkChange: Boolean) {
+            sessionEvents?.onLivenessVerified(machineId, afterNetworkChange)
+        }
     }
 
     private val inputLaneLocks = ConcurrentHashMap<String, Mutex>()
@@ -786,6 +801,7 @@ internal class RealHerdrSshClient(
             route = route,
             lane = WorkerLane.Poll,
             commands = listOf(RemoteShellCommand.Exec(command)),
+            triggerLazyReconnect = true,
         )
     }
 
@@ -833,35 +849,61 @@ internal class RealHerdrSshClient(
         machine: HostMachine,
         route: ResolvedSshRoute,
         isSurfaceActive: () -> Boolean,
+        lazyMode: Boolean = false,
+        reconnectAttempt: (suspend () -> SshAuthResult)? = null,
+        lossHoldDelay: Duration = SessionSupervisor.DEFAULT_LOSS_HOLD_DELAY,
+        networkSettleDelay: Duration = SessionSupervisor.DEFAULT_NETWORK_SETTLE_DELAY,
+        networkSettleCap: Duration = SessionSupervisor.DEFAULT_NETWORK_SETTLE_CAP,
     ) {
         val supervisor = SessionSupervisor(
             machineId = machine.id,
             scope = reconnectScope,
             delayAfter = reconnectDelays,
             isSessionLive = { liveSession(machine.id) != null },
-            attempt = { reconnectAttempt(machine, route) },
+            attempt = reconnectAttempt ?: { reconnectAttempt(machine, route) },
             events = supervisorEvents,
+            lazyMode = lazyMode,
+            isInForeground = isSurfaceActive,
+            checkLiveness = { checkLiveness(machine.id, SshTransportManager.LIVENESS_TIMEOUT) },
+            timeSource = timeSource,
+            lossHoldDelay = lossHoldDelay,
+            networkSettleDelay = networkSettleDelay,
+            networkSettleCap = networkSettleCap,
         )
         supervisors.put(machine.id, supervisor)?.stop()
         connectSteps -= machine.id
         pollJobs.remove(machine.id)?.cancel()
         val job = scope.launch {
             var agentWatch: Job? = null
+            val sessionMonitor: Job? = if (lazyMode && remoteBatchExecutor == null) {
+                launch {
+                    while (isActive && supervisor.awaitLive()) {
+                        if (liveSession(machine.id) == null) {
+                            supervisor.sessionLost()
+                        }
+                        delay(LAZY_SESSION_MONITOR_INTERVAL_MS)
+                    }
+                }
+            } else {
+                null
+            }
             try {
                 while (isActive && supervisor.awaitLive()) {
                     if (isSurfaceActive()) {
                         agentWatch?.cancel()
                         agentWatch = null
-                        runCatching {
-                            refreshSnapshotAndSurface(machine, route)
-                        }.onFailure { err ->
-                            ensureActive()
-                            sshDebugLog.record(
-                                machineId = machine.id,
-                                tag = "RealSSH",
-                                message = "Live poll warning: ${err.message}",
-                                isError = true,
-                            )
+                        if (!lazyMode || supervisor.state.value == SessionSupervisor.State.Live) {
+                            runCatching {
+                                refreshSnapshotAndSurface(machine, route)
+                            }.onFailure { err ->
+                                ensureActive()
+                                sshDebugLog.record(
+                                    machineId = machine.id,
+                                    tag = "RealSSH",
+                                    message = "Live poll warning: ${err.message}",
+                                    isError = true,
+                                )
+                            }
                         }
                     } else if (agentWatch?.isActive != true) {
                         agentWatch = startAgentWatch(machine, route, supervisor)
@@ -874,6 +916,7 @@ internal class RealHerdrSshClient(
                     delay(pollInterval)
                 }
             } finally {
+                sessionMonitor?.cancel()
                 agentWatch?.cancel()
             }
         }
@@ -940,6 +983,87 @@ internal class RealHerdrSshClient(
             cachedInputs.remove(machineId)
             viewportSizes.remove(machineId)
         }
+    }
+
+    /**
+     * Releases only the SSH control lane of [machineId] without clearing frame state or Mosh sessions (decision 6).
+     * When [stopSupervisor] is true (for a `Stopped` cause), also stops the supervisor and poll job.
+     */
+    internal fun releaseControlLane(machineId: String, stopSupervisor: Boolean) {
+        if (stopSupervisor) {
+            supervisors.remove(machineId)?.stop()
+            pollJobs.remove(machineId)?.cancel()
+        }
+        inputWorkers.remove(machineId)?.close()
+        pollWorkers.remove(machineId)?.close()
+        closeSessions(machineId)
+    }
+
+    /** Returns true when [machineId] currently has a lazy control-lane supervisor. */
+    internal fun hasLazySupervisor(machineId: String): Boolean = supervisors[machineId]?.lazyMode == true
+
+    /**
+     * Notifies the lazy supervisor of [machineId] of a default network change (`onAvailable` /
+     * `onLinkPropertiesChanged`). Returns true when a lazy supervisor handled the event.
+     */
+    internal fun onControlLaneNetworkChanged(machineId: String): Boolean {
+        val supervisor = supervisors[machineId] ?: return false
+        if (!supervisor.lazyMode) return false
+        supervisor.networkChanged()
+        return true
+    }
+
+    /**
+     * Notifies the lazy supervisor of [machineId] of a foreground/background change. Returns true when [active] is
+     * true and the caller must run the foreground liveness check once.
+     */
+    internal fun onControlLaneForegroundChanged(machineId: String, active: Boolean): Boolean {
+        val supervisor = supervisors[machineId] ?: return active
+        if (!supervisor.lazyMode) return active
+        return supervisor.onForegroundChanged(active)
+    }
+
+    /**
+     * Reports that a foreground liveness check for [machineId] failed in `Live`. Moves a lazy supervisor to
+     * `LossHold` in the foreground (or `Dormant` in the background), unless a newer session already replaced
+     * [deadSessionId].
+     */
+    internal fun onControlLaneLivenessFailed(machineId: String, deadSessionId: Long?) {
+        val liveSessionId = liveSession(machineId)?.let(sessionIds::get)
+        if (deadSessionId != null && liveSessionId != null && liveSessionId != deadSessionId) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "RealSSH",
+                message = "The failed check used an old session. The new session stays open.",
+            )
+            return
+        }
+        val supervisor = supervisors[machineId] ?: return
+        if (supervisor.lazyMode) {
+            supervisor.livenessFailed()
+        } else {
+            supervisor.reconnectNow()
+        }
+    }
+
+    /** Triggers a reconnect on the supervisor of [machineId] with [trigger]. */
+    internal fun triggerControlLaneReconnect(
+        machineId: String,
+        trigger: SessionSupervisor.ReconnectTrigger,
+    ) {
+        val supervisor = supervisors[machineId] ?: return
+        if (supervisor.lazyMode) {
+            supervisor.triggerReconnect(trigger)
+        } else if (trigger != SessionSupervisor.ReconnectTrigger.SshKey) {
+            supervisor.reconnectNow()
+        }
+    }
+
+    /** Returns the current [SshLaneState] for [machineId] from its supervisor, or from [hasLiveSession]. */
+    internal fun controlLaneSshState(machineId: String): SshLaneState {
+        val supervisor = supervisors[machineId]
+        if (supervisor != null) return supervisor.state.value.toSshLaneState()
+        return if (liveSession(machineId) != null) SshLaneState.Live else SshLaneState.Stopped
     }
 
     /**
@@ -1176,6 +1300,14 @@ internal class RealHerdrSshClient(
         machine: HostMachine,
         route: ResolvedSshRoute,
     ): Boolean = withContext(Dispatchers.IO) {
+        val supervisor = supervisors[machine.id]
+        if (supervisor != null && supervisor.lazyMode) {
+            if (supervisor.state.value != SessionSupervisor.State.Live) return@withContext false
+            if (remoteBatchExecutor == null && liveSession(machine.id) == null) {
+                supervisor.sessionLost()
+                return@withContext false
+            }
+        }
         val pollStartInputSeq = inputSequence.get()
         val pollStartConfirmedSeq = lastInputConfirmedSeq[machine.id] ?: 0L
         // The first batch sets these values in the lock of the Poll lane. For each pane, Herdr answered the scroll
@@ -1755,7 +1887,13 @@ internal class RealHerdrSshClient(
                         add(RemoteShellCommand.ApiBridgeLine(buildPaneReadJsonLine(targetPaneId)))
                     }
                 }
-                val out = executeBatchOnLane(machine, route, WorkerLane.Input, cmds)
+                val out = executeBatchOnLane(
+                    machine = machine,
+                    route = route,
+                    lane = WorkerLane.Input,
+                    commands = cmds,
+                    triggerLazyReconnect = true,
+                )
                 if (readAfterInput && !targetPaneId.isNullOrBlank()) {
                     val updatedAnsi = extractPaneAnsiFromResponse(out, targetPaneId)
                     if (updatedAnsi != null) {
@@ -1787,6 +1925,7 @@ internal class RealHerdrSshClient(
                 route = route,
                 lane = WorkerLane.Poll,
                 commands = listOf(RemoteShellCommand.ApiBridgeLine(ndjsonLine)),
+                triggerLazyReconnect = true,
             )
         }.getOrElse { err ->
             sshDebugLog.record(
@@ -1846,6 +1985,7 @@ internal class RealHerdrSshClient(
                 route = route,
                 lane = WorkerLane.Input,
                 commands = listOf(RemoteShellCommand.ApiBridgeLine(pasteLine)),
+                triggerLazyReconnect = true,
                 nextBatch = { output ->
                     if (sentFollowUp || !PromptSubmission.accepted(pasteRequest, output)) {
                         null
@@ -2216,6 +2356,7 @@ internal class RealHerdrSshClient(
                         route = route,
                         lane = WorkerLane.Input,
                         commands = coalescedRpcCommands,
+                        triggerLazyReconnect = true,
                     )
                     withFrames(machine.id) {
                         lastInputConfirmedSeq.compute(machine.id) { _, prev ->
@@ -2264,6 +2405,7 @@ internal class RealHerdrSshClient(
                             route = route,
                             lane = WorkerLane.Input,
                             commands = listOf(readCommand),
+                            triggerLazyReconnect = true,
                         )
                         val settledAnsi = extractPaneAnsiFromResponse(followUpOut, targetPaneId) ?: immediateAnsi
                         if (settledAnsi != null) {
@@ -2516,6 +2658,7 @@ internal class RealHerdrSshClient(
             route = route,
             lane = WorkerLane.Input,
             commands = pending + readCommand,
+            triggerLazyReconnect = true,
             nextBatch = { output ->
                 pending = linesToSendAgain(machine, pending, output)
                 if (pending.isEmpty()) null else pending + readCommand
@@ -2849,6 +2992,7 @@ internal class RealHerdrSshClient(
                 route = route,
                 lane = WorkerLane.Input,
                 commands = commands,
+                triggerLazyReconnect = true,
             )
             val paneAnsi = if (readAfterScroll) extractPaneAnsiFromResponse(out, scroll.paneId) else null
             // In the lock, a new request or a poll cannot occur between these steps.
@@ -3251,8 +3395,11 @@ internal class RealHerdrSshClient(
         machine: HostMachine,
         route: ResolvedSshRoute,
     ): Session {
-        liveSession(machine.id)?.let { return it }
         val supervisor = supervisors[machine.id]
+        if (supervisor != null && supervisor.lazyMode && supervisor.state.value != SessionSupervisor.State.Live) {
+            throw SessionUnavailableException(machine.name)
+        }
+        liveSession(machine.id)?.let { return it }
         if (supervisor != null) {
             supervisor.sessionLost()
             throw SessionUnavailableException(machine.name)
@@ -3265,9 +3412,34 @@ internal class RealHerdrSshClient(
      * Waits for the session of a machine with a [SessionSupervisor] before a command. It waits only for the
      * attempt that runs now ([SessionSupervisor.awaitCurrentAttempt]). Throws a [SessionUnavailableException] when
      * no session is live after that attempt. A machine with no supervisor does not wait.
+     *
+     * For a lazy supervisor, only commands with [triggerLazyReconnect] = true trigger a reconnect from `Dormant`,
+     * `LossHold`, or `NetworkSettle`. Poll and agent-watch commands (`triggerLazyReconnect = false`) never start a
+     * reconnect and run only in `Live`.
      */
-    private suspend fun awaitSession(machine: HostMachine) {
+    private suspend fun awaitSession(
+        machine: HostMachine,
+        triggerLazyReconnect: Boolean = false,
+    ) {
         val supervisor = supervisors[machine.id] ?: return
+        if (supervisor.lazyMode) {
+            if (!triggerLazyReconnect) {
+                if (supervisor.state.value != SessionSupervisor.State.Live || liveSession(machine.id) == null) {
+                    throw SessionUnavailableException(machine.name)
+                }
+                return
+            }
+            if (supervisor.state.value == SessionSupervisor.State.Live && liveSession(machine.id) != null) return
+            val live = supervisor.withPendingSshOperation {
+                if (supervisor.state.value == SessionSupervisor.State.Live && liveSession(machine.id) == null) {
+                    supervisor.sessionLost()
+                }
+                supervisor.triggerReconnect(SessionSupervisor.ReconnectTrigger.SshOperation)
+                supervisor.awaitCurrentAttempt()
+            }
+            if (!live) throw SessionUnavailableException(machine.name)
+            return
+        }
         if (liveSession(machine.id) != null) return
         supervisor.sessionLost()
         if (!supervisor.awaitCurrentAttempt()) throw SessionUnavailableException(machine.name)
@@ -3275,12 +3447,17 @@ internal class RealHerdrSshClient(
 
     /**
      * One attempt of the reconnect loop of [machine]. It closes the old sessions, opens new sessions, and returns the
-     * kind of the result. The attempt reads the password again, because the user can change it.
+     * kind of the result. The attempt reads the password again, because the user can change it. When [allowUserPrompt]
+     * is false (for example in the background), no password or keyboard-interactive prompt is shown.
      */
-    private suspend fun reconnectAttempt(machine: HostMachine, route: ResolvedSshRoute): SshAuthResult =
+    internal suspend fun reconnectAttempt(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        allowUserPrompt: Boolean = true,
+    ): SshAuthResult =
         withContext(Dispatchers.IO) {
             try {
-                openSessionLocked(machine, route, keepLiveSession = false)
+                openSessionLocked(machine, route, keepLiveSession = false, allowUserPrompt = allowUserPrompt)
                 // The supervisor stopped while the session opened, for example because the user disconnected.
                 if (!isActive) closeSessions(machine.id)
                 ensureActive()
@@ -3313,6 +3490,7 @@ internal class RealHerdrSshClient(
         machine: HostMachine,
         route: ResolvedSshRoute,
         keepLiveSession: Boolean,
+        allowUserPrompt: Boolean = true,
     ): Session =
         sessionMutexFor(machine.id).withLock {
             if (keepLiveSession) liveSession(machine.id)?.let { return@withLock it }
@@ -3360,7 +3538,7 @@ internal class RealHerdrSshClient(
                 }
             }
             val passwordAuth = machine.authMethod as? SshAuthMethod.Password
-            val loginPassword = passwordAuth?.let { loginPassword(machine, route, it) }
+            val loginPassword = passwordAuth?.let { loginPassword(machine, route, it, allowUserPrompt) }
             val password = loginPassword?.bytes
             try {
                 val logins = SessionLogins(
@@ -3370,6 +3548,7 @@ internal class RealHerdrSshClient(
                     preferredAuths = preferredAuths,
                     callerJob = currentCoroutineContext()[Job],
                     securityKeyIdentity = securityKeyIdentity,
+                    allowUserPrompt = allowUserPrompt,
                 )
                 // The bastion uses the same password or key as the machine.
                 val bastion = if (route.viaBastion) connectBastion(logins, route) else null
@@ -3436,6 +3615,7 @@ internal class RealHerdrSshClient(
         val preferredAuths: String,
         val callerJob: Job?,
         val securityKeyIdentity: ((bastionHostPort: String?) -> Identity)? = null,
+        val allowUserPrompt: Boolean = true,
     ) {
         /**
          * True after a `keyboard-interactive` question of the bastion or the target went to the user. Then the login
@@ -3467,8 +3647,12 @@ internal class RealHerdrSshClient(
             callerJob = logins.callerJob,
             sshDebugLog = sshDebugLog,
             ask = { prompt ->
-                logins.askedUser = true
-                userPrompter(prompt)
+                if (!logins.allowUserPrompt) {
+                    KeyboardInteractiveOutcome.NoUi
+                } else {
+                    logins.askedUser = true
+                    userPrompter(prompt)
+                }
             },
         )
         val props = Properties().apply {
@@ -3563,20 +3747,25 @@ internal class RealHerdrSshClient(
         machine: HostMachine,
         route: ResolvedSshRoute,
         auth: SshAuthMethod.Password,
+        allowUserPrompt: Boolean = true,
     ): LoginPassword {
         resolvePassword(machine, auth)?.let { return LoginPassword(it, save = false) }
         val hostPort = route.targetAddress
-        val outcome = userPrompter(
-            KeyboardInteractivePrompt(
-                machineId = machine.id,
-                machineName = displayNameOf(machine),
-                hostPort = hostPort,
-                name = "",
-                instruction = "",
-                questions = listOf(KeyboardInteractiveQuestion(text = PASSWORD_QUESTION, echo = false)),
-                passwordMissing = true,
-            ),
-        )
+        val outcome = if (!allowUserPrompt) {
+            KeyboardInteractiveOutcome.NoUi
+        } else {
+            userPrompter(
+                KeyboardInteractivePrompt(
+                    machineId = machine.id,
+                    machineName = displayNameOf(machine),
+                    hostPort = hostPort,
+                    name = "",
+                    instruction = "",
+                    questions = listOf(KeyboardInteractiveQuestion(text = PASSWORD_QUESTION, echo = false)),
+                    passwordMissing = true,
+                ),
+            )
+        }
         val typed = (outcome as? KeyboardInteractiveOutcome.Answered)?.answers?.singleOrNull()
         if (outcome is KeyboardInteractiveOutcome.Answered && typed != null) {
             sshDebugLog.record(
@@ -3744,6 +3933,7 @@ internal class RealHerdrSshClient(
         commands: List<RemoteShellCommand>,
         onRoundTrip: ((Duration) -> Unit)? = null,
         onLaneLocked: (() -> Unit)? = null,
+        triggerLazyReconnect: Boolean = false,
         nextBatch: ((output: String) -> List<RemoteShellCommand>?)? = null,
     ): String {
         if (commands.isEmpty()) return ""
@@ -3763,7 +3953,7 @@ internal class RealHerdrSshClient(
         }
         // Wait for a reconnect outside the lane lock, so that a long reconnect does not block the other users of
         // the lane.
-        awaitSession(machine)
+        awaitSession(machine, triggerLazyReconnect = triggerLazyReconnect)
         // The worker, the new worker after a failure, and the one-shot fallback all use this one value.
         val herdr = HerdrCommand.of(machine)
         return laneMutexFor(machine.id, lane).withLock {
@@ -5054,6 +5244,9 @@ internal class RealHerdrSshClient(
 
         /** Control-mode poll interval for machines running on the Mosh UDP backbone (decision 1). */
         private const val MOSH_CONTROL_POLL_INTERVAL_MS = 1_000L
+
+        /** In-memory session-close check interval for a lazy Mosh supervisor in `Live`. */
+        private const val LAZY_SESSION_MONITOR_INTERVAL_MS = 100L
 
         /** The debug log tag of [recordTransport]. */
         internal const val TRANSPORT_LOG_TAG = "Transport"

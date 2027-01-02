@@ -7,6 +7,7 @@ import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.SshAuthMethod
+import com.toxicbakery.app.bison.mosh.input.SshLaneState
 import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
@@ -137,7 +138,11 @@ class SshTransportManager(
         override fun onReconnecting(machineId: String, cause: Throwable?) {
             if (!sshStateManager.isMachineConnected(machineId)) return
             if (moshUdpEngine.hasMoshMachine(machineId)) {
-                moshUdpEngine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
+                moshUdpEngine.onControlLaneOffline(
+                    machineId = machineId,
+                    laneState = MoshControlLaneState.Offline,
+                    sshLaneState = SshLaneState.Reconnecting,
+                )
                 if (!moshUdpEngine.isSessionActive(machineId)) {
                     sshStateManager.setRoamingStatus(
                         machineId,
@@ -183,7 +188,45 @@ class SshTransportManager(
                 message = "The reconnect loop stopped: ${describe(result)}. The machine waits for the user.",
                 isError = true,
             )
-            stopForUser(machineId, causeOf(result), hostKeyPromptFor(machineId, result))
+            if (moshUdpEngine.hasMoshMachine(machineId)) {
+                handleMoshControlLaneFailure(machineId, result)
+            } else {
+                stopForUser(machineId, causeOf(result), hostKeyPromptFor(machineId, result))
+            }
+        }
+
+        override fun onLazyStateChanged(
+            machineId: String,
+            laneState: MoshControlLaneState,
+            sshLaneState: SshLaneState,
+            cause: String?,
+        ) {
+            if (!moshUdpEngine.hasMoshMachine(machineId)) return
+            if (laneState == MoshControlLaneState.Open) {
+                moshUdpEngine.markControlLaneOpen(machineId)
+            } else {
+                moshUdpEngine.onControlLaneOffline(
+                    machineId = machineId,
+                    laneState = laneState,
+                    cause = cause,
+                    sshLaneState = sshLaneState,
+                )
+            }
+        }
+
+        override suspend fun onLivenessVerified(machineId: String, afterNetworkChange: Boolean) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "Roaming",
+                message = "The session works on the new network",
+            )
+            if (moshUdpEngine.hasMoshMachine(machineId)) {
+                moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = afterNetworkChange)
+            }
+            if (sshStateManager.roamingState.value[machineId] == RoamingStatus.RoamingReconnect) {
+                sshStateManager.setRoamingStatus(machineId, statusAfterRoam(machineId))
+            }
+            launchPromptFlush(machineId)
         }
     }
 
@@ -227,7 +270,7 @@ class SshTransportManager(
 
             is SshRequest.ScrollPane -> scrollPane(request.machineId, request.paneId, request.offsetFromBottom)
 
-            is SshRequest.TriggerNetworkRoam -> onNetworkAvailable(request.machineId)
+            is SshRequest.TriggerNetworkRoam -> triggerNetworkRoam(request.machineId)
             // Only a HardwareKeySigner call puts a touch prompt, because only the call can stop when the user closes
             // the prompt. A prompt from a request has no owner, so the manager ignores it.
             is SshRequest.PromptHardwareKeyTouch -> sshDebugLog.record(
@@ -402,6 +445,54 @@ class SshTransportManager(
         sshStateManager.setConnectionProgress(machineId, ConnectionProgress.Failed)
     }
 
+    /**
+     * Handles a non-network failure on the SSH control lane of a Mosh machine (decision 6).
+     *
+     * Keeps all Mosh sessions open and keeps the machine in `connectedMachines`, releasing only the SSH control lane
+     * ([releaseControlLane]). `Stopped` also sets `hostKeyPrompt` and `needsUser`, as [stopForUser] does.
+     */
+    private suspend fun handleMoshControlLaneFailure(
+        machineId: String,
+        result: SshAuthResult,
+    ) = withContext(NonCancellable) {
+        when (SessionSupervisor.classifyLazyFailure(result)) {
+            SessionSupervisor.LazyFailureClass.NeedsLogin -> {
+                releaseControlLane(machineId, stopSupervisor = false)
+                moshUdpEngine.onControlLaneOffline(
+                    machineId = machineId,
+                    laneState = MoshControlLaneState.NeedsLogin,
+                    sshLaneState = SshLaneState.NeedsLogin,
+                )
+            }
+
+            SessionSupervisor.LazyFailureClass.Failed -> {
+                releaseControlLane(machineId, stopSupervisor = false)
+                moshUdpEngine.onControlLaneOffline(
+                    machineId = machineId,
+                    laneState = MoshControlLaneState.Offline,
+                    cause = failureCauseText(result),
+                    sshLaneState = SshLaneState.Failed,
+                )
+            }
+
+            SessionSupervisor.LazyFailureClass.Stopped -> {
+                releaseControlLane(machineId, stopSupervisor = true)
+                hostKeyPromptFor(machineId, result)?.let(sshStateManager::setHostKeyPrompt)
+                sshStateManager.setNeedsUser(machineId, causeOf(result))
+                moshUdpEngine.onControlLaneOffline(
+                    machineId = machineId,
+                    laneState = MoshControlLaneState.Stopped,
+                    sshLaneState = SshLaneState.Stopped,
+                )
+            }
+        }
+    }
+
+    /** Releases only the SSH control lane of [machineId], keeping Mosh sessions open (decision 6). */
+    private fun releaseControlLane(machineId: String, stopSupervisor: Boolean) {
+        backend.releaseControlLane(machineId, stopSupervisor = stopSupervisor)
+    }
+
     /** Closes the Mosh sessions and host servers of [machineId], then closes SSH and releases the surface state. */
     private suspend fun releaseConnection(machineId: String) {
         moshUdpEngine.stopSession(machineId)
@@ -476,6 +567,7 @@ class SshTransportManager(
      *   `endpoint.presentation.ready.v1` in this version.
      */
     private suspend fun applySurfaceLease(machineId: String, active: Boolean) {
+        val wasLeaseActive = surfaceLeaseActive[machineId] == true
         val wasParked = moshUdpEngine.isParked(machineId)
         surfaceLeaseActive[machineId] = active
         moshUdpEngine.setSuspended(machineId, suspended = !active)
@@ -493,6 +585,9 @@ class SshTransportManager(
 
         if (!active) {
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.SurfaceParked)
+            if (moshUdpEngine.hasMoshMachine(machineId)) {
+                backend.onControlLaneForegroundChanged(machineId, active = false)
+            }
         } else {
             val epoch = presentationEpochCounter.getAndIncrement().toULong()
             surfaceDeltaAssembler.onPresentationSync(machineId, epoch)
@@ -514,25 +609,28 @@ class SshTransportManager(
                 )
             }
             sshStateManager.setRoamingStatus(machineId, RoamingStatus.Healthy)
-            if (wasParked && moshUdpEngine.hasMoshMachine(machineId)) {
+            if ((wasParked || !wasLeaseActive) && moshUdpEngine.hasMoshMachine(machineId)) {
                 verifyMoshControlLaneOnForeground(machineId)
             }
         }
     }
 
     /**
-     * Runs the foreground liveness check once for a Mosh machine returning from background park (decision 6).
-     * When the lane is live, notifies [moshUdpEngine] so long-background fresh starts and D4 checks proceed.
+     * Handles the move to the foreground for a Mosh machine (decision 6).
+     *
+     * Moves `Dormant`, `NeedsLogin`, and `Failed` directly to `Reconnecting` via [SshBackend.onControlLaneForegroundChanged].
+     * Does nothing in `Stopped`. Only when the lane is currently `Live` does this run the one-shot foreground
+     * liveness check (and on failure, moves to `LossHold` via [SshBackend.onControlLaneLivenessFailed]).
      */
     private suspend fun verifyMoshControlLaneOnForeground(machineId: String) {
+        if (!backend.onControlLaneForegroundChanged(machineId, active = true)) return
         when (val liveness = backend.checkLiveness(machineId, LIVENESS_TIMEOUT)) {
             LivenessResult.Live -> {
                 moshUdpEngine.onControlLaneLive(machineId, verifiedAfterChange = true)
             }
 
             is LivenessResult.Dead -> {
-                moshUdpEngine.onControlLaneOffline(machineId, MoshControlLaneState.Offline)
-                backend.reconnectNow(machineId, liveness.sessionId)
+                backend.onControlLaneLivenessFailed(machineId, liveness.sessionId)
             }
         }
     }
@@ -736,6 +834,9 @@ class SshTransportManager(
                 prompt = prompt,
                 agentName = agentName,
             )
+            if (needsOfflineControlLane) {
+                backend.triggerControlLaneForOperation(machineId)
+            }
             sshDebugLog.record(
                 machineId = machineId,
                 tag = "PromptQueue",
@@ -944,10 +1045,21 @@ class SshTransportManager(
             }
             // Decision 6: in the background, do not run the SSH liveness check or call reconnectNow for a Mosh machine.
             if (!isLeaseOn(machineId)) {
+                backend.onControlLaneNetworkChanged(machineId)
                 sshDebugLog.record(
                     machineId = machineId,
                     tag = "Roaming",
                     message = "Mosh machine is parked in the background; skipped SSH liveness check.",
+                )
+                return
+            }
+            // Decision 6: in the foreground, a lazy supervisor enters NetworkSettle (5 s timer, 15 s cap) instead of
+            // checking liveness immediately.
+            if (backend.onControlLaneNetworkChanged(machineId)) {
+                sshDebugLog.record(
+                    machineId = machineId,
+                    tag = "Roaming",
+                    message = "Mosh control lane entered network settle after network change.",
                 )
                 return
             }
@@ -996,7 +1108,14 @@ class SshTransportManager(
         for (id in sshStateManager.connectedMachines.value) {
             lastNetworkChecks.remove(id)
             if (moshUdpEngine.hasMoshMachine(id)) {
-                moshUdpEngine.onControlLaneOffline(id, MoshControlLaneState.Offline)
+                val lane = sshStateManager.moshMachineStates.value[id]?.controlLane
+                if (lane == null || lane == MoshControlLaneState.Open) {
+                    moshUdpEngine.onControlLaneOffline(
+                        machineId = id,
+                        laneState = MoshControlLaneState.Offline,
+                        sshLaneState = SshLaneState.Dormant,
+                    )
+                }
                 if (!moshUdpEngine.isSessionActive(id)) {
                     sshStateManager.setRoamingStatus(
                         id,
@@ -1021,7 +1140,23 @@ class SshTransportManager(
         onNetworkLost(networkBinding = NetworkBinding.fromAndroidNetwork(network))
     }
 
+    /**
+     * Retries the SSH control lane of a Mosh machine after a tap on the control-lane mark (decision 6, R3).
+     * Starts an attempt from `Dormant`, `LossHold`, `NetworkSettle`, `NeedsLogin`, or `Failed`. Does nothing in
+     * `Stopped`.
+     */
+    fun retryControlLane(machineId: String) {
+        backend.retryControlLane(machineId)
+    }
+
     suspend fun triggerNetworkRoam(machineId: String? = null) {
+        if (machineId != null && moshUdpEngine.hasMoshMachine(machineId)) {
+            val lane = sshStateManager.moshMachineStates.value[machineId]?.controlLane
+            if (lane != null && lane != MoshControlLaneState.Open) {
+                retryControlLane(machineId)
+                return
+            }
+        }
         onNetworkAvailable(machineId)
     }
 
@@ -1207,6 +1342,13 @@ class SshTransportManager(
             else -> NeedsUserCause.Other(detailOf(error))
         }
     }
+
+    /** Returns a short user-visible cause string for a [SessionSupervisor.LazyFailureClass.Failed] result. */
+    private fun failureCauseText(result: SshAuthResult): String =
+        when (result) {
+            is SshAuthResult.Failed -> detailOf(result.cause)
+            else -> describe(result)
+        }
 
     /** Returns the message of [error], or the name of its class when it has no message. */
     private fun detailOf(error: Throwable): String =
