@@ -1,11 +1,7 @@
 package com.toxicbakery.app.bison.protocol
 
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 /**
  * Type-safe builders for Herdr JSON-RPC operations over both `ClientShellEndpointRequest`
@@ -15,25 +11,31 @@ object HerdrRpcBuilder {
 
     private val compactJson = Json { encodeDefaults = true }
 
+    private const val PARAMS_EMPTY = "{}"
+    private const val PARAMS_ACTIVE_TRUE = """{"active":true}"""
+    private const val PARAMS_ACTIVE_FALSE = """{"active":false}"""
+    private const val HEX_DIGITS = "0123456789abcdef"
+    private val DEFAULT_ENTER_KEYS: List<String> = listOf("Enter")
+
     fun clientShellSurfaceSet(
         active: Boolean,
         requestId: String = "surface_lease",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "client_shell.surface.set",
-        params = buildJsonObject {
-            put("active", active)
-        },
+        paramsJson = if (active) PARAMS_ACTIVE_TRUE else PARAMS_ACTIVE_FALSE,
     )
 
     fun workspaceFocus(
         workspaceId: String,
         requestId: String = "workspace_focus",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "workspace.focus",
-        params = buildJsonObject {
-            put("workspace_id", workspaceId)
+        paramsJson = buildString(workspaceId.length + 20) {
+            append("""{"workspace_id":""")
+            appendJsonString(workspaceId)
+            append('}')
         },
     )
 
@@ -42,13 +44,27 @@ object HerdrRpcBuilder {
         cwd: String? = null,
         focus: Boolean = true,
         requestId: String = "workspace_create",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "workspace.create",
-        params = buildJsonObject {
-            label?.let { put("label", it) }
-            cwd?.let { put("cwd", it) }
-            put("focus", focus)
+        paramsJson = buildString((label?.length ?: 0) + (cwd?.length ?: 0) + 40) {
+            append('{')
+            var hasField = false
+            if (label != null) {
+                append(""""label":""")
+                appendJsonString(label)
+                hasField = true
+            }
+            if (cwd != null) {
+                if (hasField) append(',')
+                append(""""cwd":""")
+                appendJsonString(cwd)
+                hasField = true
+            }
+            if (hasField) append(',')
+            append(""""focus":""")
+            append(focus)
+            append('}')
         },
     )
 
@@ -57,12 +73,15 @@ object HerdrRpcBuilder {
         workspaceId: String,
         label: String,
         requestId: String = "workspace_rename",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "workspace.rename",
-        params = buildJsonObject {
-            put("workspace_id", workspaceId)
-            put("label", label)
+        paramsJson = buildString(workspaceId.length + label.length + 32) {
+            append("""{"workspace_id":""")
+            appendJsonString(workspaceId)
+            append(""","label":""")
+            appendJsonString(label)
+            append('}')
         },
     )
 
@@ -71,24 +90,32 @@ object HerdrRpcBuilder {
         workspaceId: String? = null,
         focus: Boolean = true,
         requestId: String = "worktree_create",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "worktree.create",
-        params = buildJsonObject {
-            put("branch", branch)
-            workspaceId?.let { put("workspace_id", it) }
-            put("focus", focus)
+        paramsJson = buildString(branch.length + (workspaceId?.length ?: 0) + 44) {
+            append("""{"branch":""")
+            appendJsonString(branch)
+            if (workspaceId != null) {
+                append(""","workspace_id":""")
+                appendJsonString(workspaceId)
+            }
+            append(""","focus":""")
+            append(focus)
+            append('}')
         },
     )
 
     fun tabFocus(
         tabId: String,
         requestId: String = "tab_focus",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "tab.focus",
-        params = buildJsonObject {
-            put("tab_id", tabId)
+        paramsJson = buildString(tabId.length + 16) {
+            append("""{"tab_id":""")
+            appendJsonString(tabId)
+            append('}')
         },
     )
 
@@ -98,14 +125,33 @@ object HerdrRpcBuilder {
         cwd: String? = null,
         focus: Boolean = true,
         requestId: String = "tab_create",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "tab.create",
-        params = buildJsonObject {
-            workspaceId?.let { put("workspace_id", it) }
-            label?.let { put("label", it) }
-            cwd?.let { put("cwd", it) }
-            put("focus", focus)
+        paramsJson = buildString((workspaceId?.length ?: 0) + (label?.length ?: 0) + (cwd?.length ?: 0) + 56) {
+            append('{')
+            var hasField = false
+            if (workspaceId != null) {
+                append(""""workspace_id":""")
+                appendJsonString(workspaceId)
+                hasField = true
+            }
+            if (label != null) {
+                if (hasField) append(',')
+                append(""""label":""")
+                appendJsonString(label)
+                hasField = true
+            }
+            if (cwd != null) {
+                if (hasField) append(',')
+                append(""""cwd":""")
+                appendJsonString(cwd)
+                hasField = true
+            }
+            if (hasField) append(',')
+            append(""""focus":""")
+            append(focus)
+            append('}')
         },
     )
 
@@ -114,23 +160,28 @@ object HerdrRpcBuilder {
         tabId: String,
         label: String,
         requestId: String = "tab_rename",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "tab.rename",
-        params = buildJsonObject {
-            put("tab_id", tabId)
-            put("label", label)
+        paramsJson = buildString(tabId.length + label.length + 28) {
+            append("""{"tab_id":""")
+            appendJsonString(tabId)
+            append(""","label":""")
+            appendJsonString(label)
+            append('}')
         },
     )
 
     fun paneFocus(
         paneId: String,
         requestId: String = "pane_focus",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.focus",
-        params = buildJsonObject {
-            put("pane_id", paneId)
+        paramsJson = buildString(paneId.length + 16) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append('}')
         },
     )
 
@@ -144,14 +195,23 @@ object HerdrRpcBuilder {
         ratio: Float = 0.5f,
         focus: Boolean = true,
         requestId: String = "pane_split",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.split",
-        params = buildJsonObject {
-            paneId?.let { put("target_pane_id", it) }
-            put("direction", direction)
-            put("ratio", ratio)
-            put("focus", focus)
+        paramsJson = buildString((paneId?.length ?: 0) + direction.length + 64) {
+            append('{')
+            if (paneId != null) {
+                append(""""target_pane_id":""")
+                appendJsonString(paneId)
+                append(',')
+            }
+            append(""""direction":""")
+            appendJsonString(direction)
+            append(""","ratio":""")
+            appendJsonFloat(ratio)
+            append(""","focus":""")
+            append(focus)
+            append('}')
         },
     )
 
@@ -159,12 +219,19 @@ object HerdrRpcBuilder {
         paneId: String? = null,
         mode: String = "toggle",
         requestId: String = "pane_zoom",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.zoom",
-        params = buildJsonObject {
-            paneId?.let { put("pane_id", it) }
-            put("mode", mode)
+        paramsJson = buildString((paneId?.length ?: 0) + mode.length + 32) {
+            append('{')
+            if (paneId != null) {
+                append(""""pane_id":""")
+                appendJsonString(paneId)
+                append(',')
+            }
+            append(""""mode":""")
+            appendJsonString(mode)
+            append('}')
         },
     )
 
@@ -172,12 +239,15 @@ object HerdrRpcBuilder {
         paneId: String,
         offsetFromBottom: Int,
         requestId: String = "pane_scroll",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.scroll",
-        params = buildJsonObject {
-            put("pane_id", paneId)
-            put("offset_from_bottom", offsetFromBottom.coerceAtLeast(0))
+        paramsJson = buildString(paneId.length + 44) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append(""","offset_from_bottom":""")
+            append(offsetFromBottom.coerceAtLeast(0))
+            append('}')
         },
     )
 
@@ -185,37 +255,34 @@ object HerdrRpcBuilder {
         paneId: String,
         keys: List<String>,
         requestId: String = "pane_send_keys",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.send_keys",
-        params = buildJsonObject {
-            put("pane_id", paneId)
-            put(
-                "keys",
-                buildJsonArray {
-                    keys.forEach { add(JsonPrimitive(it)) }
-                },
-            )
+        paramsJson = buildString(paneId.length + keys.size * 10 + 28) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append(""","keys":""")
+            appendJsonStringArray(keys)
+            append('}')
         },
     )
 
     fun paneSendInput(
         paneId: String,
         text: String,
-        keys: List<String> = listOf("Enter"),
+        keys: List<String> = DEFAULT_ENTER_KEYS,
         requestId: String = "pane_send_input",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.send_input",
-        params = buildJsonObject {
-            put("pane_id", paneId)
-            put("text", text)
-            put(
-                "keys",
-                buildJsonArray {
-                    keys.forEach { add(JsonPrimitive(it)) }
-                },
-            )
+        paramsJson = buildString(paneId.length + text.length + keys.size * 10 + 40) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append(""","text":""")
+            appendJsonString(text)
+            append(""","keys":""")
+            appendJsonStringArray(keys)
+            append('}')
         },
     )
 
@@ -223,23 +290,32 @@ object HerdrRpcBuilder {
         paneId: String,
         source: String = "visible",
         requestId: String = "pane_read",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.read",
-        params = buildJsonObject {
-            put("pane_id", paneId)
-            put("source", source)
+        paramsJson = buildString(paneId.length + source.length + 32) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append(""","source":""")
+            appendJsonString(source)
+            append('}')
         },
     )
 
     fun paneLayout(
         tabId: String? = null,
         requestId: String = "pane_layout",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.layout",
-        params = buildJsonObject {
-            tabId?.let { put("tab_id", it) }
+        paramsJson = if (tabId == null) {
+            PARAMS_EMPTY
+        } else {
+            buildString(tabId.length + 16) {
+                append("""{"tab_id":""")
+                appendJsonString(tabId)
+                append('}')
+            }
         },
     )
 
@@ -251,26 +327,26 @@ object HerdrRpcBuilder {
         endCol: Int,
         contentRevision: ULong? = null,
         requestId: String = "pane_selection_read",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.selection.read",
-        params = buildJsonObject {
-            put("pane_id", paneId)
-            put(
-                "anchor",
-                buildJsonObject {
-                    put("row", startRow)
-                    put("col", startCol)
-                },
-            )
-            put(
-                "cursor",
-                buildJsonObject {
-                    put("row", endRow)
-                    put("col", endCol)
-                },
-            )
-            contentRevision?.let { put("content_revision", it.toLong()) }
+        paramsJson = buildString(paneId.length + 112) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append(""","anchor":{"row":""")
+            append(startRow)
+            append(""","col":""")
+            append(startCol)
+            append("""},"cursor":{"row":""")
+            append(endRow)
+            append(""","col":""")
+            append(endCol)
+            append('}')
+            if (contentRevision != null) {
+                append(""","content_revision":""")
+                append(contentRevision.toLong())
+            }
+            append('}')
         },
     )
 
@@ -278,12 +354,15 @@ object HerdrRpcBuilder {
         paneId: String,
         query: String,
         requestId: String = "pane_copy_search",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "pane.copy_search",
-        params = buildJsonObject {
-            put("pane_id", paneId)
-            put("query", query)
+        paramsJson = buildString(paneId.length + query.length + 32) {
+            append("""{"pane_id":""")
+            appendJsonString(paneId)
+            append(""","query":""")
+            appendJsonString(query)
+            append('}')
         },
     )
 
@@ -292,18 +371,24 @@ object HerdrRpcBuilder {
         ratio: Float,
         tabId: String? = null,
         requestId: String = "layout_set_split_ratio",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "layout.set_split_ratio",
-        params = buildJsonObject {
-            tabId?.let { put("tab_id", it) }
-            put(
-                "path",
-                buildJsonArray {
-                    path.forEach { add(JsonPrimitive(it)) }
-                },
-            )
-            put("ratio", ratio.coerceIn(0.1f, 0.9f))
+        paramsJson = buildString((tabId?.length ?: 0) + path.size * 6 + 44) {
+            append('{')
+            if (tabId != null) {
+                append(""""tab_id":""")
+                appendJsonString(tabId)
+                append(',')
+            }
+            append(""""path":[""")
+            for (i in 0..<path.size) {
+                if (i > 0) append(',')
+                append(path[i])
+            }
+            append("""],"ratio":""")
+            appendJsonFloat(ratio.coerceIn(0.1f, 0.9f))
+            append('}')
         },
     )
 
@@ -316,11 +401,13 @@ object HerdrRpcBuilder {
     fun agentFocus(
         target: String,
         requestId: String = "agent_focus",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "agent.focus",
-        params = buildJsonObject {
-            put("target", target)
+        paramsJson = buildString(target.length + 16) {
+            append("""{"target":""")
+            appendJsonString(target)
+            append('}')
         },
     )
 
@@ -334,17 +421,15 @@ object HerdrRpcBuilder {
         target: String,
         keys: List<String>,
         requestId: String = "agent_send_keys",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "agent.send_keys",
-        params = buildJsonObject {
-            put("target", target)
-            put(
-                "keys",
-                buildJsonArray {
-                    keys.forEach { add(JsonPrimitive(it)) }
-                },
-            )
+        paramsJson = buildString(target.length + keys.size * 10 + 28) {
+            append("""{"target":""")
+            appendJsonString(target)
+            append(""","keys":""")
+            appendJsonStringArray(keys)
+            append('}')
         },
     )
 
@@ -359,24 +444,17 @@ object HerdrRpcBuilder {
     fun agentStatusSubscribe(
         paneIds: Collection<String>,
         requestId: String = "agent_status_watch",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "events.subscribe",
-        params = buildJsonObject {
-            put(
-                "subscriptions",
-                buildJsonArray {
-                    add(buildJsonObject { put("type", "pane.agent_detected") })
-                    paneIds.forEach { paneId ->
-                        add(
-                            buildJsonObject {
-                                put("type", "pane.agent_status_changed")
-                                put("pane_id", paneId)
-                            },
-                        )
-                    }
-                },
-            )
+        paramsJson = buildString(64 + paneIds.size * 56) {
+            append("""{"subscriptions":[{"type":"pane.agent_detected"}""")
+            for (paneId in paneIds) {
+                append(""",{"type":"pane.agent_status_changed","pane_id":""")
+                appendJsonString(paneId)
+                append('}')
+            }
+            append("]}")
         },
     )
 
@@ -390,12 +468,15 @@ object HerdrRpcBuilder {
         target: String,
         text: String,
         requestId: String = "agent_prompt",
-    ): ClientShellEndpointRequest = buildRequest(
+    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
         id = requestId,
         method = "agent.prompt",
-        params = buildJsonObject {
-            put("target", target)
-            put("text", text)
+        paramsJson = buildString(target.length + text.length + 28) {
+            append("""{"target":""")
+            appendJsonString(target)
+            append(""","text":""")
+            appendJsonString(text)
+            append('}')
         },
     )
 
@@ -417,12 +498,15 @@ object HerdrRpcBuilder {
             AgentStatus.Working, AgentStatus.Blocked -> "visible"
             else -> "recent"
         }
-        return buildRequest(
+        return ClientShellEndpointRequest(
             id = requestId,
             method = "agent.read",
-            params = buildJsonObject {
-                put("target", target)
-                put("source", resolvedSource)
+            paramsJson = buildString(target.length + resolvedSource.length + 28) {
+                append("""{"target":""")
+                appendJsonString(target)
+                append(""","source":""")
+                appendJsonString(resolvedSource)
+                append('}')
             },
         )
     }
@@ -431,15 +515,65 @@ object HerdrRpcBuilder {
      * Formats [request] as a single newline-delimited JSON line for `herdr.sock` (`herdr remote-api-bridge`).
      */
     fun toNdjsonLine(request: ClientShellEndpointRequest): String =
-        """{"id":${compactJson.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(request.id))},"method":${compactJson.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(request.method))},"params":${request.paramsJson}}""" + "\n"
+        buildString(request.id.length + request.method.length + request.paramsJson.length + 34) {
+            append("""{"id":""")
+            appendJsonString(request.id)
+            append(""","method":""")
+            appendJsonString(request.method)
+            append(""","params":""")
+            append(request.paramsJson)
+            append("}\n")
+        }
 
-    private fun buildRequest(
-        id: String,
-        method: String,
-        params: JsonObject,
-    ): ClientShellEndpointRequest = ClientShellEndpointRequest(
-        id = id,
-        method = method,
-        paramsJson = compactJson.encodeToString(JsonObject.serializer(), params),
-    )
+    private fun StringBuilder.appendJsonStringArray(items: List<String>) {
+        append('[')
+        for (i in 0..<items.size) {
+            if (i > 0) append(',')
+            appendJsonString(items[i])
+        }
+        append(']')
+    }
+
+    private fun StringBuilder.appendJsonFloat(value: Float) {
+        if (value.isFinite()) {
+            append(value)
+        } else {
+            append(compactJson.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(value)))
+        }
+    }
+
+    private fun StringBuilder.appendJsonString(value: String) {
+        append('"')
+        var lastCopied = 0
+        val length = value.length
+        for (i in 0..<length) {
+            val ch = value[i]
+            val code = ch.code
+            if (code >= 0x20 && ch != '"' && ch != '\\') continue
+            if (i > lastCopied) {
+                append(value, lastCopied, i)
+            }
+            when (ch) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> {
+                    append("\\u00")
+                    append(HEX_DIGITS[(code ushr 4) and 0xF])
+                    append(HEX_DIGITS[code and 0xF])
+                }
+            }
+            lastCopied = i + 1
+        }
+        if (lastCopied == 0) {
+            append(value)
+        } else if (lastCopied < length) {
+            append(value, lastCopied, length)
+        }
+        append('"')
+    }
 }

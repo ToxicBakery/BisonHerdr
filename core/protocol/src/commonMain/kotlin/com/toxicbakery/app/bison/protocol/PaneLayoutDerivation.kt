@@ -32,22 +32,72 @@ data class PaneLayoutSplit(
     val rect: SurfaceRect,
 )
 
+private val PATH_L: List<Boolean> = listOf(false)
+private val PATH_R: List<Boolean> = listOf(true)
+private val PATH_LL: List<Boolean> = listOf(false, false)
+private val PATH_LR: List<Boolean> = listOf(false, true)
+private val PATH_RL: List<Boolean> = listOf(true, false)
+private val PATH_RR: List<Boolean> = listOf(true, true)
+
+private fun isAsciiRoot(value: String, start: Int): Boolean {
+    val c0 = value[start]
+    val c1 = value[start + 1]
+    val c2 = value[start + 2]
+    val c3 = value[start + 3]
+    return (c0 == 'r' || c0 == 'R') &&
+        (c1 == 'o' || c1 == 'O') &&
+        (c2 == 'o' || c2 == 'O') &&
+        (c3 == 't' || c3 == 'T')
+}
+
 /**
  * Parses a Herdr split ID (such as `"s0:root"`, `"s1:l"`, `"s2:lr"`, `"s3:rlr"`) into a
  * binary space partition path (`List<Boolean>`, where `false` = left/top branch and `true` = right/bottom branch).
  */
 fun parseBspPathFromSplitId(splitId: String): List<Boolean> {
-    val branchToken = splitId.substringAfter(':', missingDelimiterValue = splitId).trim().lowercase()
-    if (branchToken.isEmpty() || branchToken == "root") {
+    val colonIndex = splitId.indexOf(':')
+    var start = if (colonIndex >= 0) colonIndex + 1 else 0
+    var end = splitId.length
+    while (start < end && splitId[start].isWhitespace()) start++
+    while (end > start && splitId[end - 1].isWhitespace()) end--
+    val tokenLen = end - start
+    if (tokenLen == 0 || (tokenLen == 4 && isAsciiRoot(splitId, start))) {
         return emptyList()
     }
-    return buildList(branchToken.length) {
-        for (ch in branchToken) {
-            when (ch) {
-                'l', '0' -> add(false)
-                'r', '1' -> add(true)
-            }
+    var count = 0
+    var first = false
+    var second = false
+    var list: ArrayList<Boolean>? = null
+    for (i in start..<end) {
+        val branch = when (splitId[i]) {
+            'l', 'L', '0' -> false
+            'r', 'R', '1' -> true
+            else -> continue
         }
+        when (count) {
+            0 -> first = branch
+            1 -> second = branch
+            2 -> {
+                val created = ArrayList<Boolean>(tokenLen)
+                created.add(first)
+                created.add(second)
+                created.add(branch)
+                list = created
+            }
+            else -> list!!.add(branch)
+        }
+        count++
+    }
+    return when (count) {
+        0 -> emptyList()
+        1 -> if (first) PATH_R else PATH_L
+        2 -> when {
+            !first && !second -> PATH_LL
+            !first -> PATH_LR
+            !second -> PATH_RL
+            else -> PATH_RR
+        }
+        else -> list!!
     }
 }
 
@@ -61,20 +111,44 @@ fun parseBspPathFromSplitId(splitId: String): List<Boolean> {
  */
 fun PaneLayoutSnapshot.visibleLayout(zoomedPaneId: String?): PaneLayoutSnapshot {
     if (!zoomed || panes.isEmpty()) return this
-    val zoomedPane = panes.firstOrNull { it.paneId == zoomedPaneId }
-        ?: panes.firstOrNull { it.focused }
-        ?: panes.first()
-    val left = panes.minOf { it.rect.x.toInt() }
-    val top = panes.minOf { it.rect.y.toInt() }
-    val right = panes.maxOf { it.rect.x.toInt() + it.rect.width.toInt() }
-    val bottom = panes.maxOf { it.rect.y.toInt() + it.rect.height.toInt() }
+    if (panes.size == 1 && splits.isEmpty()) return this
+    val firstPane = panes[0]
+    val firstRect = firstPane.rect
+    var matchedById: PaneLayoutPane? = if (zoomedPaneId != null && firstPane.paneId == zoomedPaneId) firstPane else null
+    var firstFocused: PaneLayoutPane? = if (firstPane.focused) firstPane else null
+    var left = firstRect.x.toInt()
+    var top = firstRect.y.toInt()
+    var right = left + firstRect.width.toInt()
+    var bottom = top + firstRect.height.toInt()
+
+    for (i in 1..<panes.size) {
+        val pane = panes[i]
+        if (matchedById == null && zoomedPaneId != null && pane.paneId == zoomedPaneId) {
+            matchedById = pane
+        }
+        if (firstFocused == null && pane.focused) {
+            firstFocused = pane
+        }
+        val rect = pane.rect
+        val x = rect.x.toInt()
+        val y = rect.y.toInt()
+        val r = x + rect.width.toInt()
+        val b = y + rect.height.toInt()
+        if (x < left) left = x
+        if (y < top) top = y
+        if (r > right) right = r
+        if (b > bottom) bottom = b
+    }
+
+    val zoomedPane = matchedById ?: firstFocused ?: firstPane
     val area = SurfaceRect(
         x = left.toUShort(),
         y = top.toUShort(),
         width = (right - left).toUShort(),
         height = (bottom - top).toUShort(),
     )
-    return copy(panes = listOf(zoomedPane.copy(rect = area)), splits = emptyList())
+    val resizedPane = if (zoomedPane.rect == area) zoomedPane else zoomedPane.copy(rect = area)
+    return copy(panes = listOf(resizedPane), splits = emptyList())
 }
 
 /**
@@ -86,8 +160,11 @@ fun PaneLayoutSnapshot.visibleLayout(zoomedPaneId: String?): PaneLayoutSnapshot 
  * - Computes the 1-cell divider `hitRect` from `direction`, `ratio`, and the split's bounding `rect`.
  */
 fun deriveSplitsFromLayout(layout: PaneLayoutSnapshot): List<PaneSurfaceSplit> {
-    if (layout.zoomed) return emptyList()
-    return layout.splits.map { split ->
+    val layoutSplits = layout.splits
+    if (layout.zoomed || layoutSplits.isEmpty()) return emptyList()
+    val result = ArrayList<PaneSurfaceSplit>(layoutSplits.size)
+    for (i in 0..<layoutSplits.size) {
+        val split = layoutSplits[i]
         val clampedRatio = split.ratio.coerceIn(0.1f, 0.9f)
         val path = parseBspPathFromSplitId(split.id)
         val hitRect = when (split.direction) {
@@ -115,13 +192,16 @@ fun deriveSplitsFromLayout(layout: PaneLayoutSnapshot): List<PaneSurfaceSplit> {
                 )
             }
         }
-        PaneSurfaceSplit(
-            id = split.id,
-            direction = split.direction,
-            ratio = clampedRatio,
-            hitRect = hitRect,
-            path = path,
-            workspaceRect = split.rect,
+        result.add(
+            PaneSurfaceSplit(
+                id = split.id,
+                direction = split.direction,
+                ratio = clampedRatio,
+                hitRect = hitRect,
+                path = path,
+                workspaceRect = split.rect,
+            ),
         )
     }
+    return result
 }
