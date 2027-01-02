@@ -27,6 +27,7 @@ import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
 import com.toxicbakery.app.bison.protocol.CursorShape
 import com.toxicbakery.app.bison.protocol.CursorState
 import com.toxicbakery.app.bison.protocol.FrameData
+import com.toxicbakery.app.bison.protocol.HerdrLimits
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.protocol.PaneLayoutPane
 import com.toxicbakery.app.bison.protocol.PaneLayoutSnapshot
@@ -38,6 +39,7 @@ import com.toxicbakery.app.bison.protocol.PaneSurfaceSplitDirection
 import com.toxicbakery.app.bison.protocol.SemanticNotification
 import com.toxicbakery.app.bison.protocol.SurfaceRect
 import com.toxicbakery.app.bison.protocol.deriveSplitsFromLayout
+import com.toxicbakery.app.bison.protocol.scalePaneLayout
 import com.toxicbakery.app.bison.protocol.visibleLayout
 import com.toxicbakery.app.bison.store.KnownHostsStore
 import com.toxicbakery.app.bison.store.MachineStore
@@ -3936,50 +3938,24 @@ internal class RealHerdrSshClient(
         )
     }
 
-    private fun buildCompositeSurfaceFrame(
+    internal fun buildCompositeSurfaceFrame(
         machineId: String,
         snapshot: ClientShellSnapshot,
         layout: PaneLayoutSnapshot?,
         ansiByPane: Map<String, String>,
     ): PaneSurfaceFrame {
-        val rawLayoutPanes = layout?.panes?.takeIf { it.isNotEmpty() } ?: run {
-            val fallbackPaneId = snapshot.focusedPaneId ?: snapshot.panes.firstOrNull()?.paneId ?: "w1:p1"
-            listOf(
-                PaneLayoutPane(
-                    paneId = fallbackPaneId,
-                    rect = SurfaceRect(0u, 0u, 120u, 40u),
-                    focused = true,
-                ),
-            )
-        }
-
-        val rawTotalCols = rawLayoutPanes.maxOf { (it.rect.x + it.rect.width).toInt() }.coerceIn(20, 300)
-        val rawTotalRows = rawLayoutPanes.maxOf { (it.rect.y + it.rect.height).toInt() }.coerceIn(8, 150)
         val customViewport = viewportSizes[machineId]
-        val totalCols = customViewport?.first ?: rawTotalCols
-        val totalRows = customViewport?.second ?: rawTotalRows
-
-        fun scaleRect(r: SurfaceRect): SurfaceRect {
-            if (totalCols == rawTotalCols && totalRows == rawTotalRows) return r
-            val sx = ((r.x.toInt() * totalCols) / rawTotalCols).coerceIn(0, totalCols - 1)
-            val sy = ((r.y.toInt() * totalRows) / rawTotalRows).coerceIn(0, totalRows - 1)
-            val ex = (((r.x.toInt() + r.width.toInt()) * totalCols) / rawTotalCols).coerceIn(sx + 1, totalCols)
-            val ey = (((r.y.toInt() + r.height.toInt()) * totalRows) / rawTotalRows).coerceIn(sy + 1, totalRows)
-            return SurfaceRect(
-                x = sx.toUShort(),
-                y = sy.toUShort(),
-                width = (ex - sx).toUShort(),
-                height = (ey - sy).toUShort(),
-            )
-        }
-
-        val layoutPanes = rawLayoutPanes.map { lp ->
-            lp.copy(rect = scaleRect(lp.rect))
-        }
-        val scaledLayout = layout?.copy(
-            panes = layoutPanes,
-            splits = layout.splits.map { sp -> sp.copy(rect = scaleRect(sp.rect)) },
+        val scaled = scalePaneLayout(
+            snapshot = snapshot,
+            layout = layout,
+            viewportCols = customViewport?.first,
+            viewportRows = customViewport?.second,
         )
+        val rawLayoutPanes = scaled.rawPanes
+        val layoutPanes = scaled.panes
+        val scaledLayout = scaled.layout
+        val totalCols = scaled.totalCols
+        val totalRows = scaled.totalRows
 
         val grid = Array(totalCols * totalRows) { BLANK_CELL }
 
@@ -4520,13 +4496,13 @@ internal class RealHerdrSshClient(
          * The maximum bytes of one request line, with no line end, that Herdr reads (`MAX_INITIAL_REQUEST_BYTES` in
          * `src/api/server.rs` of Herdr 0.9.5). Herdr drops a longer line with no answer.
          */
-        internal const val MAX_HERDR_REQUEST_BYTES = 1024 * 1024
+        internal const val MAX_HERDR_REQUEST_BYTES = HerdrLimits.MAX_REQUEST_BYTES
 
         /**
          * The maximum bytes of the request line of one paste. The app does not send a longer paste, on the Mosh path
          * and on the SSH path (rule R7 of the Mosh plan), because a paste must arrive whole.
          */
-        internal const val MAX_PASTE_REQUEST_BYTES = 1_000_000
+        internal const val MAX_PASTE_REQUEST_BYTES = HerdrLimits.MAX_REQUEST_BYTES
 
         /**
          * The maximum JSON bytes of the text or the keys of one pane input line. The other parts of the line are

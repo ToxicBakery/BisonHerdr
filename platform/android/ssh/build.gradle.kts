@@ -35,6 +35,7 @@ dependencies {
     implementation(libs.yubikit.core)
     implementation(libs.yubikit.fido)
 
+    testImplementation(projects.core.mosh)
     testImplementation(libs.kotlin.test)
     testImplementation(libs.kotlin.testJunit)
     testImplementation(libs.kotlinx.coroutines.test)
