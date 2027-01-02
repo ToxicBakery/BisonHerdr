@@ -826,6 +826,14 @@ class WorkspaceTerminalViewModelTest {
     }
 
     @Test
+    fun scrollPaneEmitsScrollPaneRequest() = testScope.runTest {
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.ScrollPane("w1:p2", offsetFromBottom = 12))
+        assertEquals(SshRequest.ScrollPane(WORKBOX, "w1:p2", offsetFromBottom = 12), nextRequest())
+    }
+
+    @Test
     fun activeMoshStateFollowsTheActiveMachine() = testScope.runTest {
         val workboxMosh = MoshMachineState(
             controlLane = MoshControlLaneState.NeedsLogin,

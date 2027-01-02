@@ -60,6 +60,7 @@ internal fun routeSshRequest(
 ) {
     when (request) {
         is SshRequest.SendPaneInput,
+        is SshRequest.ScrollPane,
         is SshRequest.ResizeShell -> fastQueue.trySend(request)
         else -> {
             sshStateManager.cancelUserAuthBeforeQueue(request)

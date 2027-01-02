@@ -52,6 +52,17 @@ sealed interface SshRequest {
         val paneId: String,
     ) : SshRequest
 
+    /**
+     * Scrolls [paneId] on [machineId] to [offsetFromBottom]. For a Mosh pane whose screen has a mouse mode and `?1006`,
+     * the engine converts this into SGR wheel events in the pane's ordered input queue; otherwise it stays a
+     * `pane.scroll` SSH RPC.
+     */
+    data class ScrollPane(
+        val machineId: String,
+        val paneId: String,
+        val offsetFromBottom: Int,
+    ) : SshRequest
+
     data class TriggerNetworkRoam(val machineId: String? = null) : SshRequest
 
     /**

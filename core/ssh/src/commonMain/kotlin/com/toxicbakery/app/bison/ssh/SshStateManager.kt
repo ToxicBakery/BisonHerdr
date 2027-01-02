@@ -6,8 +6,12 @@ import com.toxicbakery.app.bison.model.RoamingStatus
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -127,6 +131,16 @@ class SshStateManager {
      */
     val shownMachineId: StateFlow<String?> = _shownMachineId.asStateFlow()
 
+    private val _transportFeedback = MutableSharedFlow<TransportFeedback>(
+        extraBufferCapacity = TRANSPORT_FEEDBACK_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /**
+     * Transient user-visible transport feedback from input queues and paste or prompt paths (decision 5, R7, R9).
+     */
+    val transportFeedback: SharedFlow<TransportFeedback> = _transportFeedback.asSharedFlow()
+
     fun isMachineConnected(machineId: String): Boolean =
         machineId in _connectedMachines.value
 
@@ -176,6 +190,11 @@ class SshStateManager {
     /** Sets [shownMachineId] to [machineId], or null when no machine screen is visible. */
     fun setShownMachine(machineId: String?) {
         _shownMachineId.value = machineId
+    }
+
+    /** Emits one transient [feedback] message for the terminal UI. */
+    fun emitTransportFeedback(feedback: TransportFeedback) {
+        _transportFeedback.tryEmit(feedback)
     }
 
     fun onMachineDisconnected(machineId: String) {
@@ -533,8 +552,36 @@ class SshStateManager {
     }
 
     companion object {
+        private const val TRANSPORT_FEEDBACK_CAPACITY: Int = 32
+
         fun promptQueueKey(machineId: String, paneId: String): String = "$machineId:$paneId"
     }
+}
+
+/**
+ * Transient user-visible feedback emitted when a paste or prompt cannot complete (decision 5, R7, R9, R10).
+ */
+sealed interface TransportFeedback {
+    val machineId: String
+    val paneId: String
+
+    /** A paste exceeded `HerdrLimits.MAX_REQUEST_BYTES` and was refused before send (R7). */
+    data class PasteTooLarge(
+        override val machineId: String,
+        override val paneId: String,
+    ) : TransportFeedback
+
+    /** A large paste over SSH could not go out, got an empty reply, or passed its deadline. */
+    data class PasteDidNotArrive(
+        override val machineId: String,
+        override val paneId: String,
+    ) : TransportFeedback
+
+    /** A composer prompt or inline reply was refused or its held Enter was dropped (R2, R9, R10). */
+    data class PromptNotSent(
+        override val machineId: String,
+        override val paneId: String,
+    ) : TransportFeedback
 }
 
 /**

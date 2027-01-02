@@ -202,9 +202,12 @@ class MachineViewModelDelegateImpl(
     }
 
     override suspend fun scrollPane(machineId: String, paneId: String, offsetFromBottom: Int) {
-        sendEndpointCommand(
-            machineId,
-            HerdrRpcBuilder.paneScroll(paneId = paneId, offsetFromBottom = offsetFromBottom),
+        sshRequestManager.emit(
+            SshRequest.ScrollPane(
+                machineId = machineId,
+                paneId = paneId,
+                offsetFromBottom = offsetFromBottom,
+            )
         )
     }
 

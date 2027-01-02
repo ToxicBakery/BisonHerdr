@@ -7,10 +7,10 @@ import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.model.SshAuthMethod
-import com.toxicbakery.app.bison.mosh.input.InputClass
-import com.toxicbakery.app.bison.mosh.input.KeyClassifier
+import com.toxicbakery.app.bison.protocol.ClientKeyCode
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
+import com.toxicbakery.app.bison.protocol.HerdrLimits
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
 import com.toxicbakery.app.bison.protocol.SurfaceDeltaAssembler
@@ -33,9 +33,37 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+
+/**
+ * Outcome of a notification action (Approve, Reject, or inline Reply) dispatched through [SshTransportManager]
+ * (decision 5, decision 6, R9, R10).
+ */
+sealed interface NotificationInputResult {
+    /** The key or reply was delivered (and confirmed by Mosh if parked, or accepted by Herdr over SSH). */
+    data object Sent : NotificationInputResult
+
+    /**
+     * The action could not complete in the background (Mosh wake hit its 10 s limit or SSH control lane needs login).
+     * The notification shows "Open the app to answer".
+     */
+    data object OpenAppToAnswer : NotificationInputResult
+
+    /** The reply exceeded the Herdr limit or its held Enter was dropped. Shows "The prompt was not sent". */
+    data object PromptNotSent : NotificationInputResult
+
+    /** Another failure with an optional Herdr error [cause], or null when the machine gave no answer. */
+    data class Failed(val cause: String? = null) : NotificationInputResult
+}
 
 /**
  * Android SSH transport coordinator for Herdr hosts.
@@ -196,6 +224,8 @@ class SshTransportManager(
             )
 
             is SshRequest.RefreshPane -> refreshPane(request.machineId, request.paneId)
+
+            is SshRequest.ScrollPane -> scrollPane(request.machineId, request.paneId, request.offsetFromBottom)
 
             is SshRequest.TriggerNetworkRoam -> onNetworkAvailable(request.machineId)
             // Only a HardwareKeySigner call puts a touch prompt, because only the call can stop when the user closes
@@ -519,6 +549,19 @@ class SshTransportManager(
         machineId: String,
         request: ClientShellEndpointRequest,
     ): String {
+        if (request.method == "pane.scroll") {
+            val params = runCatching { rpcJson.parseToJsonElement(request.paramsJson).jsonObject }.getOrNull()
+            val paneId = (params?.get("pane_id") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            val offset = (params?.get("offset_from_bottom") as? JsonPrimitive)?.intOrNull
+            if (paneId != null && offset != null && moshUdpEngine.tryScrollPane(machineId, paneId, offset)) {
+                return buildJsonObject {
+                    put("id", request.id)
+                    putJsonObject("result") {
+                        put("type", "ok")
+                    }
+                }.toString()
+            }
+        }
         val isMoshActive = sshStateManager.activeTransportBackbone.value[machineId] is ActiveBackbone.MoshUdp
         sshDebugLog.record(
             machineId = machineId,
@@ -539,6 +582,35 @@ class SshTransportManager(
             ?: noResponseError(request, "The backend gave no response for ${request.method}")
     }
 
+    /**
+     * Scrolls [paneId] on [machineId] to [offsetFromBottom].
+     *
+     * For a Mosh pane whose screen has a mouse mode and `?1006`, converts the delta into SGR mouse wheel events in
+     * the pane's ordered input queue (3 lines per wheel event). Otherwise sends a `pane.scroll` SSH RPC (decision 5).
+     */
+    suspend fun scrollPane(
+        machineId: String,
+        paneId: String,
+        offsetFromBottom: Int,
+    ): Boolean {
+        val resolvedPaneId = paneId.takeIf { it.isNotBlank() }
+            ?: paneSurfaceBus.surfaceFor(machineId)?.panes?.firstOrNull { it.focused }?.paneId
+            ?: paneId
+        if (resolvedPaneId.isNotBlank() && moshUdpEngine.tryScrollPane(machineId, resolvedPaneId, offsetFromBottom)) {
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "PaneScroll",
+                message = "Sent Mosh SGR wheel scroll to $resolvedPaneId (offset=$offsetFromBottom)",
+            )
+            return true
+        }
+        sendEndpointCommand(
+            machineId = machineId,
+            request = HerdrRpcBuilder.paneScroll(paneId = resolvedPaneId, offsetFromBottom = offsetFromBottom),
+        )
+        return true
+    }
+
     suspend fun sendEndpointCommand(
         machineId: String,
         method: String,
@@ -555,8 +627,10 @@ class SshTransportManager(
     /**
      * Sends semantic pane input (`Key`, `TextCommit`, `Mouse`, `Paste`) to [paneId] on [machineId].
      *
-     * For a pane with an active Mosh session, Mosh-class input goes directly over Mosh, refused pastes over the
-     * Herdr request limit fail immediately, and SSH-class keys continue over SSH (the order barrier comes in PR 12).
+     * For a pane managed by Mosh (active session, starting/restarting/attach check, detach in flight, or draining
+     * queue), every event routes through the pane's [OrderedInputQueue] with the Mosh/SSH order barrier (decision 5).
+     * A paste whose JSON request line exceeds [HerdrLimits.MAX_REQUEST_BYTES] is refused on both Mosh and SSH paths
+     * (R7) and emits [TransportFeedback.PasteTooLarge].
      */
     suspend fun sendPaneInput(
         machineId: String,
@@ -576,34 +650,26 @@ class SshTransportManager(
         val resolvedPaneId = paneId.takeIf { it.isNotBlank() }
             ?: paneSurfaceBus.surfaceFor(machineId)?.panes?.firstOrNull { it.focused }?.paneId
             ?: paneId
-        if (resolvedPaneId.isNotBlank() && moshUdpEngine.isPaneSessionActive(machineId, resolvedPaneId)) {
-            val modes = moshUdpEngine.paneModes(machineId, resolvedPaneId)
-            when (val classified = KeyClassifier.classify(resolvedPaneId, event, modes)) {
-                is InputClass.Mosh -> {
-                    val sent = moshUdpEngine.sendInput(machineId, resolvedPaneId, classified.encoded.bytes)
-                    sshDebugLog.record(
-                        machineId = machineId,
-                        tag = "PaneInput",
-                        message = "Sent Mosh input to $resolvedPaneId: $event (ok=$sent)",
-                    )
-                    return sent
-                }
-
-                is InputClass.RefusedPaste -> {
-                    sshDebugLog.record(
-                        machineId = machineId,
-                        tag = "PaneInput",
-                        message = "Refused paste to $resolvedPaneId: ${classified.reason}",
-                        isError = true,
-                    )
-                    return false
-                }
-
-                InputClass.Ignored -> return true
-
-                is InputClass.SshKey,
-                is InputClass.SshLargePaste,
-                -> Unit
+        if (resolvedPaneId.isNotBlank() && moshUdpEngine.handlesPaneInput(machineId, resolvedPaneId)) {
+            val queued = moshUdpEngine.enqueuePaneInput(machineId, resolvedPaneId, event)
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "PaneInput",
+                message = "Queued Mosh-hybrid input to $resolvedPaneId: $event (ok=$queued)",
+            )
+            return queued
+        }
+        if (event is ClientPaneInputEvent.Paste) {
+            val requestBytes = HerdrLimits.pasteRequestLineBytes(resolvedPaneId, event.text)
+            if (HerdrLimits.exceedsRequestLimit(requestBytes)) {
+                sshStateManager.emitTransportFeedback(TransportFeedback.PasteTooLarge(machineId, resolvedPaneId))
+                sshDebugLog.record(
+                    machineId = machineId,
+                    tag = "PaneInput",
+                    message = "Refused SSH paste to $resolvedPaneId ($requestBytes bytes > ${HerdrLimits.MAX_REQUEST_BYTES})",
+                    isError = true,
+                )
+                return false
             }
         }
         val sent = backend.sendInput(machine, proxyJumpTunnel.resolveRoute(machine), resolvedPaneId, event)
@@ -616,20 +682,15 @@ class SshTransportManager(
     }
 
     /**
-     * Sends [prompt] to [paneId] on [machineId] as one paste and then `Enter` after a delay (issue #68).
+     * Sends [prompt] to [paneId] on [machineId] as one paste and then `Enter` after 300 ms (issue #68, decision 5).
      *
-     * When [machineId] is not connected or is in [RoamingStatus.RoamingReconnect], this function puts the prompt in
-     * the queue of [SshStateManager] and returns false. When the session comes back, [flushOfflinePrompts] calls this
-     * function for each queued prompt.
+     * For a pane managed by Mosh (also for a named agent), routes through the pane's [OrderedInputQueue] as a
+     * composer submit (paste state + held `\r` state 300 ms after echo ack, or SSH paste + Mosh `\r` over 128 KiB).
+     * Refuses any prompt whose JSON request line exceeds [HerdrLimits.MAX_REQUEST_BYTES] with
+     * [TransportFeedback.PromptNotSent] on both Mosh and SSH paths (R7).
      *
-     * This function uses [SshBackend.submitPrompt] for every pane, with or without [agentName]. It does not use
-     * `agent.prompt` for three reasons. First, `agent.prompt` runs on a different lane, so it does not keep the order
-     * with typed keys. Second, Herdr refuses `agent.prompt` for a blocked agent with `agent_blocked`, and the Reply
-     * action of an agent alert targets a blocked agent. Third, Herdr refuses `agent.prompt` for a pane with no known
-     * agent.
-     *
-     * Returns true when the backend gave an answer. Returns false when the prompt went to the queue, the machine has
-     * no profile, or the backend gave no answer.
+     * When [machineId] is not connected or is in [RoamingStatus.RoamingReconnect] (and the pane has no Mosh session),
+     * puts the prompt in the queue of [SshStateManager] and returns false.
      */
     suspend fun submitAgentPrompt(
         machineId: String,
@@ -637,24 +698,48 @@ class SshTransportManager(
         agentName: String?,
         prompt: String,
     ): Boolean {
-        val roaming = sshStateManager.roamingState.value[machineId]
+        val resolvedPaneId = paneId.takeIf { it.isNotBlank() }
+            ?: paneSurfaceBus.surfaceFor(machineId)?.panes?.firstOrNull { it.focused }?.paneId
+            ?: paneId
+        if (HerdrLimits.exceedsRequestLimit(HerdrLimits.pasteRequestLineBytes(resolvedPaneId, prompt))) {
+            sshStateManager.emitTransportFeedback(TransportFeedback.PromptNotSent(machineId, resolvedPaneId))
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "PromptSubmit",
+                message = "Refused prompt to $resolvedPaneId: exceeds ${HerdrLimits.MAX_REQUEST_BYTES} bytes",
+                isError = true,
+            )
+            return false
+        }
+
         val connected = sshStateManager.isMachineConnected(machineId)
+        if (connected && resolvedPaneId.isNotBlank() && moshUdpEngine.handlesPaneInput(machineId, resolvedPaneId)) {
+            val queued = moshUdpEngine.enqueueComposerSubmit(machineId, resolvedPaneId, prompt)
+            sshDebugLog.record(
+                machineId = machineId,
+                tag = "PromptSubmit",
+                message = "Queued Mosh composer prompt (${prompt.length} chars) to $resolvedPaneId (ok=$queued)",
+            )
+            return queued
+        }
+
+        val roaming = sshStateManager.roamingState.value[machineId]
         val moshState = sshStateManager.moshMachineStates.value[machineId]
         val needsOfflineControlLane = moshState != null &&
             !agentName.isNullOrBlank() &&
-            !moshUdpEngine.isPaneSessionActive(machineId, paneId) &&
+            !moshUdpEngine.isPaneSessionActive(machineId, resolvedPaneId) &&
             moshState.controlLane != MoshControlLaneState.Open
         if (!connected || roaming == RoamingStatus.RoamingReconnect || needsOfflineControlLane) {
             sshStateManager.enqueuePrompt(
                 machineId = machineId,
-                paneId = paneId,
+                paneId = resolvedPaneId,
                 prompt = prompt,
                 agentName = agentName,
             )
             sshDebugLog.record(
                 machineId = machineId,
                 tag = "PromptQueue",
-                message = "Queued offline prompt for $paneId during roaming handoff",
+                message = "Queued offline prompt for $resolvedPaneId during roaming handoff",
             )
             return false
         }
@@ -664,7 +749,7 @@ class SshTransportManager(
             sshDebugLog.record(
                 machineId = machineId,
                 tag = "PromptSubmit",
-                message = "No machine profile for $machineId; did not send prompt to $paneId",
+                message = "No machine profile for $machineId; did not send prompt to $resolvedPaneId",
                 isError = true,
             )
             return false
@@ -673,16 +758,104 @@ class SshTransportManager(
         val sent = backend.submitPrompt(
             machine = machine,
             route = proxyJumpTunnel.resolveRoute(machine),
-            paneId = paneId,
+            paneId = resolvedPaneId,
             text = prompt,
             isMoshActive = isMoshActive,
         ) != null
         sshDebugLog.record(
             machineId = machineId,
             tag = "PromptSubmit",
-            message = "Sent prompt (${prompt.length} chars) to $paneId as a paste and then Enter (ok=$sent)",
+            message = "Sent prompt (${prompt.length} chars) to $resolvedPaneId as a paste and then Enter (ok=$sent)",
         )
         return sent
+    }
+
+    /**
+     * Sends a notification Approve ([ClientKeyCode.Enter]) or Reject ([ClientKeyCode.Escape]) action to [paneId] on
+     * [machineId] (decision 5, decision 6).
+     *
+     * Routes over Mosh (waking a parked session when in the background) when the pane has a Mosh session. Otherwise
+     * uses SSH `pane.send_keys`, returning [NotificationInputResult.OpenAppToAnswer] without sending when the control
+     * lane needs a login in the background.
+     */
+    suspend fun performNotificationKey(
+        machineId: String,
+        paneId: String,
+        keyCode: ClientKeyCode,
+    ): NotificationInputResult {
+        moshUdpEngine.sendNotificationKey(machineId, paneId, keyCode)?.let { return it }
+        if (needsBackgroundLogin(machineId)) return NotificationInputResult.OpenAppToAnswer
+        val keySpec = when (keyCode) {
+            ClientKeyCode.Enter -> "Enter"
+            ClientKeyCode.Escape -> "Esc"
+            else -> return NotificationInputResult.Failed("Unsupported notification key: $keyCode")
+        }
+        val requestId = if (keyCode == ClientKeyCode.Enter) "agent_alert_approve" else "agent_alert_reject"
+        val request = HerdrRpcBuilder.paneSendKeys(paneId = paneId, keys = listOf(keySpec), requestId = requestId)
+        return parseNotificationRpcResult(request, sendEndpointCommand(machineId, request))
+    }
+
+    /**
+     * Sends a notification inline reply ([text]) to [paneId] on [machineId] (decision 5, decision 6, R2, R9, R10).
+     *
+     * Routes over Mosh as paste + held `\r` (waking a parked session when in the background) when the pane has a Mosh
+     * session. Otherwise uses SSH [PasteThenEnter], returning [NotificationInputResult.OpenAppToAnswer] when the
+     * control lane needs a login in the background.
+     */
+    suspend fun performNotificationReply(
+        machineId: String,
+        paneId: String,
+        text: String,
+    ): NotificationInputResult {
+        if (HerdrLimits.exceedsRequestLimit(HerdrLimits.pasteRequestLineBytes(paneId, text))) {
+            sshStateManager.emitTransportFeedback(TransportFeedback.PromptNotSent(machineId, paneId))
+            return NotificationInputResult.PromptNotSent
+        }
+        moshUdpEngine.sendNotificationReply(machineId, paneId, text)?.let { return it }
+        if (needsBackgroundLogin(machineId)) return NotificationInputResult.OpenAppToAnswer
+        val steps = PasteThenEnter.send(
+            paneId = paneId,
+            text = text,
+            requestId = "agent_alert_reply",
+            transport = { request -> sendEndpointCommand(machineId, request) },
+            accepted = { request, response -> parseNotificationRpcResult(request, response) == NotificationInputResult.Sent },
+        )
+        val last = steps.last()
+        return parseNotificationRpcResult(last.request, last.response)
+    }
+
+    private fun needsBackgroundLogin(machineId: String): Boolean {
+        if (isLeaseOn(machineId)) return false
+        val moshLane = sshStateManager.moshMachineStates.value[machineId]?.controlLane
+        if (moshLane == MoshControlLaneState.NeedsLogin) return true
+        val cause = sshStateManager.needsUser.value[machineId]
+        return cause is NeedsUserCause.UserAuthRequired ||
+            cause is NeedsUserCause.InputRequired ||
+            cause is NeedsUserCause.InputTimedOut ||
+            cause is NeedsUserCause.InputCancelled ||
+            cause is NeedsUserCause.PasswordMissing
+    }
+
+    private fun parseNotificationRpcResult(
+        request: ClientShellEndpointRequest,
+        response: String?,
+    ): NotificationInputResult {
+        val answers = response.orEmpty().lineSequence().mapNotNull { line ->
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{")) return@mapNotNull null
+            runCatching { rpcJson.parseToJsonElement(trimmed).jsonObject }
+                .getOrNull()
+                ?.takeIf { obj -> "result" in obj || "error" in obj }
+        }.toList()
+        val answer = answers.firstOrNull { obj ->
+            (obj["id"] as? JsonPrimitive)?.contentOrNull == request.id
+        } ?: answers.firstOrNull()
+            ?: return NotificationInputResult.Failed(cause = null)
+        val error = answer["error"] as? JsonObject ?: return NotificationInputResult.Sent
+        val code = (error["code"] as? JsonPrimitive)?.contentOrNull
+        if (code == NO_RESPONSE_CODE) return NotificationInputResult.Failed(cause = null)
+        val message = (error["message"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        return NotificationInputResult.Failed(cause = message ?: code)
     }
 
     /**
@@ -1098,6 +1271,8 @@ class SshTransportManager(
 
         /** The maximum number of causes that the manager examines in an error. */
         private const val MAX_CAUSE_DEPTH = 16
+
+        private val rpcJson = Json { ignoreUnknownKeys = true }
 
         /**
          * The error text for a machine that uses [SshAuthMethod.HardwareSecurityKey] when the build does not support

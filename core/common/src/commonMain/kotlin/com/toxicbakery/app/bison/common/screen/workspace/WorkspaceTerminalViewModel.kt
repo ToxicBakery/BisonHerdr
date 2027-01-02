@@ -27,14 +27,17 @@ import com.toxicbakery.app.bison.ssh.MoshMachineState
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.QueuedPrompt
 import com.toxicbakery.app.bison.ssh.SshStateManager
+import com.toxicbakery.app.bison.ssh.TransportFeedback
 import com.toxicbakery.app.bison.store.AppSettingsStore
 import com.toxicbakery.app.bison.store.MachineStore
 import com.toxicbakery.app.bison.util.BaseViewModel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -228,6 +231,10 @@ class WorkspaceTerminalViewModel(
     ) { states, activeId ->
         states[activeId]
     }.stateIn(viewModelScope, SharingStarted.Eagerly, sshStateManager.moshMachineStates.value[machineId])
+
+    /** Transient paste and prompt failure feedback for the currently active machine (decision 5, R7, R9). */
+    val transportFeedback: Flow<TransportFeedback> = sshStateManager.transportFeedback
+        .filter { feedback -> feedback.machineId == state.value.activeMachineId }
 
     val activeSnapshot: StateFlow<ClientShellSnapshot?> = combine(
         snapshots,

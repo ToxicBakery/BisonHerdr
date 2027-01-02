@@ -278,6 +278,17 @@ class KodeinConnectionFlowE2ETest {
                                 rows = request.rows,
                             )
                         is SshRequest.RefreshPane -> Unit
+                        is SshRequest.ScrollPane -> {
+                            val rpc = HerdrRpcBuilder.paneScroll(
+                                paneId = request.paneId,
+                                offsetFromBottom = request.offsetFromBottom,
+                            )
+                            debugServer.handleEndpointCommand(
+                                machineId = request.machineId,
+                                method = rpc.method,
+                                paramsJson = rpc.paramsJson,
+                            )
+                        }
                         is SshRequest.TriggerNetworkRoam ->
                             sshStateManager.setRoamingStatus(request.machineId ?: machineId, RoamingStatus.Healthy)
                         is SshRequest.PromptHardwareKeyTouch ->

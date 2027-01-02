@@ -183,6 +183,18 @@ jobs:
       - name: Install mosh
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mosh
 
+      # The android target runs the real Herdr key and attach tests against pinned v0.9.5 and v0.9.0 binaries.
+      - name: Download Herdr
+        if: matrix.target == 'android'
+        run: |
+          for v in 0.9.5 0.9.0; do
+            curl -fsSL -o "$RUNNER_TEMP/herdr-$v" "https://github.com/herdrdev/herdr/releases/download/v$v/herdr-linux-x86_64"
+            chmod +x "$RUNNER_TEMP/herdr-$v"
+          done
+          (cd "$RUNNER_TEMP" && sha256sum -c "$GITHUB_WORKSPACE/.github/herdr.sha256")
+          echo "BISON_HERDR_BIN=$RUNNER_TEMP/herdr-0.9.5" >> "$GITHUB_ENV"
+          echo "BISON_HERDR_090_BIN=$RUNNER_TEMP/herdr-0.9.0" >> "$GITHUB_ENV"
+
       - name: Build ${{ matrix.target }}
         env:
           # With the value 1, a real mosh-server test fails when mosh-server is absent. It does not skip.
