@@ -317,6 +317,7 @@ class BisonSessionService : Service(), DIAware {
                 is SshRequest.ResizeShell ->
                     debugServer.handleResizeShell(request.machineId, request.cols, request.rows)
 
+                is SshRequest.RefreshPane -> false
                 is SshRequest.TriggerNetworkRoam -> false
                 is SshRequest.PromptHardwareKeyTouch -> false
             }
@@ -333,6 +334,7 @@ class BisonSessionService : Service(), DIAware {
             is SshRequest.SendPaneInput -> request.machineId
             is SshRequest.SubmitAgentPrompt -> request.machineId
             is SshRequest.ResizeShell -> request.machineId
+            is SshRequest.RefreshPane -> request.machineId
             is SshRequest.TriggerNetworkRoam -> request.machineId
             is SshRequest.PromptHardwareKeyTouch -> request.machineId
         }

@@ -47,9 +47,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.toxicbakery.app.bison.common.screen.machine.MoshHudStatus
+import com.toxicbakery.app.bison.common.screen.machine.backboneLatencyText
+import com.toxicbakery.app.bison.common.screen.machine.moshControlLaneText
 import com.toxicbakery.app.bison.common.screen.workspace.HudSelection
 import com.toxicbakery.app.bison.common.screen.workspace.automaticGroupName
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
+import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.ClientShellPane
@@ -94,6 +98,8 @@ fun HostWorkspaceSheet(
     onRenameTab: (tab: ClientShellTab) -> Unit,
     onCloseTab: (tabId: String) -> Unit,
     onFocusPane: (paneId: String) -> Unit,
+    activeBackbone: ActiveBackbone? = null,
+    moshStatus: MoshHudStatus = MoshHudStatus(),
 ) {
     val palette = LocalBisonPalette.current
 
@@ -126,6 +132,12 @@ fun HostWorkspaceSheet(
                     knownMachines = knownMachines,
                     onSelectMachine = onSelectMachine,
                 )
+                if (activeBackbone != null) {
+                    TransportSummarySection(
+                        activeBackbone = activeBackbone,
+                        moshStatus = moshStatus,
+                    )
+                }
                 SheetDivider()
                 WorkspaceSection(
                     workspaces = workspaces,
@@ -161,6 +173,43 @@ fun HostWorkspaceSheet(
 @Composable
 private fun SheetDivider() {
     HorizontalDivider(color = LocalBisonPalette.current.text.copy(alpha = 0.14f))
+}
+
+@Composable
+private fun TransportSummarySection(
+    activeBackbone: ActiveBackbone,
+    moshStatus: MoshHudStatus,
+) {
+    val palette = LocalBisonPalette.current
+    val summary = when (activeBackbone) {
+        is ActiveBackbone.MoshUdp -> "MOSH UDP · ${backboneLatencyText(activeBackbone)}"
+        is ActiveBackbone.SshEndpoint -> "SSH · ${backboneLatencyText(activeBackbone)}"
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = summary,
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.text.copy(alpha = 0.78f),
+        )
+        moshStatus.controlLane?.let { lane ->
+            Text(
+                text = moshControlLaneText(lane),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accent,
+            )
+        }
+        val fallbackReason = (activeBackbone as? ActiveBackbone.SshEndpoint)
+            ?.fallbackReason
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (fallbackReason != null) {
+            Text(
+                text = fallbackReason,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.text.copy(alpha = 0.65f),
+            )
+        }
+    }
 }
 
 /** The title has the weight, so the button keeps its width and its label stays on one line. */
@@ -436,6 +485,8 @@ private fun PaneSection(
     panes: List<ClientShellPane>,
     focusedPaneId: String?,
     onFocusPane: (paneId: String) -> Unit,
+    activeBackbone: ActiveBackbone? = null,
+    moshStatus: MoshHudStatus = MoshHudStatus(),
 ) {
     val palette = LocalBisonPalette.current
     Text(

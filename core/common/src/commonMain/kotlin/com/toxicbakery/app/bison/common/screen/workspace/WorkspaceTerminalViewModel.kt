@@ -23,6 +23,7 @@ import com.toxicbakery.app.bison.protocol.ClientKeyEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
 import com.toxicbakery.app.bison.protocol.PaneSurfaceFrame
+import com.toxicbakery.app.bison.ssh.MoshMachineState
 import com.toxicbakery.app.bison.ssh.PaneSurfaceBus
 import com.toxicbakery.app.bison.ssh.QueuedPrompt
 import com.toxicbakery.app.bison.ssh.SshStateManager
@@ -163,6 +164,12 @@ class WorkspaceTerminalViewModel(
         data class SplitPane(val direction: String) : Event
         data class TogglePaneZoom(val paneId: String? = null) : Event
         data object CloseFocusedPane : Event
+
+        /** Sends a Mosh recovery resize to [paneId], or to the focused pane when [paneId] is null. */
+        data class RefreshPane(val paneId: String? = null) : Event
+
+        /** Requests a reconnect of the SSH control lane of the active machine. */
+        data object RetryControlLane : Event
         data class UpdateSplitRatio(val path: List<Boolean>, val ratio: Float) : Event
         data class ScrollPane(val paneId: String, val offsetFromBottom: Int) : Event
         data class UpdateFontSize(val fontSizeSp: Float) : Event
@@ -214,6 +221,13 @@ class WorkspaceTerminalViewModel(
     ) { states, activeId ->
         states[activeId] ?: RoamingStatus.Healthy
     }.stateIn(viewModelScope, SharingStarted.Eagerly, RoamingStatus.Healthy)
+
+    val activeMoshState: StateFlow<MoshMachineState?> = combine(
+        sshStateManager.moshMachineStates,
+        activeMachineIdFlow,
+    ) { states, activeId ->
+        states[activeId]
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, sshStateManager.moshMachineStates.value[machineId])
 
     val activeSnapshot: StateFlow<ClientShellSnapshot?> = combine(
         snapshots,
@@ -541,6 +555,21 @@ class WorkspaceTerminalViewModel(
                 val paneId = focusedPaneId()
                 viewModelScope.launch {
                     closePane(targetMachineId, paneId)
+                }
+            }
+
+            is Event.RefreshPane -> {
+                val targetMachineId = state.value.activeMachineId
+                val paneId = event.paneId?.takeIf { it.isNotBlank() } ?: focusedPaneId()
+                viewModelScope.launch {
+                    refreshPane(targetMachineId, paneId)
+                }
+            }
+
+            Event.RetryControlLane -> {
+                val targetMachineId = state.value.activeMachineId
+                viewModelScope.launch {
+                    triggerNetworkRoam(targetMachineId)
                 }
             }
 

@@ -19,6 +19,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +36,9 @@ import com.toxicbakery.app.bison.common.navigation.NavigationController
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
 import com.toxicbakery.app.bison.common.platform.hasHardwareKeyboard
+import com.toxicbakery.app.bison.common.screen.machine.MOSH_STALE_REPLY_THRESHOLD_SECONDS
+import com.toxicbakery.app.bison.common.screen.machine.moshHudStatus
+import com.toxicbakery.app.bison.common.screen.machine.staleReplyAgeSeconds
 import com.toxicbakery.app.bison.common.screen.workspace.composable.AgentCommandCenterDrawer
 import com.toxicbakery.app.bison.common.screen.workspace.composable.HostWorkspaceSheet
 import com.toxicbakery.app.bison.common.screen.workspace.composable.NameDialog
@@ -46,16 +50,19 @@ import com.toxicbakery.app.bison.common.terminal.rememberSelectionFrame
 import com.toxicbakery.app.bison.common.theme.BisonTheme
 import com.toxicbakery.app.bison.common.theme.LocalBisonPalette
 import com.toxicbakery.app.bison.common.version.VersionCheck
+import com.toxicbakery.app.bison.model.ActiveBackbone
 import com.toxicbakery.app.bison.model.HostMachine
+import com.toxicbakery.app.bison.model.RoamingStatus
 import com.toxicbakery.app.bison.protocol.AgentStatus
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
+import com.toxicbakery.app.bison.ssh.MoshMachineState
 import com.toxicbakery.app.bison.version.AppVersion
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.kodein.di.compose.viewmodel.rememberViewModel
 
@@ -312,14 +319,18 @@ internal fun WorkspaceTopHudSlot(
         if (layout == TerminalHudLayout.Wide) {
             viewModel.activeBackbone
         } else {
-            flowOf(null)
+            // Compact HUD does not show RTT, so strip rttMs to keep RTT ticks from recomposing it.
+            viewModel.activeBackbone.map(::withoutLatencyMs).distinctUntilChanged()
         }
     }.collectAsState(
         initial = remember(viewModel, layout) {
-            if (layout == TerminalHudLayout.Wide) viewModel.activeBackbone.readNow { it } else null
+            viewModel.activeBackbone.readNow { bb ->
+                if (layout == TerminalHudLayout.Wide) bb else withoutLatencyMs(bb)
+            }
         },
     )
     val roamingStatus by viewModel.roamingStatus.collectAsState()
+    val activeMoshState by viewModel.activeMoshState.collectAsState()
     val workspaces by remember(viewModel) {
         viewModel.activeSnapshot.map { it?.workspaces.orEmpty() }.distinctUntilChanged()
     }.collectAsState(initial = remember(viewModel) { viewModel.activeSnapshot.readNow { it?.workspaces.orEmpty() } })
@@ -329,6 +340,19 @@ internal fun WorkspaceTopHudSlot(
     val focusedPaneId by remember(viewModel) {
         viewModel.activeSnapshot.map { it?.focusedPaneId }.distinctUntilChanged()
     }.collectAsState(initial = remember(viewModel) { viewModel.activeSnapshot.readNow { it?.focusedPaneId } })
+    val staleReplySeconds = rememberMoshStaleReplySeconds(
+        activeBackbone = activeBackbone,
+        roamingStatus = roamingStatus,
+        moshState = activeMoshState,
+    )
+    val moshStatus = remember(activeBackbone, activeMoshState, focusedPaneId, staleReplySeconds) {
+        moshHudStatus(
+            backbone = activeBackbone,
+            moshState = activeMoshState,
+            focusedPaneId = focusedPaneId,
+            staleReplySeconds = staleReplySeconds,
+        )
+    }
     val federatedAgents by viewModel.federatedAgents.collectAsState()
     val hudOpacity by remember(viewModel) {
         viewModel.hudOpacityFlow()
@@ -407,6 +431,13 @@ internal fun WorkspaceTopHudSlot(
         onAcknowledgeUpdate = {
             viewModel.onEvent(WorkspaceTerminalViewModel.Event.AcknowledgeReleaseUpdate)
             onOpenMachineFederation()
+        },
+        moshStatus = moshStatus,
+        onRefreshPane = {
+            viewModel.onEvent(WorkspaceTerminalViewModel.Event.RefreshPane())
+        },
+        onRetryControlLane = {
+            viewModel.onEvent(WorkspaceTerminalViewModel.Event.RetryControlLane)
         },
     )
 }
@@ -726,6 +757,8 @@ private fun WorkspaceHostSheetSlot(
 
     val hudMachine = rememberHudMachine(viewModel)
     val knownMachines by viewModel.knownMachines.collectAsState()
+    val activeBackbone by viewModel.activeBackbone.collectAsState()
+    val activeMoshState by viewModel.activeMoshState.collectAsState()
     val workspaces by remember(viewModel) {
         viewModel.activeSnapshot.map { it?.workspaces.orEmpty() }.distinctUntilChanged()
     }.collectAsState(initial = remember(viewModel) { viewModel.activeSnapshot.readNow { it?.workspaces.orEmpty() } })
@@ -735,6 +768,14 @@ private fun WorkspaceHostSheetSlot(
     val focusedPaneId by remember(viewModel) {
         viewModel.activeSnapshot.map { it?.focusedPaneId }.distinctUntilChanged()
     }.collectAsState(initial = remember(viewModel) { viewModel.activeSnapshot.readNow { it?.focusedPaneId } })
+    val moshStatus = remember(activeBackbone, activeMoshState, focusedPaneId) {
+        moshHudStatus(
+            backbone = activeBackbone,
+            moshState = activeMoshState,
+            focusedPaneId = focusedPaneId,
+            staleReplySeconds = null,
+        )
+    }
 
     HostWorkspaceSheet(
         activeMachine = hudMachine,
@@ -742,6 +783,8 @@ private fun WorkspaceHostSheetSlot(
         workspaces = workspaces,
         selection = shellSelection,
         focusedPaneId = focusedPaneId,
+        activeBackbone = activeBackbone,
+        moshStatus = moshStatus,
         onDismiss = { showHostSheetState.value = false },
         onSelectMachine = { id ->
             showHostSheetState.value = false
@@ -854,6 +897,52 @@ private fun WorkspaceTerminalViewModel.currentFontSizeSp(): Float =
     activeMachine.value?.fontSizeSp ?: appSettings.value.defaultFontSizeSp
 
 private inline fun <T, R> StateFlow<T>.readNow(transform: (T) -> R): R = transform(value)
+
+private fun withoutLatencyMs(backbone: ActiveBackbone?): ActiveBackbone? = when (backbone) {
+    is ActiveBackbone.MoshUdp -> backbone.copy(rttMs = ActiveBackbone.UNMEASURED_RTT_MS)
+    is ActiveBackbone.SshEndpoint -> backbone.copy(rttMs = ActiveBackbone.UNMEASURED_RTT_MS)
+    null -> null
+}
+
+/**
+ * Tracks the elapsed seconds since the newest authentic Mosh reply once silence reaches
+ * [MOSH_STALE_REPLY_THRESHOLD_SECONDS] while the session is not parked. Starts no timer for SSH sessions or parked
+ * Mosh sessions.
+ */
+@Composable
+private fun rememberMoshStaleReplySeconds(
+    activeBackbone: ActiveBackbone?,
+    roamingStatus: RoamingStatus,
+    moshState: MoshMachineState?,
+): Long? {
+    val newestReplyMark = moshState?.newestReplyMark
+    val isActiveMosh = activeBackbone is ActiveBackbone.MoshUdp &&
+        roamingStatus != RoamingStatus.SurfaceParked &&
+        newestReplyMark != null
+    val state by produceState<Long?>(
+        initialValue = if (isActiveMosh) staleReplyAgeSeconds(newestReplyMark, isParked = false) else null,
+        isActiveMosh,
+        newestReplyMark,
+    ) {
+        if (!isActiveMosh) {
+            value = null
+            return@produceState
+        }
+        val thresholdMs = MOSH_STALE_REPLY_THRESHOLD_SECONDS * 1_000L
+        while (true) {
+            val elapsedMs = newestReplyMark.elapsedNow().inWholeMilliseconds
+            val staleSeconds = (elapsedMs / 1_000L).takeIf { it >= MOSH_STALE_REPLY_THRESHOLD_SECONDS }
+            value = staleSeconds
+            val waitMs = if (elapsedMs < thresholdMs) {
+                (thresholdMs - elapsedMs).coerceAtLeast(100L)
+            } else {
+                (1_000L - (elapsedMs % 1_000L)).coerceAtLeast(100L)
+            }
+            delay(waitMs)
+        }
+    }
+    return state
+}
 
 /**
  * Places horizontal divider lines above and below the terminal area, with the bottom bar below the bottom divider.

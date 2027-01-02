@@ -99,6 +99,9 @@ interface MoshSessionEngine {
     /** Updates the viewport size of [machineId] to [cols] x [rows] and resizes active pane sessions. */
     suspend fun resize(machineId: String, cols: UShort, rows: UShort): Boolean
 
+    /** Sends a recovery resize to [paneId] on [machineId] so the server sends a full paint. Returns false when none is active. */
+    suspend fun refresh(machineId: String, paneId: String): Boolean
+
     /** Parks or unparks all Mosh sessions of [machineId]. */
     suspend fun setSuspended(machineId: String, suspended: Boolean)
 

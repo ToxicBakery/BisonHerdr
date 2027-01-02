@@ -389,11 +389,19 @@ private fun HostMachineCardSlot(
     val needsUserCause by remember(sshStateManager, machineId) {
         sshStateManager.needsUser.map { it[machineId] }.distinctUntilChanged()
     }.collectAsState(initial = remember(sshStateManager, machineId) { currentNeedsUser(sshStateManager, machineId) })
+    val moshControlLane by remember(sshStateManager, machineId) {
+        sshStateManager.moshMachineStates.map { moshControlLaneDisplay(it[machineId]) }.distinctUntilChanged()
+    }.collectAsState(
+        initial = remember(sshStateManager, machineId) {
+            moshControlLaneDisplay(sshStateManager.moshMachineStates.value[machineId])
+        },
+    )
 
     HostMachineCard(
         machine = machine,
         isConnected = isConnected,
         backbone = backbone,
+        moshControlLane = moshControlLane,
         snapshot = snapshot,
         credentialState = credentialState,
         isAuthSupported = machine.authMethod.isSupported(featureFlags),
@@ -546,6 +554,7 @@ private fun HostMachineCard(
     machine: HostMachine,
     isConnected: Boolean,
     backbone: ActiveBackbone?,
+    moshControlLane: MoshControlLaneDisplay?,
     snapshot: ClientShellSnapshot?,
     credentialState: CredentialState,
     isAuthSupported: Boolean,
@@ -620,19 +629,26 @@ private fun HostMachineCard(
             }
 
             // Transport & Workspace telemetry pills
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val transportLabel = when (backbone) {
-                    is ActiveBackbone.MoshUdp -> "MOSH UDP • ${pollTimeText(backbone)}"
-                    is ActiveBackbone.SshEndpoint -> "SSH • ${pollTimeText(backbone)}"
+                    is ActiveBackbone.MoshUdp -> "MOSH UDP • ${backboneLatencyText(backbone)}"
+                    is ActiveBackbone.SshEndpoint -> "SSH • ${backboneLatencyText(backbone)}"
                     null -> machine.transportMode.name
                 }
                 TelemetryBadge(
                     text = transportLabel,
                     color = if (isConnected) palette.accentSuccess else palette.accentInfo,
                 )
+
+                if (moshControlLane != null) {
+                    TelemetryBadge(
+                        text = moshControlLaneText(moshControlLane),
+                        color = palette.accentWarning,
+                    )
+                }
 
                 if (!isAuthSupported) {
                     TelemetryBadge(
@@ -663,6 +679,19 @@ private fun HostMachineCard(
                         color = palette.accentSecondary,
                     )
                 }
+            }
+
+            val fallbackReason = (backbone as? ActiveBackbone.SshEndpoint)
+                ?.fallbackReason
+                ?.trim()
+                ?.takeIf { isConnected && it.isNotEmpty() }
+            if (fallbackReason != null) {
+                Text(
+                    text = fallbackReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.fgMuted,
+                    modifier = Modifier.testTag("machine-fallback-reason"),
+                )
             }
 
             if (needsSignIn && credentialState is CredentialState.KeyMissing) {

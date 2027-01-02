@@ -277,6 +277,7 @@ class KodeinConnectionFlowE2ETest {
                                 cols = request.cols,
                                 rows = request.rows,
                             )
+                        is SshRequest.RefreshPane -> Unit
                         is SshRequest.TriggerNetworkRoam ->
                             sshStateManager.setRoamingStatus(request.machineId ?: machineId, RoamingStatus.Healthy)
                         is SshRequest.PromptHardwareKeyTouch ->
