@@ -86,8 +86,8 @@ class RealSshBackend internal constructor(
     private val featureFlags: FeatureFlags = FeatureFlags(),
     private val machineStore: MachineStore? = null,
     private val timeSource: TimeSource = TimeSource.Monotonic,
-    private val networkKeyProvider: () -> String = { DEFAULT_NETWORK_KEY },
-    private val socketBinder: (DatagramSocket) -> Unit = {},
+    private val networkKeyProvider: (() -> String)? = null,
+    private val socketBinder: ((DatagramSocket) -> Unit)? = null,
     private val moshPortFactory: (host: String, port: Int, binder: (DatagramSocket) -> Unit) -> DatagramPort = {
         host,
         port,
@@ -96,6 +96,7 @@ class RealSshBackend internal constructor(
         JvmDatagramPort(host = host, port = port, socketBinder = binder)
     },
     private val moshConnectTimeout: Duration = MoshConnection.CONNECT_TIMEOUT,
+    private val moshWakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
     private val moshAttachCheckWindow: Duration = MoshBootstrap.ATTACH_CHECK_WINDOW,
     private val moshInstallIdProvider: (() -> String)? = null,
 ) : SshBackend {
@@ -117,8 +118,8 @@ class RealSshBackend internal constructor(
         moshUdpEngine: MoshUdpEngine? = null,
         featureFlags: FeatureFlags = FeatureFlags(),
         timeSource: TimeSource = TimeSource.Monotonic,
-        networkKeyProvider: () -> String = { DEFAULT_NETWORK_KEY },
-        socketBinder: (DatagramSocket) -> Unit = {},
+        networkKeyProvider: (() -> String)? = null,
+        socketBinder: ((DatagramSocket) -> Unit)? = null,
         moshPortFactory: (host: String, port: Int, binder: (DatagramSocket) -> Unit) -> DatagramPort = {
             host,
             port,
@@ -127,6 +128,7 @@ class RealSshBackend internal constructor(
             JvmDatagramPort(host = host, port = port, socketBinder = binder)
         },
         moshConnectTimeout: Duration = MoshConnection.CONNECT_TIMEOUT,
+        moshWakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
         moshAttachCheckWindow: Duration = MoshBootstrap.ATTACH_CHECK_WINDOW,
         moshInstallIdProvider: (() -> String)? = null,
     ) : this(
@@ -155,6 +157,7 @@ class RealSshBackend internal constructor(
         socketBinder = socketBinder,
         moshPortFactory = moshPortFactory,
         moshConnectTimeout = moshConnectTimeout,
+        moshWakeTimeout = moshWakeTimeout,
         moshAttachCheckWindow = moshAttachCheckWindow,
         moshInstallIdProvider = moshInstallIdProvider,
     )
@@ -173,8 +176,76 @@ class RealSshBackend internal constructor(
             client = client,
             timeSource = timeSource,
             connectTimeout = moshConnectTimeout,
+            wakeTimeout = moshWakeTimeout,
             attachCheckWindow = moshAttachCheckWindow,
         )
+    }
+
+    private val effectiveSocketBinder: (DatagramSocket) -> Unit = { socket ->
+        val explicit = socketBinder
+        if (explicit != null) {
+            explicit(socket)
+        } else {
+            moshUdpEngine?.bindUdpSocket(socket)
+        }
+    }
+
+    private fun resolveNetworkKey(): String =
+        networkKeyProvider?.invoke()
+            ?: moshUdpEngine?.currentNetworkKey()
+            ?: DEFAULT_NETWORK_KEY
+
+    private val moshHostOperations = object : MoshHostOperations {
+        override suspend fun stopServers(machineId: String, processes: List<MoshServerProcess>): Boolean =
+            stopMoshServersChecked(machineId, processes)
+
+        override suspend fun checkLiveServerPids(machineId: String, processes: List<MoshServerProcess>): Set<Long>? {
+            val (machine, route) = machineRoutes[machineId] ?: return null
+            if (!client.hasLiveSession(machineId)) return null
+            return withTimeoutOrNull(STOP_SERVERS_TIMEOUT) {
+                moshBootstrap.checkLivePids(machine, route, processes)
+            }
+        }
+
+        override suspend fun startPaneSessions(
+            machineId: String,
+            panes: List<MoshPaneTarget>,
+            stopAllExisting: Boolean,
+        ): MoshBootstrapBatchResult? {
+            val engine = moshUdpEngine ?: return null
+            val (machine, route) = machineRoutes[machineId] ?: return null
+            if (!client.hasLiveSession(machineId)) return null
+            val peerIp = client.peerIpAddress(machineId) ?: return null
+            val installId = resolveInstallId()
+            return moshBootstrap.bootstrapPanes(
+                machine = machine,
+                route = route,
+                peerIp = peerIp,
+                panes = panes,
+                installId = installId,
+                stopAllExisting = stopAllExisting,
+                scope = engine.sessionScope,
+                socketBinder = effectiveSocketBinder,
+                portFactory = moshPortFactory,
+            )
+        }
+
+        override fun recordUdpFailure(machineId: String, reason: String) {
+            val peerIp = client.peerIpAddress(machineId) ?: return
+            recordUdpFailure(resolveNetworkKey(), peerIp, reason)
+        }
+
+        override fun resetRoundTrip(machineId: String) {
+            client.resetRoundTrip(machineId)
+        }
+
+        override suspend fun refreshFallbackSurface(machineId: String) {
+            val (machine, route) = machineRoutes[machineId] ?: return
+            if (!client.hasLiveSession(machineId)) return
+            client.refreshSnapshotAndSurface(machine, route)
+        }
+
+        override fun isControlLaneLive(machineId: String): Boolean = client.hasLiveSession(machineId)
     }
 
     init {
@@ -182,7 +253,8 @@ class RealSshBackend internal constructor(
         if (moshUdpEngine != null) {
             moshUdpEngine.setFrameLock(client::withFrameLock)
             moshUdpEngine.setRttListener(client::recordMoshRoundTrip)
-            moshUdpEngine.setServerStopper(::stopMoshServers)
+            moshUdpEngine.setServerStopper { id, processes -> stopMoshServersChecked(id, processes) }
+            moshUdpEngine.setHostOperations(moshHostOperations)
             client.moshControlSink = moshUdpEngine
         }
     }
@@ -346,7 +418,7 @@ class RealSshBackend internal constructor(
             return moshFallback(machine, LOCAL_NETWORK_OFF_REASON)
         }
 
-        val networkKey = networkKeyProvider()
+        val networkKey = resolveNetworkKey()
         lookupUdpFailure(networkKey, peerIp)?.let { storedReason ->
             return moshFallback(machine, storedReason)
         }
@@ -392,7 +464,7 @@ class RealSshBackend internal constructor(
             installId = installId,
             stopAllExisting = true,
             scope = engine.sessionScope,
-            socketBinder = socketBinder,
+            socketBinder = effectiveSocketBinder,
             portFactory = moshPortFactory,
         )
 
@@ -436,6 +508,7 @@ class RealSshBackend internal constructor(
             viewportSize = snapshotInfo.viewportSize,
             attachedSessions = attached,
             paneMarks = paneMarks,
+            transportMode = machine.transportMode,
         )
 
         return ActiveBackbone.MoshUdp(
@@ -484,19 +557,20 @@ class RealSshBackend internal constructor(
             ?: machineStore?.awaitInstallId()
             ?: fallbackInstallId
 
-    private suspend fun stopMoshServers(machineId: String, processes: List<MoshServerProcess>) {
-        if (processes.isEmpty()) return
-        val (machine, route) = machineRoutes[machineId] ?: return
-        if (!client.hasLiveSession(machineId)) return
+    private suspend fun stopMoshServersChecked(machineId: String, processes: List<MoshServerProcess>): Boolean {
+        if (processes.isEmpty()) return true
+        val (machine, route) = machineRoutes[machineId] ?: return false
+        if (!client.hasLiveSession(machineId)) return false
         val installId = resolveInstallId()
-        withTimeoutOrNull(STOP_SERVERS_TIMEOUT) {
-            moshBootstrap.stopServers(
+        val result = withTimeoutOrNull(STOP_SERVERS_TIMEOUT) {
+            moshBootstrap.stopServersChecked(
                 machine = machine,
                 route = route,
                 processes = processes,
                 installId = installId,
             )
         }
+        return result?.succeeded == true
     }
 
     override suspend fun openSurface(

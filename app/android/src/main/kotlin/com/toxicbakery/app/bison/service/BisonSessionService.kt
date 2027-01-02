@@ -140,17 +140,17 @@ class BisonSessionService : Service(), DIAware {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             log.d { "Default network available ($network); check the sessions" }
-            networkEvents.send(NetworkEventQueue.Event.Available)
+            networkEvents.send(NetworkEventQueue.Event.Available(network))
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             log.d { "Network link properties changed (${linkProperties.interfaceName}); check the sessions" }
-            networkEvents.send(NetworkEventQueue.Event.LinkPropertiesChanged)
+            networkEvents.send(NetworkEventQueue.Event.LinkPropertiesChanged(network))
         }
 
         override fun onLost(network: Network) {
             log.d { "Default network lost ($network); close the SSH sockets" }
-            networkEvents.send(NetworkEventQueue.Event.Lost)
+            networkEvents.send(NetworkEventQueue.Event.Lost(network))
         }
     }
 
@@ -204,6 +204,7 @@ class BisonSessionService : Service(), DIAware {
                 connectedMachines = sshStateManager.connectedMachines,
                 connectionProgress = sshStateManager.connectionProgress,
                 anyActivityStarted = startedActivityCounter.anyStarted,
+                moshMachineStates = sshStateManager.moshMachineStates,
             )
             stopIdleService()
         }
@@ -226,11 +227,25 @@ class BisonSessionService : Service(), DIAware {
                 handle = { event ->
                     networkEventGate.ifTransportActive {
                         when (event) {
-                            NetworkEventQueue.Event.Available,
-                            NetworkEventQueue.Event.LinkPropertiesChanged,
-                            -> sshTransportManager.onNetworkAvailable()
+                            is NetworkEventQueue.Event.Available,
+                            is NetworkEventQueue.Event.LinkPropertiesChanged,
+                            -> {
+                                val network = event.network
+                                if (network != null) {
+                                    sshTransportManager.onNetworkAvailable(network)
+                                } else {
+                                    sshTransportManager.onNetworkAvailable()
+                                }
+                            }
 
-                            NetworkEventQueue.Event.Lost -> sshTransportManager.onNetworkLost()
+                            is NetworkEventQueue.Event.Lost -> {
+                                val network = event.network
+                                if (network != null) {
+                                    sshTransportManager.onNetworkLost(network)
+                                } else {
+                                    sshTransportManager.onNetworkLost()
+                                }
+                            }
                         }
                     }
                 },

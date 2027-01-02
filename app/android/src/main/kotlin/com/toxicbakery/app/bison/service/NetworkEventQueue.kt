@@ -1,21 +1,24 @@
 package com.toxicbakery.app.bison.service
 
+import android.net.Network
 import kotlinx.coroutines.channels.Channel
 
 /**
  * Keeps the network events of `ConnectivityManager.NetworkCallback` in order, so that [run] handles them one at a
  * time.
  *
- * The callback runs on a thread of the system. If each event starts its own coroutine, a check after `onAvailable`
- * and a socket close after `onLost` can run at the same time, in the wrong order.
+ * Each event carries the [Network] handle from Android so that the transport can key UDP failure memory by network
+ * and bind Mosh UDP sockets with `Network.bindSocket` (decision 6).
  */
 internal class NetworkEventQueue {
 
-    /** A change of the default network. */
-    enum class Event {
-        Available,
-        LinkPropertiesChanged,
-        Lost,
+    /** A change of the default network, with the optional Android [Network] handle. */
+    sealed interface Event {
+        val network: Network?
+
+        data class Available(override val network: Network? = null) : Event
+        data class LinkPropertiesChanged(override val network: Network? = null) : Event
+        data class Lost(override val network: Network? = null) : Event
     }
 
     private val events = Channel<Event>(Channel.UNLIMITED)

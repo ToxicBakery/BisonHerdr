@@ -191,6 +191,16 @@ class MoshConnection<S>(
     /** The [TimeMark] of the newest authentic datagram, or null before the first authentic datagram. */
     val lastContactMark: StateFlow<TimeMark?> = _lastContactMark.asStateFlow()
 
+    private val _authenticDatagramCount = MutableStateFlow(0L)
+
+    /** The count of authentic datagrams that this connection received from the server. */
+    val authenticDatagramCount: StateFlow<Long> = _authenticDatagramCount.asStateFlow()
+
+    private val _lastRoamSendMark = MutableStateFlow<TimeMark?>(null)
+
+    /** The [TimeMark] of the first datagram that went out on the newest socket after a roam or unpark, or null. */
+    val lastRoamSendMark: StateFlow<TimeMark?> = _lastRoamSendMark.asStateFlow()
+
     private val _isEnded = MutableStateFlow(false)
 
     /** True after the server sends the end state (`2^64 - 1`). */
@@ -200,6 +210,11 @@ class MoshConnection<S>(
 
     /** True while the session is parked, also during a wake for a single user state. */
     val isParked: StateFlow<Boolean> = _isParked.asStateFlow()
+
+    private val _isWaking = MutableStateFlow(false)
+
+    /** True while a parked session sends a single user state and waits for confirmation. */
+    val isWaking: StateFlow<Boolean> = _isWaking.asStateFlow()
 
     private val _wakeTimedOut = MutableStateFlow(false)
 
@@ -405,6 +420,7 @@ class MoshConnection<S>(
         maybeCompleteRefresh()
         maybeFinishWake()
         // Publish contact last so awaitConnected sees the updated RTT and host state.
+        _authenticDatagramCount.value += 1L
         if (transport.lastContactAtMs != previousContact) {
             _lastContactMark.value = timeSource.markNow()
             _lastContactAtMs.value = transport.lastContactAtMs
@@ -466,11 +482,13 @@ class MoshConnection<S>(
         if (parked) {
             parkState = ParkState.Parked
             _isParked.value = true
+            _isWaking.value = false
             return
         }
         if (parkState == ParkState.Active) return
         parkState = ParkState.Active
         _isParked.value = false
+        _isWaking.value = false
         roamNow()
     }
 
@@ -505,6 +523,7 @@ class MoshConnection<S>(
                     waitForEchoAck = waitForEchoAck,
                     deadlineMs = deadlineMs,
                 )
+                _isWaking.value = true
                 roamNow()
             }
             is ParkState.Waking -> {
@@ -513,6 +532,7 @@ class MoshConnection<S>(
                     waitForEchoAck = current.waitForEchoAck || waitForEchoAck,
                     deadlineMs = maxOf(current.deadlineMs, deadlineMs),
                 )
+                _isWaking.value = true
             }
         }
     }
@@ -546,6 +566,7 @@ class MoshConnection<S>(
         }
         if (reached) {
             parkState = ParkState.Parked
+            _isWaking.value = false
         }
     }
 
@@ -558,6 +579,7 @@ class MoshConnection<S>(
                 if (parkState is ParkState.Parked) return
                 if (now >= current.deadlineMs) {
                     parkState = ParkState.Parked
+                    _isWaking.value = false
                     _wakeTimedOut.value = true
                     return
                 }
@@ -578,7 +600,11 @@ class MoshConnection<S>(
         val now = nowMs()
         transport.onRoamed(now)
         val packets = transport.poll(now)
-        sendAll(packets)
+        if (packets.isNotEmpty()) {
+            val sendMark = timeSource.markNow()
+            sendAll(packets)
+            _lastRoamSendMark.value = sendMark
+        }
     }
 
     private suspend fun sendAll(packets: List<ByteArray>) {

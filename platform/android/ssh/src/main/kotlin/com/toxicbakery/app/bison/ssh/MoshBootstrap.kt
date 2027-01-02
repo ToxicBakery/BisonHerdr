@@ -187,6 +187,12 @@ internal enum class MoshPidLockStrategy {
     LockDir,
 }
 
+/** The result of a host stop-by-PID script, including whether the script ran cleanly. */
+internal data class MoshStopServersResult(
+    val succeeded: Boolean,
+    val stoppedTerminalIds: Set<String>,
+)
+
 /**
  * Starts, verifies, and stops per-pane `mosh-server` processes over one-shot SSH `exec` channels (decision 1).
  *
@@ -201,6 +207,7 @@ internal class MoshBootstrap(
     private val executeScript: suspend (HostMachine, ResolvedSshRoute, String) -> RealHerdrSshClient.OneShotExecResult,
     private val timeSource: TimeSource = TimeSource.Monotonic,
     private val connectTimeout: Duration = MoshConnection.CONNECT_TIMEOUT,
+    private val wakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
     private val gateAckTimeout: Duration = GATE_ACK_TIMEOUT,
     private val gateFrameWaitTimeout: Duration = GATE_FRAME_WAIT_TIMEOUT,
     private val attachCheckWindow: Duration = ATTACH_CHECK_WINDOW,
@@ -214,12 +221,14 @@ internal class MoshBootstrap(
         client: RealHerdrSshClient,
         timeSource: TimeSource = TimeSource.Monotonic,
         connectTimeout: Duration = MoshConnection.CONNECT_TIMEOUT,
+        wakeTimeout: Duration = MoshConnection.DEFAULT_WAKE_TIMEOUT,
         attachCheckWindow: Duration = ATTACH_CHECK_WINDOW,
         lockStrategy: MoshPidLockStrategy = MoshPidLockStrategy.Auto,
     ) : this(
         executeScript = { machine, route, script -> client.execOneShot(machine, route, script) },
         timeSource = timeSource,
         connectTimeout = connectTimeout,
+        wakeTimeout = wakeTimeout,
         attachCheckWindow = attachCheckWindow,
         lockStrategy = lockStrategy,
     )
@@ -304,8 +313,24 @@ internal class MoshBootstrap(
         processes: List<MoshServerProcess>,
         installId: String,
         stopAll: Boolean = false,
-    ): Set<String> {
-        if (!stopAll && processes.isEmpty()) return emptySet()
+    ): Set<String> = stopServersChecked(machine, route, processes, installId, stopAll).stoppedTerminalIds
+
+    /**
+     * Stops the specified [processes] and returns both the stopped terminal IDs and whether the SSH script succeeded.
+     *
+     * When the stop fails (non-zero exit status or lock error), [MoshStopServersResult.succeeded] is false so the
+     * caller can repeat the stop at the next `Live` control lane state (decision 6, D4).
+     */
+    suspend fun stopServersChecked(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        processes: List<MoshServerProcess>,
+        installId: String,
+        stopAll: Boolean = false,
+    ): MoshStopServersResult {
+        if (!stopAll && processes.isEmpty()) {
+            return MoshStopServersResult(succeeded = true, stoppedTerminalIds = emptySet())
+        }
         val script = buildStopScript(
             machine = machine,
             processes = processes,
@@ -314,7 +339,29 @@ internal class MoshBootstrap(
             lockStrategy = lockStrategy,
         )
         val exec = executeScript(machine, route, script)
-        return parseStoppedTerminalIds(exec.stdout)
+        val hasLockError = exec.stdout.lineSequence().any { line -> line.trimEnd('\r').startsWith("$LOCK_ERROR_TAG\t") }
+        return MoshStopServersResult(
+            succeeded = exec.exitStatus == 0 && !hasLockError,
+            stoppedTerminalIds = parseStoppedTerminalIds(exec.stdout),
+        )
+    }
+
+    /**
+     * Checks with `ps -ww -p <pid> -o args=` which [processes] still run `mosh-server` for their terminal ID
+     * (decision 6, D4).
+     *
+     * Returns the set of alive PIDs, or null when the SSH check did not complete cleanly.
+     */
+    suspend fun checkLivePids(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        processes: List<MoshServerProcess>,
+    ): Set<Long>? {
+        if (processes.isEmpty()) return emptySet()
+        val script = buildCheckLivePidsScript(processes)
+        val exec = executeScript(machine, route, script)
+        if (exec.exitStatus != 0) return null
+        return parseLivePidsOutput(exec.stdout)
     }
 
     /**
@@ -495,6 +542,7 @@ internal class MoshBootstrap(
                     scope = scope,
                     terminal = MoshTerminal(),
                     timeSource = timeSource,
+                    wakeTimeout = wakeTimeout,
                 )
                 opened += item to connection
             }
@@ -694,6 +742,7 @@ internal class MoshBootstrap(
             scope = scope,
             terminal = MoshTerminal(),
             timeSource = timeSource,
+            wakeTimeout = wakeTimeout,
         )
         return when (val result = connection.awaitConnected(connectTimeout)) {
             is MoshConnectResult.Connected -> RestartedPane(launched, connection, result.firstRttMs)
@@ -837,6 +886,8 @@ internal class MoshBootstrap(
         private const val PREFLIGHT_MOSH_TAG = "BISON_MOSH"
         private const val PREFLIGHT_HERDR_TAG = "BISON_HERDR"
         private const val STOPPED_TAG = "BISON_STOPPED"
+        private const val ALIVE_TAG = "BISON_ALIVE"
+        private const val CHECK_DONE_TAG = "BISON_CHECK_DONE"
         private const val LOCK_ERROR_TAG = "BISON_LOCK_ERROR"
         private const val CACHE_DIR_RELATIVE = ".cache/bison-herdr"
         private const val LOCK_STALE_AGE_SECONDS = 60
@@ -1147,6 +1198,80 @@ internal class MoshBootstrap(
                 if (tab > 0) stopped += rest.substring(0, tab)
             }
             return stopped
+        }
+
+        /**
+         * Builds the POSIX `sh` script that checks each process in [processes] with `ps -ww -p <pid> -o args=` and
+         * prints `BISON_ALIVE\t<pid>` for each verified live `mosh-server` attached to its terminal ID.
+         */
+        fun buildCheckLivePidsScript(processes: List<MoshServerProcess>): String = buildString {
+            append(
+                """
+                check_verified_pid() {
+                  cp_pid="${'$'}1"
+                  cp_tid="${'$'}2"
+                  cp_tid_arg="${'$'}3"
+                  case "${'$'}cp_pid" in
+                    ''|*[!0-9]*) return 1 ;;
+                  esac
+                  cp_args=$(ps -ww -p "${'$'}cp_pid" -o args= 2>/dev/null | sed 's/[[:space:]]*${'$'}//' || true)
+                  if [ -z "${'$'}cp_args" ]; then
+                    return 1
+                  fi
+                  case "${'$'}cp_args" in
+                    *mosh-server*) ;;
+                    *) return 1 ;;
+                  esac
+                  cp_tail="${'$'}{cp_args##*terminal attach }"
+                  if [ "${'$'}cp_tail" = "${'$'}cp_args" ]; then
+                    return 1
+                  fi
+                  cp_quoted="'${'$'}cp_tid'"
+                  cp_match=0
+                  if [ "${'$'}cp_tail" = "${'$'}cp_tid" ] || [ "${'$'}cp_tail" = "${'$'}cp_tid_arg" ] || [ "${'$'}cp_tail" = "${'$'}cp_quoted" ]; then
+                    cp_match=1
+                  else
+                    case "${'$'}cp_tail" in
+                      "${'$'}cp_tid "*|"${'$'}cp_tid_arg "*|"${'$'}cp_quoted "*) cp_match=1 ;;
+                    esac
+                  fi
+                  if [ "${'$'}cp_match" -eq 1 ]; then
+                    printf '$ALIVE_TAG\t%s\n' "${'$'}cp_pid"
+                    return 0
+                  fi
+                  return 1
+                }
+                """.trimIndent(),
+            )
+            append('\n')
+            for (process in processes) {
+                val tidArg = formatTerminalIdArg(process.terminalId)
+                append("check_verified_pid ").append(process.pid).append(' ')
+                    .append(HerdrCommand.shellQuote(process.terminalId)).append(' ')
+                    .append(HerdrCommand.shellQuote(tidArg)).append(" || true\n")
+            }
+            append("printf '").append(CHECK_DONE_TAG).append("\\n'\n")
+        }
+
+        /**
+         * Parses [buildCheckLivePidsScript] output. Returns the set of alive PIDs, or null when the output lacks
+         * [CHECK_DONE_TAG].
+         */
+        fun parseLivePidsOutput(output: String): Set<Long>? {
+            var completed = false
+            val alive = LinkedHashSet<Long>()
+            for (rawLine in output.lineSequence()) {
+                val line = rawLine.trimEnd('\r')
+                if (line == CHECK_DONE_TAG) {
+                    completed = true
+                    continue
+                }
+                if (line.startsWith("$ALIVE_TAG\t")) {
+                    val pid = line.substring(ALIVE_TAG.length + 1).trim().toLongOrNull()
+                    if (pid != null) alive += pid
+                }
+            }
+            return if (completed) alive else null
         }
 
         /** Returns true when [output] contains the UTF-8 locale error of `mosh-server`. */
