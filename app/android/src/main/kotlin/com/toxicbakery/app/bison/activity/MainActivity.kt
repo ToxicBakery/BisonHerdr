@@ -27,11 +27,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.toxicbakery.app.bison.AppTheme
 import com.toxicbakery.app.bison.common.App
+import com.toxicbakery.app.bison.common.navigation.NotificationNavigationState
 import com.toxicbakery.app.bison.common.theme.LocalSystemBarThemeStack
 import com.toxicbakery.app.bison.common.theme.SystemBarThemeStack
 import com.toxicbakery.app.bison.debug.DebugServer
 import com.toxicbakery.app.bison.model.FeatureFlags
 import com.toxicbakery.app.bison.service.BisonSessionService
+import com.toxicbakery.app.bison.service.NotificationLaunchIntent
 import com.toxicbakery.app.bison.ssh.LocalNetworkAccess
 import com.toxicbakery.app.bison.ssh.LocalNetworkOutcome
 import com.toxicbakery.app.bison.ssh.SecurityKeyHub
@@ -60,6 +62,7 @@ class MainActivity : FragmentActivity(), DIAware {
     private val sshRequestManager: SshRequestManager by instance()
     private val sshStateManager: SshStateManager by instance()
     private val startedActivityCounter: StartedActivityCounter by instance()
+    private val notificationNavigationState = NotificationNavigationState()
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -95,6 +98,10 @@ class MainActivity : FragmentActivity(), DIAware {
         setTurnScreenOn(true)
 
         applyFakeServerIntent(intent)
+        // Consume a notification launch target only on a fresh create so recreation keeps the active screen.
+        if (savedInstanceState == null) {
+            dispatchNotificationIntent(intent)
+        }
         // A uiMode or locale change makes a new activity. Keep the rationale dialog open.
         showNotificationRationale = savedInstanceState?.getBoolean(STATE_SHOW_NOTIFICATION_RATIONALE) ?: false
 
@@ -109,6 +116,7 @@ class MainActivity : FragmentActivity(), DIAware {
                         App(
                             onExitRequested = { finish() },
                             onShownMachineChanged = ::onShownMachineChanged,
+                            notificationNavigationState = notificationNavigationState,
                         )
                         ReportDrawn()
                         ActivityPermissionDialogs()
@@ -171,6 +179,7 @@ class MainActivity : FragmentActivity(), DIAware {
         super.onNewIntent(intent)
         setIntent(intent)
         applyFakeServerIntent(intent)
+        dispatchNotificationIntent(intent)
         startSessionService()
     }
 
@@ -256,6 +265,16 @@ class MainActivity : FragmentActivity(), DIAware {
             log.d { "Enabling FakeHerdrServer via EXTRA_FAKE_SERVER" }
             debugServer.enable()
         }
+    }
+
+    /** Extracts a notification target from [intent] and posts it to [notificationNavigationState]. */
+    private fun dispatchNotificationIntent(intent: Intent?) {
+        val target = NotificationLaunchIntent.consumeFromIntent(intent) ?: return
+        log.d {
+            "Open notification source machine=${target.machineId} " +
+                "workspace=${target.workspaceId} pane=${target.paneId}"
+        }
+        notificationNavigationState.post(target)
     }
 
     /**

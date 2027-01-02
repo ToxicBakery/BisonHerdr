@@ -103,6 +103,7 @@ fun WorkspaceTerminalScreen(
     onShownMachineChanged: (String?) -> Unit = {},
 ) {
     val viewModel: WorkspaceTerminalViewModel by rememberViewModel(arg = machineId)
+    val pendingTerminalFocus by navigationController.pendingTerminalFocus.collectAsState()
 
     LaunchedEffect(viewModel, onShownMachineChanged) {
         viewModel.state
@@ -113,7 +114,27 @@ fun WorkspaceTerminalScreen(
 
     LaunchedEffect(machineId, workspaceId) {
         if (workspaceId != null) {
-            viewModel.onEvent(WorkspaceTerminalViewModel.Event.FocusWorkspace(workspaceId))
+            viewModel.onEvent(
+                WorkspaceTerminalViewModel.Event.NavigateToTarget(
+                    machineId = machineId,
+                    workspaceId = workspaceId,
+                    paneId = null,
+                )
+            )
+        }
+    }
+
+    LaunchedEffect(viewModel, machineId, pendingTerminalFocus) {
+        val target = pendingTerminalFocus ?: return@LaunchedEffect
+        if (target.machineId != machineId) return@LaunchedEffect
+        if (navigationController.consumeTerminalFocus(target)) {
+            viewModel.onEvent(
+                WorkspaceTerminalViewModel.Event.NavigateToTarget(
+                    machineId = target.machineId,
+                    workspaceId = target.workspaceId,
+                    paneId = target.paneId,
+                )
+            )
         }
     }
 

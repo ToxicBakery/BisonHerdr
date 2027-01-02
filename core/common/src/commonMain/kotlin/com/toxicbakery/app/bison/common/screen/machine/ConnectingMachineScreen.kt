@@ -79,11 +79,17 @@ const val NEEDS_USER_TEXT_TAG: String = "needs-user-text"
 fun ConnectingMachineScreen(
     navigationController: NavigationController,
     machineId: String,
+    workspaceId: String? = null,
+    paneId: String? = null,
 ) {
     ConnectingMachineScreen(
         machineId = machineId,
         onConnected = { connectedId ->
-            navigationController.navigateToWorkspaceTerminal(connectedId)
+            navigationController.navigateToWorkspaceTerminal(
+                machineId = connectedId,
+                workspaceId = workspaceId,
+                paneId = paneId,
+            )
         },
         onCancel = {
             navigationController.goBack()

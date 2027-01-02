@@ -17,6 +17,9 @@ import com.toxicbakery.app.bison.protocol.ClientKeyEvent
 import com.toxicbakery.app.bison.protocol.ClientPaneInputEvent
 import com.toxicbakery.app.bison.protocol.ClientShellAgent
 import com.toxicbakery.app.bison.protocol.ClientShellEndpointRequest
+import com.toxicbakery.app.bison.protocol.ClientShellPane
+import com.toxicbakery.app.bison.protocol.ClientShellSnapshot
+import com.toxicbakery.app.bison.protocol.ClientShellWorkspace
 import com.toxicbakery.app.bison.protocol.HerdrRpcBuilder
 import com.toxicbakery.app.bison.ssh.EndpointSnapshotBus
 import com.toxicbakery.app.bison.ssh.MoshControlLaneState
@@ -854,6 +857,119 @@ class WorkspaceTerminalViewModelTest {
         assertEquals(gpuMosh, viewModel.activeMoshState.value)
     }
 
+    @Test
+    fun navigateToTargetFocusesPaneImmediatelyWhenSnapshotIsLoaded() = testScope.runTest {
+        snapshotBus.publish(WORKBOX, sampleMultiWorkspaceSnapshot())
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.NavigateToTarget(machineId = WORKBOX, workspaceId = "w2", paneId = "w2:p1"))
+
+        assertEquals(
+            SshRequest.SendEndpointCommand(WORKBOX, HerdrRpcBuilder.paneFocus("w2:p1")),
+            nextRequest(),
+        )
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun navigateToTargetWaitsForSnapshotAndAppliesOnceWhenSnapshotArrivesAsynchronously() = testScope.runTest {
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.NavigateToTarget(machineId = WORKBOX, workspaceId = "w2", paneId = "w2:p1"))
+        assertNull(nextRequest())
+
+        val firstSnapshot = sampleMultiWorkspaceSnapshot()
+        snapshotBus.publish(WORKBOX, firstSnapshot)
+
+        assertEquals(
+            SshRequest.SendEndpointCommand(WORKBOX, HerdrRpcBuilder.paneFocus("w2:p1")),
+            nextRequest(),
+        )
+
+        // A later snapshot update must not re-send the consumed notification target.
+        snapshotBus.publish(WORKBOX, firstSnapshot.copy(revision = 2u))
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun navigateToTargetFallsBackToWorkspaceWhenPaneIsMissingFromSnapshot() = testScope.runTest {
+        snapshotBus.publish(WORKBOX, sampleMultiWorkspaceSnapshot())
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.NavigateToTarget(machineId = WORKBOX, workspaceId = "w2", paneId = "w2:p99"))
+
+        assertEquals(
+            SshRequest.SendEndpointCommand(WORKBOX, HerdrRpcBuilder.workspaceFocus("w2")),
+            nextRequest(),
+        )
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun navigateToTargetSwitchesMachineClosesDrawerAndFocusesTargetPane() = testScope.runTest {
+        stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
+        stateManager.markMachineConnected(GPU_RIG, ActiveBackbone.SshEndpoint(rttMs = 10))
+        snapshotBus.publish(GPU_RIG, sampleMultiWorkspaceSnapshot())
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.SetAgentDrawerOpen(true))
+
+        viewModel.onEvent(Event.NavigateToTarget(machineId = GPU_RIG, workspaceId = "w2", paneId = "w2:p1"))
+
+        assertEquals(GPU_RIG, viewModel.state.value.activeMachineId)
+        assertFalse(viewModel.state.value.isAgentDrawerOpen)
+        val requests = buildList {
+            while (true) {
+                add(nextRequest() ?: break)
+            }
+        }
+        assertTrue(SshRequest.SendEndpointCommand(GPU_RIG, HerdrRpcBuilder.paneFocus("w2:p1")) in requests)
+        assertTrue(SshRequest.SetSurfaceLease(GPU_RIG, active = true) in requests)
+    }
+
+    @Test
+    fun navigateToTargetWithoutWorkspaceOrPaneSwitchesMachineWithoutFocusRpc() = testScope.runTest {
+        stateManager.markMachineConnected(WORKBOX, ActiveBackbone.SshEndpoint(rttMs = 10))
+        stateManager.markMachineConnected(GPU_RIG, ActiveBackbone.SshEndpoint(rttMs = 10))
+        snapshotBus.publish(GPU_RIG, sampleMultiWorkspaceSnapshot())
+        val viewModel = viewModel()
+
+        viewModel.onEvent(Event.NavigateToTarget(machineId = GPU_RIG))
+
+        assertEquals(GPU_RIG, viewModel.state.value.activeMachineId)
+        assertEquals(SshRequest.SetSurfaceLease(GPU_RIG, active = true), nextRequest())
+        assertNull(nextRequest())
+    }
+
+    @Test
+    fun manualFocusClearsPendingNotificationTargetBeforeSnapshotArrives() = testScope.runTest {
+        val viewModel = viewModel()
+        viewModel.onEvent(Event.NavigateToTarget(machineId = WORKBOX, workspaceId = "w2", paneId = "w2:p1"))
+
+        viewModel.onEvent(Event.FocusPane("w1:p2"))
+        assertEquals(
+            SshRequest.SendEndpointCommand(WORKBOX, HerdrRpcBuilder.paneFocus("w1:p2")),
+            nextRequest(),
+        )
+
+        snapshotBus.publish(WORKBOX, sampleMultiWorkspaceSnapshot())
+        assertNull(nextRequest())
+    }
+
+    private fun sampleMultiWorkspaceSnapshot() = ClientShellSnapshot(
+        revision = 1u,
+        focusedWorkspaceId = "w1",
+        focusedTabId = "w1:t1",
+        focusedPaneId = "w1:p1",
+        workspaces = listOf(
+            ClientShellWorkspace(workspaceId = "w1", label = "main", focused = true),
+            ClientShellWorkspace(workspaceId = "w2", label = "mosh", focused = false),
+        ),
+        panes = listOf(
+            ClientShellPane(paneId = "w1:p1", workspaceId = "w1", tabId = "w1:t1", focused = true),
+            ClientShellPane(paneId = "w1:p2", workspaceId = "w1", tabId = "w1:t1", focused = false),
+            ClientShellPane(paneId = "w2:p1", workspaceId = "w2", tabId = "w2:t1", focused = false),
+        ),
+    )
     private fun agentItem(machineId: String) = FederatedAgentItem(
         machineId = machineId,
         machineName = machineId,

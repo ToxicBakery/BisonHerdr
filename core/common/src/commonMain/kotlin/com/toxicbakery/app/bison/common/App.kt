@@ -19,6 +19,7 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
 import com.toxicbakery.app.bison.common.navigation.NavigationController
+import com.toxicbakery.app.bison.common.navigation.NotificationNavigationState
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyConnectingMachine
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineConfigure
 import com.toxicbakery.app.bison.common.navigation.ScreenKeyMachineFederation
@@ -36,9 +37,11 @@ import com.toxicbakery.app.bison.common.theme.BisonTheme
 import com.toxicbakery.app.bison.common.theme.LocalSystemBarThemeEnabled
 import com.toxicbakery.app.bison.common.theme.resolveTheme
 import com.toxicbakery.app.bison.common.version.VersionWatcher
+import com.toxicbakery.app.bison.ssh.SshStateManager
 import com.toxicbakery.app.bison.store.AppSettingsStore
 import com.toxicbakery.app.bison.store.MachineStore
 import com.toxicbakery.logging.Arbor
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.kodein.di.compose.rememberInstance
@@ -49,6 +52,7 @@ private val log = Arbor.tag("App")
 fun App(
     onExitRequested: () -> Unit = {},
     onShownMachineChanged: (String?) -> Unit = {},
+    notificationNavigationState: NotificationNavigationState? = null,
 ) {
     val backStack = rememberNavBackStack(
         configuration = navConfig,
@@ -56,8 +60,12 @@ fun App(
     )
     val navigationController = remember(backStack) { NavigationController(backStack) }
     val machineStore: MachineStore by rememberInstance()
+    val sshStateManager: SshStateManager by rememberInstance()
     val appSettingsStore: AppSettingsStore by rememberInstance()
     val versionWatcher: VersionWatcher by rememberInstance()
+    val pendingNotificationTarget by remember(notificationNavigationState) {
+        notificationNavigationState?.pendingTarget ?: MutableStateFlow(null)
+    }.collectAsState()
     val themeId by remember(appSettingsStore) {
         appSettingsStore.settings.map { it.themeId }.distinctUntilChanged()
     }.collectAsState(initial = remember(appSettingsStore) { currentThemeId(appSettingsStore) })
@@ -68,6 +76,22 @@ fun App(
 
     LaunchedEffect(versionWatcher) {
         versionWatcher.start(this)
+    }
+
+    LaunchedEffect(pendingNotificationTarget, navigationController, machineStore, sshStateManager) {
+        val target = pendingNotificationTarget ?: return@LaunchedEffect
+        machineStore.awaitLoaded()
+        val isConnected = sshStateManager.isMachineConnected(target.machineId)
+        val machineExists = isConnected || machineStore.getMachine(target.machineId) != null
+        if (machineExists) {
+            navigationController.navigateToNotificationTarget(
+                target = target,
+                isConnected = isConnected,
+            )
+        } else {
+            log.w { "Ignore notification target for unknown machine ${target.machineId}" }
+        }
+        notificationNavigationState?.consume(target)
     }
 
     LaunchedEffect(machineStore) {
@@ -106,6 +130,7 @@ fun App(
                     WorkspaceTerminalScreen(
                         navigationController = navigationController,
                         machineId = screenKey.machineId,
+                        workspaceId = screenKey.workspaceId,
                         onShownMachineChanged = onShownMachineChanged,
                     )
                 }
@@ -114,6 +139,8 @@ fun App(
                 ConnectingMachineScreen(
                     navigationController = navigationController,
                     machineId = screenKey.machineId,
+                    workspaceId = screenKey.workspaceId,
+                    paneId = screenKey.paneId,
                 )
             }
             entry<ScreenKeyMachineConfigure> { screenKey ->

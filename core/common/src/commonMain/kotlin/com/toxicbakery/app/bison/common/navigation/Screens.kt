@@ -17,6 +17,8 @@ data class ScreenKeyWorkspaceTerminal(
 @Serializable
 data class ScreenKeyConnectingMachine(
     val machineId: String,
+    val workspaceId: String? = null,
+    val paneId: String? = null,
 ) : ScreenKey()
 
 @Serializable
