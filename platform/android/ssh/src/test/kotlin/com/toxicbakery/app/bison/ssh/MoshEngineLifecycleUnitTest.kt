@@ -42,12 +42,14 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -545,6 +547,66 @@ class MoshEngineLifecycleUnitTest {
     }
 
     @Test
+    fun silenceWatchdogStaysActiveWhenEngineScopeRunsEagerlyDuringAttach() = runTest {
+        val eagerScope = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        val h = createVirtualHarness(engineScope = eagerScope)
+        val peer1 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 901L)
+        val peer2 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 902L)
+        h.hostOps.onStartPanes = { _, _ ->
+            MoshBootstrapBatchResult(mapOf("w1:p1" to peer2.toAttachedResult()), null)
+        }
+        h.attach(listOf(peer1), onePaneSnapshot("w1:p1", "term-1"), onePaneLayout("w1:p1"))
+
+        peer1.dropAll = true
+        advanceTimeBy(10.seconds + 3.seconds + 5.seconds + 200.milliseconds)
+        runCurrent()
+
+        assertTrue(
+            h.hostOps.stoppedProcesses.any { it.pid == 901L },
+            "Eagerly scheduled silence watchdog must stop silent PID 901",
+        )
+        assertEquals(listOf(902L), h.engine.activeServerProcesses(MACHINE_ID).map { it.pid })
+        h.closeAll()
+    }
+
+    @Test
+    fun controlSnapshotDuringSilentRestartStopDoesNotStartDuplicatePane() = runTest {
+        val h = createVirtualHarness()
+        val peer1 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 911L)
+        val peer2 = h.openPeer(paneId = "w1:p1", terminalId = "term-1", pid = 912L)
+        val stopGate = CompletableDeferred<Unit>()
+        val stopEntered = CompletableDeferred<Unit>()
+        var startCount = 0
+        h.hostOps.onStopServers = {
+            stopEntered.complete(Unit)
+            stopGate.await()
+        }
+        h.hostOps.onStartPanes = { _, _ ->
+            startCount++
+            MoshBootstrapBatchResult(mapOf("w1:p1" to peer2.toAttachedResult()), null)
+        }
+        h.attach(listOf(peer1), onePaneSnapshot("w1:p1", "term-1"), onePaneLayout("w1:p1"))
+
+        peer1.dropAll = true
+        advanceTimeBy(10.seconds + 3.seconds + 100.milliseconds)
+        runCurrent()
+        assertTrue(stopEntered.isCompleted, "Silent restart must enter stopServers")
+        assertTrue(h.engine.isMoshActive(MACHINE_ID), "Engine must stay active while silent restart stops old server")
+
+        // A control snapshot poll arrives while stopServers is in flight.
+        h.engine.onControlSnapshot(MACHINE_ID, onePaneSnapshot("w1:p1", "term-1"), onePaneLayout("w1:p1"), emptyMap(), emptyMap())
+        runCurrent()
+        assertEquals(0, startCount, "Control snapshot must not start a duplicate pane while restart stops old server")
+
+        stopGate.complete(Unit)
+        advanceTimeBy(5.seconds + 100.milliseconds)
+        runCurrent()
+        assertEquals(1, startCount)
+        assertEquals(listOf(912L), h.engine.activeServerProcesses(MACHINE_ID).map { it.pid })
+        h.closeAll()
+    }
+
+    @Test
     fun checkLivePidsScriptAndParserHandleAliveDeadAndIncompleteOutput() {
         val processes = listOf(
             MoshServerProcess("term-1", 1234L),
@@ -569,8 +631,10 @@ class MoshEngineLifecycleUnitTest {
         var fallbackRefreshes: Int = 0
         var controlLaneLive: Boolean = true
         var onStartPanes: (List<MoshPaneTarget>, Boolean) -> MoshBootstrapBatchResult? = { _, _ -> null }
+        var onStopServers: (suspend () -> Unit)? = null
 
         override suspend fun stopServers(machineId: String, processes: List<MoshServerProcess>): Boolean {
+            onStopServers?.invoke()
             if (!stopShouldSucceed) return false
             stoppedProcesses += processes
             return true
@@ -827,6 +891,7 @@ class MoshEngineLifecycleUnitTest {
 
     private fun TestScope.createVirtualHarness(
         elapsedRealtimeMs: (() -> Long)? = null,
+        engineScope: CoroutineScope = backgroundScope,
     ): VirtualHarness {
         val debugLog = SshDebugLog()
         val stateManager = SshStateManager()
@@ -837,7 +902,7 @@ class MoshEngineLifecycleUnitTest {
             paneSurfaceBus = surfaceBus,
             sshStateManager = stateManager,
             timeSource = testScheduler.timeSource,
-            scope = backgroundScope,
+            scope = engineScope,
             elapsedRealtimeMs = elapsedRealtimeMs,
         )
         engine.setHostOperations(hostOps)

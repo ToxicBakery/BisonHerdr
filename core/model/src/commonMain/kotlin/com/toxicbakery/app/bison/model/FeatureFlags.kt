@@ -2,7 +2,7 @@ package com.toxicbakery.app.bison.model
 
 /**
  * The features that a build turns on or off. The app binds one instance in the DI graph. Code that gets no instance
- * from the DI graph uses the default instance. Each flag is off by default.
+ * from the DI graph uses the default instance.
  *
  * The Android app reads the values from Gradle properties. See `app/android/build.gradle.kts`.
  */
@@ -21,9 +21,8 @@ data class FeatureFlags(
      * True to negotiate and run the per-pane Mosh UDP backbone (issue #22). False keeps the SSH endpoint path for
      * every machine.
      *
-     * The Gradle property `bison.moshTransport=true` sets this flag for a debug or benchmark test build. A release
-     * build with the property stops (`checkReleaseFeatureFlags`) until the final pull request turns the flag on in
-     * release builds.
+     * This flag is on by default in all build types, and also in release builds. Pass
+     * `-Pbison.moshTransport=false` to build with the flag off.
      */
-    val moshTransport: Boolean = false,
+    val moshTransport: Boolean = true,
 )

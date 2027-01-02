@@ -2,11 +2,11 @@
 
 This document consolidates the complete reference for **Herdr's Server API & Protocol Surface** and the **Architecture & UX Design Specification** for **BisonHerdr** (`com.toxicbakery.app.bison`), the native Android / Tablet client for Herdr.
 
-> **Status.** This document describes the target design. Some parts do not ship in this version. The Mosh UDP backbone (Part IV), the Rust JNI core, `russh`, and `libghostty-vt` rendering over JNI are planned. Item 13 of [`02-ssh-defects-issue-20.md`](02-ssh-defects-issue-20.md) records this decision, and [issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22) holds the work for Mosh.
+> **Status.** This document describes the target design, with **This version** notes where the implementation differs. The pure-Kotlin Mosh UDP backbone (`:core:mosh`, `MoshUdpEngine`, `MoshBootstrap`, and `MoshTerminal`) ships in this version and is on by default ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22); see [`03-mosh-udp-backbone.md`](03-mosh-udp-backbone.md)). The Rust JNI core, `russh`, `libghostty-vt` over JNI, `herdr remote-client-bridge` (Endpoint Gen 1), `client_shell.surface.set`, and speculative local echo are not in this version.
 >
-> The SSH path over JSch is the only transport of this version, and Compose draws the Herdr `PaneSurfaceFrame` cells. This path does not run `herdr remote-client-bridge`. Each machine has one JSch session to its host, and a ProxyJump machine also has a session to its bastion. The host session has two persistent `sh` channels that run `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `pane.send_input`, and others). The client reads the visible panes each 400 ms while the surface lease is on. The surface lease pauses this poll in the client, and the app does not send `client_shell.surface.set` to the server.
+> On direct Unix hosts with `mosh-server` and Herdr 0.9.0 or later, the app starts one `mosh-server` (`herdr terminal attach <terminal_id>` after a UDP gate) for each visible pane and parses diffs with `MoshTerminal` in Kotlin. An SSH session over JSch carries the control lane (`herdr api snapshot` and `herdr remote-api-bridge` requests on persistent `sh` channels). On SSH-only hosts, ProxyJump hosts, or networks that block UDP, the app uses the SSH endpoint path and polls `pane.read` each 400 ms while the surface lease is on. Compose draws all `PaneSurfaceFrame` cells.
 >
-> Of the SSH features in section E of Part V, only the hardware security keys do not work yet. [Issue #23](https://github.com/ToxicBakery/BisonHerdr/issues/23) holds that work.
+> Of the SSH features in section E of Part V, only the hardware security keys stay off by default behind `FeatureFlags.hardwareSecurityKeys`. [Issue #23](https://github.com/ToxicBakery/BisonHerdr/issues/23) holds that work.
 
 ---
 
@@ -378,7 +378,7 @@ The app uses the **Design 2 ("Zen Canvas")** architecture: **the full-bleed hard
    - Floating top-And-bottom HUD elements use translucent Material 3 glass surfaces (`backdrop-filter` / `Surface` with alpha + `1.dp` border) that sit over padding zones or auto-fade to 40% opacity while typing.
 2. **Floating Top HUD Islands:**
    - **Left Host & Space Switcher Pill (`● workbox · MOSH UDP :60004 · 11ms › herdr-core (1/3) ▾`):**
-     - Displays the active host, live transport backbone badge (`MOSH · UDP`, `MOSH ROAMED`, or `SSH · TCP`), RTT latency, active workspace/worktree, and tab index. In this version, the badge always shows the SSH path. The pill shows the measured poll time: the time of one SSH command batch, which is more than the network round trip. The Mosh badges are planned ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22)).
+     - Displays the active host, live transport backbone badge (`MOSH · UDP` or `SSH · TCP`), latency (`RTT n ms` for Mosh, `poll n ms` for SSH, or `Last reply n s ago` after 5 s of silence), active workspace/worktree, and tab index.
      - Tapping opens a compact floating popover sheet to switch hosts (`workbox`, `gpu-rig`, `cloud-vm`), switch/create workspaces & Git worktrees (`workspace.focus`, `workspace.create`, `worktree.create`), or switch tabs (`tab.focus`, `tab.create`).
    - **Right Agent Attention Pill (`🔴 1 Blocked · 1 Working · ☰ Agents`) & Split Pill (`◫ Splits`):**
      - Pulses when any agent across any federated machine enters `Blocked` or finishes (`Done`).
@@ -451,68 +451,62 @@ All 18 color palettes from Herdr's `src/app/state.rs` (`Palette`) plus `OLED Pit
 
 ---
 
-## Part IV: Mosh UDP Connection Backbone, Always-On Backgrounding & Roaming
+## Part IV: Mosh UDP Connection Backbone, Always-On Background Park & Roaming
 
-> **Status: target design.** All of Part IV is the target design, and this includes the SSH fallback. This version does not include Mosh. The app always uses the SSH path that the status note at the top of this document describes. The surface lease and the `NetworkCallback` session check are the answer to roaming in this version. The **This version** markers below tell where this version is different. [Issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22) holds the work and the acceptance list for a real Mosh path.
+> **Status.** The pure-Kotlin Mosh UDP backbone (`:core:mosh`, `MoshBootstrap`, `MoshUdpEngine`, `MoshTerminal`, and the lazy SSH control lane) ships in this version and is on by default (see [`03-mosh-udp-backbone.md`](03-mosh-udp-backbone.md)). Speculative local echo, `herdr remote-client-bridge` (Endpoint Gen 1), and `client_shell.surface.set` are not in this version. The SSH path uses JSch persistent `sh` channels (`herdr api snapshot` and `herdr remote-api-bridge`).
 
 ### 1. Mosh (`mosh-server` / UDP SSP) as the Primary Connection Backbone
 
-When `mosh-server` is available on the remote machine and UDP is reachable, **Mosh is used as the primary connection backbone**, paired with Herdr's Endpoint & API sideband (`herdr remote-client-bridge` + multiplexed SSH2 `herdr remote-api-bridge` exec channels) against **100% unmodified upstream Herdr servers**. When `mosh-server` is unavailable or UDP is blocked by a captive portal/firewall, the app automatically falls back to Herdr's SSH Endpoint Bridge (`herdr remote-client-bridge` with `surface_active: true`).
-
-**This version:** the SSH path does not run `herdr remote-client-bridge`. It runs `herdr api snapshot` and `herdr remote-api-bridge` requests on persistent `sh` channels, and it polls the visible panes.
+When `mosh-server` and Herdr 0.9.0 or later are available on a direct Unix host and UDP is reachable, **Mosh is the primary connection backbone**, paired with an SSH control lane (`herdr api snapshot` and `herdr remote-api-bridge`) against **100% unmodified upstream Herdr servers**. Each visible pane gets its own `mosh-server` that runs `herdr terminal attach <terminal_id>` after a UDP gate. When `mosh-server` is absent, the host uses ProxyJump, or a firewall blocks UDP, the app uses the SSH endpoint path (`pane.read` poll) and shows the reason.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Tablet as BisonHerdr Tablet App (Mosh + Control Engine)
     participant SSH as Remote sshd (TCP :22)
-    participant MoshSrv as Remote mosh-server (UDP :60000-61000)
-    participant HerdrSrv as Remote Herdr Daemon (herdr-client.sock + herdr.sock)
+    participant MoshSrv as Remote mosh-server x N (UDP :60000-61000)
+    participant HerdrSrv as Remote Herdr Daemon (herdr.sock)
 
-    Note over Tablet,HerdrSrv: Phase 1: SSH Bootstrap & Mosh Discovery
-    Tablet->>SSH: SSH Exec: probe `command -v mosh-server` + launch `mosh-server new -s -c 256 -l LANG=en_US.UTF-8 -- env HERDR_CONFIG_PATH=<tablet_cfg> herdr`
-    SSH->>MoshSrv: Spawns detached mosh-server attached to `herdr`
+    Note over Tablet,HerdrSrv: Phase 1: SSH Bootstrap & Per-Pane Mosh Start
+    Tablet->>SSH: SSH Exec: check Unix, `mosh-server`, `herdr --version` (>= 0.9.0), read `herdr api snapshot`
+    Tablet->>SSH: SSH Exec: start one `mosh-server` per visible pane with UDP gate -> `herdr terminal attach <terminal_id>`
+    SSH->>MoshSrv: Starts detached `mosh-server` per pane and records PIDs in locked PID file
     MoshSrv-->>SSH: Prints `MOSH CONNECT <udp_port> <base64_aes_ocb_key>`
-    SSH-->>Tablet: Returns `<udp_port>` + `<aes_ocb_key>`
+    SSH-->>Tablet: Returns per-pane `<udp_port>`, `<aes_ocb_key>`, and `<pid>`
 
     Note over Tablet,HerdrSrv: Phase 2: Mosh UDP SSP Backbone Active (Primary)
-    Tablet->>MoshSrv: Encrypted UDP SSP Datagrams (AES-128-OCB)\nTerminal frames (parsed via libghostty-vt), keystrokes, resize, & predictive echo
-    MoshSrv<<->>HerdrSrv: Attached to Herdr Session (`herdr-client.sock`)
+    Tablet->>MoshSrv: Encrypted UDP SSP Datagrams (AES-128-OCB, 3 s budget, then gate key)\nTerminal diffs (parsed by MoshTerminal in Kotlin), Mosh keys, and resize
+    MoshSrv<<->>HerdrSrv: Direct `herdr terminal attach <terminal_id>` (single pane, zero chrome)
 
-    Note over Tablet,HerdrSrv: Phase 3: Persistent Endpoint + SSH2 API Control Sideband
-    Tablet->>SSH: Persistent `herdr remote-client-bridge` (`surface_active: false`) + SSH2 `herdr remote-api-bridge` exec channels
-    SSH<<->>HerdrSrv: Streams `shell.snapshot.v1` + `SemanticNotification` + `pane.layout` geometry + executes split/send/focus/read/prompt RPCs
+    Note over Tablet,HerdrSrv: Phase 3: Lazy SSH Control Lane
+    Tablet->>SSH: Persistent `sh` channels (`herdr api snapshot` each 1 s, `herdr remote-api-bridge` RPCs, SSH-class `pane.send_keys`)
+    SSH<<->>HerdrSrv: Topology, layout geometry, agent status, split/zoom/focus RPCs, and mode-dependent keys
 
-    Note over Tablet,MoshSrv: Phase 4: Tablet Roams (Wi-Fi -> 5G) or Sleeps/Wakes
-    Tablet->>MoshSrv: Next UDP packet from new IP:port immediately updates peer address (0ms reconnect!)
-    Tablet->>SSH: Re-establishes lightweight control sideband in background without interrupting terminal
+    Note over Tablet,MoshSrv: Phase 4: Tablet Changes Network (Wi-Fi -> 5G) or Sleeps/Wakes
+    Tablet->>MoshSrv: New UDP socket bound to active Network updates server peer IP with no SSH reconnect
+    Tablet->>SSH: Lazy control lane settles (5 s in foreground) or stays dormant in background until needed
 ```
 
-#### Why Mosh Backbone + Herdr Sideband is the Ultimate Tablet Architecture
+#### Why Per-Pane Mosh Backbone + Lazy SSH Control Lane Fits a Tablet
 1. **True Zero-Handshake UDP Roaming (Mosh SSP):**
-   - Once bootstrapped via SSH (`MOSH CONNECT <port> <key>`), the Mosh session runs purely over **UDP** using Mosh's State Synchronization Protocol (SSP) encrypted with AES-128-OCB.
-   - When you walk out of Wi-Fi range onto 5G, switch VPNs/Tailscale, or close the tablet cover for hours, the very first UDP datagram sent from the tablet's new IP address updates `mosh-server`'s source address. **The terminal never disconnects, never re-runs SSH key exchange, and never drops a keystroke.**
-2. **Client-Side Predictive Echo on High-Latency Links:**
-   - Mosh's SSP engine predicts printable typing and cursor movement locally on the tablet and underlines tentative predictions until acknowledged by the remote frame diff—eliminating typing lag on cellular or cross-continent connections.
-3. **Unified `PaneSurfaceFrame` Synthesis Against Unmodified `herdr` (`HERDR_CONFIG_PATH` + `pane.layout` Geometry):**
-   - When launched by the tablet under `mosh-server`, the bootstrap script passes `HERDR_CONFIG_PATH` pointing to an ephemeral tablet config (`onboarding = false`, `ui.sidebar_start_collapsed = true`, `ui.sidebar_collapsed_mode = "hidden"`, `ui.mobile_width_threshold = 0`, `ui.hide_tab_bar_when_single_tab = true`, `ui.tab_bar_position = "top"`, `ui.pane_borders = "off"`, `ui.pane_outer_borders = false`, `ui.pane_scrollbars = false`, `ui.pane_gaps = false`) so unmodified `herdr` hides its sidebar, mobile header, startup overlays, and inner ASCII box-drawing borders/scrollbars without altering the user's personal `~/.config/herdr/config.toml`. When `tab_count > 1`, the planned Mosh client requests `rows + 1` on the Mosh PTY and strips row `0` (the 1-row top tab bar) so 100% of the synthesized viewport is dedicated to pure pane cells, while Compose renders all borders, scrollbars, and split dividers natively at 120Hz.
-   - In the planned Mosh client, a VT emulator (for example `libghostty-vt`) parses the Mosh SSP framebuffer. The client combines the result with the Control Sideband's `pane.layout` (`PaneLayoutSnapshot`) to emit a standard `PaneSurfaceFrame` onto `PaneSurfaceBus`. The app does not have a VT emulator in this version. As a result, **the Compose Zen Canvas UI, split-divider dragging, and touch overlays work identically whether connected via Mosh UDP or the SSH Endpoint fallback.**
-   - **Synchronized Workspace & Tab Focus in Mosh Mode:** Because each `herdr-client.sock` connection maintains its own independent `ClientShellLocation`, sending focus RPCs over a second `herdr-client.sock` connection would not switch `mosh-server`'s active tab. Instead, when Mosh UDP is active, all focus/navigation RPCs (`workspace.focus`, `tab.focus`, `pane.focus`, `agent.focus`, `workspace.create { focus: true }`, `tab.create { focus: true }`) are dispatched over `herdr remote-api-bridge` (`herdr.sock`), which triggers `focus_all_shell_clients_on_default_target()` on the unmodified Herdr server and immediately switches the Mosh `herdr` client's view.
-   - By pairing the **Mosh UDP Backbone** with the **Herdr Control Sideband** (`herdr remote-client-bridge` + multiplexed SSH2 `herdr remote-api-bridge` exec channels), the tablet gets **both**:
-     - **Mosh UDP Backbone:** Unbreakable terminal rendering, instant wake-from-sleep, and local predictive echo.
-     - **Herdr Control Sideband:** Live `ClientShellSnapshot` (`shell.snapshot.v1`) and `SemanticNotification` streams, `events.subscribe` for `layout.updated`, background agent prompt previews (`agent.read` with `source: "visible"` / `pane.read`), native pane split/zoom gestures (`pane.split`, `pane.zoom`, `layout.set_split_ratio`), and structured prompt injection (`agent.prompt`, `pane.send_input`, `ClientShellPaneInput`).
-   - **Graceful Degradation During Network Transitions:** If a network switch temporarily breaks the TCP control sideband, **the Mosh UDP terminal remains 100% live and interactive** while the background service transparently reconnects the TCP sideband.
+   - Once started over SSH (`MOSH CONNECT <port> <key>`), each pane session runs over **UDP** with Mosh's State Synchronization Protocol (SSP) encrypted with AES-128-OCB (`org.bouncycastle.crypto.modes.OCBBlockCipher`).
+   - When you move from Wi-Fi to 5G or switch VPNs/Tailscale, the app binds a new UDP socket to the active `Network` and sends one datagram at once. `mosh-server` updates its peer address on the first authentic datagram with a higher sequence number. **Terminal output and text input continue with no SSH reconnect.**
+2. **Speculative Local Echo (Follow-Up):**
+   - Client-side speculative local echo from section 3.2 of the Mosh paper is a follow-up item outside issue #22. The `predictiveEchoUnderlines` setting already exists for that follow-up.
+3. **Per-Pane `herdr terminal attach` and Unified `PaneSurfaceFrame` Composition (`MoshTerminal` in Kotlin + `pane.layout`):**
+   - Each visible pane on the shown machine gets one `mosh-server` that runs `sh -c 'IFS= read -r _ && exec herdr [--session <name>] terminal attach <terminal_id>'`. Because `herdr terminal attach` draws only that single terminal with no sidebar, borders, or tab bar, the tablet needs no full Herdr thin client and no `HERDR_CONFIG_PATH` tablet config. The tablet controls its own layout and never passes `--takeover`.
+   - **`MoshTerminal`** (a pure-Kotlin VT emulator in `:core:mosh`) parses the `mosh-server` diff controls into copy-on-write `MoshScreen` states. `MoshSurfaceComposer` combines all `MoshScreen` states, any fallback `pane.read` text, and `pane.layout` (`PaneLayoutSnapshot`) to publish a standard `PaneSurfaceFrame` on `PaneSurfaceBus` inside the machine frame lock. As a result, **the Compose Zen Canvas UI, split-divider drag gestures, and touch overlays work identically on Mosh UDP and SSH Endpoint machines.**
+   - **Layout, Focus, and Hybrid Keys on the Control Lane:** Workspace, tab, split, zoom, and focus RPCs use `herdr remote-api-bridge` on the SSH control lane. `OrderedInputQueue` sends text, Enter, Backspace, Tab, Esc, Ctrl keys, PageUp, PageDown, Delete, Insert, Home, and End over Mosh, and sends arrows, F-keys, and Alt/Super/Shift chords over SSH `pane.send_keys` with an echo-ack order barrier (with CSI fallback over Mosh when the SSH lane is offline or stalled).
+   - **Graceful Operation During Network Transitions:** When a network change breaks the TCP SSH control lane, **the Mosh UDP panes stay live and interactive** while the lazy control lane waits for a stable network (5 s in the foreground) or stays dormant in the background until an SSH-only operation or a move to the foreground.
 
 #### Automatic Transport Negotiation & Fallback (`AutoPreferMosh`)
-Each `HostMachine` profile supports a configurable `TransportMode` (`AutoPreferMosh` default, `MoshOnly`, or `SshEndpointOnly`) plus optional custom `moshServerPath` and `moshUdpPortRange` (`60000..61000` default):
+Each `HostMachine` profile supports a configurable `TransportMode` (`AutoPreferMosh` default, `MoshOnly`, or `SshEndpointOnly`) plus optional custom `moshServerPath` and `moshUdpPortRange` (`60000:61000` default):
 
 | Step | Action | Outcome |
 |---|---|---|
-| **1. Probe & Bootstrap** | Over the initial SSH session, run `command -v mosh-server` (or configured custom path). If found, invoke `mosh-server new -s -c 256 -p <port_range> -- env HERDR_CONFIG_PATH=<tablet_cfg> herdr` and parse `MOSH CONNECT <port> <key>`. | Obtains UDP port and 128-bit AES-OCB session key. |
-| **2. UDP Reachability Handshake (`1,500 ms` budget)** | Send initial Mosh SSP heartbeat datagram to `<host>:<udp_port>` and await SSP ack. | If acked within `1.5s`, **lock in `TransportActive.MoshBackbone`** (badge: `MOSH · UDP`). |
-| **3. Automatic SSH Endpoint Fallback** | If `mosh-server` is not installed on the remote host, or if a strict corporate/hotel firewall drops UDP packets on `60000–61000`: | Immediately fall back to **`TransportActive.SshEndpoint`** (`herdr remote-client-bridge` over SSH TCP with `surface_delta` + `NetworkCallback` roaming) and show a non-intrusive status badge (`SSH · TCP (Mosh UDP unavailable)`). |
-
-**This version:** the app only looks for `mosh-server` (step 1, `command -v`), except for an SSH-only machine. It always selects the SSH path, and steps 2 and 3 do not occur.
+| **1. Preflight & Per-Pane Start** | Over SSH, check Unix OS, `mosh-server` (or custom path), and `herdr --version` (`>= 0.9.0`). Read `herdr api snapshot`, stop stale PIDs of this install, and start one `mosh-server` with a UDP gate (`sh -c 'IFS= read -r _ && exec herdr ... terminal attach <terminal_id>'`) for each visible pane. | Obtains per-pane UDP port, 128-bit AES-OCB key, and server PID. |
+| **2. UDP Reachability Handshake (3 s budget) & Attach Check** | Send the initial pane size each 250 ms for up to 3 s until the first authentic decrypted reply arrives, then send the gate key `\n` and run the 500 ms attach check. | Returns **`ActiveBackbone.MoshUdp`** only after at least one pane decrypts a reply and passes the attach check. |
+| **3. Automatic SSH Endpoint Fallback** | If `mosh-server` is absent, Herdr is older than 0.9.0, a ProxyJump bastion is active, local network access is off, or UDP gives no reply within 3 s: | Stops started servers by PID, records the UDP failure for this network/host (10-minute TTL), and falls back to **`ActiveBackbone.SshEndpoint`** (`pane.read` poll) with the reason. A `MoshOnly` machine fails connect with the same reason. |
 
 ---
 
@@ -524,53 +518,52 @@ stateDiagram-v2
     
     state ConnectingBootstrap {
         [*] --> SshAuthAndProbe
-        SshAuthAndProbe: Authenticate SSH + Probe `mosh-server`
-        SshAuthAndProbe --> MoshUdpHandshake: `MOSH CONNECT <port> <key>` received
-        SshAuthAndProbe --> SshEndpointActive: `mosh-server` missing or disabled
-        MoshUdpHandshake --> MoshBackboneActive: UDP SSP Ack (<1.5s)
-        MoshUdpHandshake --> SshEndpointActive: UDP Blocked / Timeout -> Fallback
+        SshAuthAndProbe: Authenticate SSH + Preflight (`mosh-server`, `herdr >= 0.9.0`)
+        SshAuthAndProbe --> MoshUdpHandshake: Per-pane `MOSH CONNECT <port> <key>` received
+        SshAuthAndProbe --> SshEndpointActive: `mosh-server` absent, bastion, or SshEndpointOnly
+        MoshUdpHandshake --> MoshBackboneActive: Decrypted UDP Reply (<=3s) + Attach Check Passed
+        MoshUdpHandshake --> SshEndpointActive: UDP Blocked / Timeout -> Stop PIDs & Fallback
     }
 
     state ForegroundActive {
-        MoshBackboneActive: Primary: Mosh UDP SSP + Herdr Control Sideband\nInstant UDP IP Roaming + Predictive Echo
-        SshEndpointActive: Fallback: Herdr Endpoint Gen 1 over SSH\nsurface_delta + surface_reuse + surface_scroll
+        MoshBackboneActive: Primary: Per-Pane Mosh UDP SSP + Lazy SSH Control Lane\nInstant UDP Socket Rebind + MoshTerminal in Kotlin
+        SshEndpointActive: Fallback: SSH Persistent Channels (`herdr api snapshot` + `pane.read`)
     }
 
     ForegroundActive --> BackgroundParked: App Backgrounded (onStop)
     
     state BackgroundParked {
         [*] --> ControlOnlyLease
-        ControlOnlyLease: Android BisonSessionService Active\nMosh UDP: zero-traffic idle suspend (session stays alive on server)\nHerdr Endpoint: client_shell.surface.set(active: false)\nReceives SemanticNotifications & Snapshot Updates
+        ControlOnlyLease: Android BisonSessionService Active\nMosh UDP: sessions park (server stops ~40 s later; detach after 3 min)\nSSH Poll: paused (agent alert watch active while SSH is live)
     }
 
-    BackgroundParked --> ForegroundActive: App Resumed (onStart)\nMosh UDP: single datagram wakes stream (<20ms)\nEndpoint: surface.set(active: true) (<50ms)
+    BackgroundParked --> ForegroundActive: App Resumed (onStart)\nMosh UDP: single datagram wakes (<3 min) or fresh attach (>=3 min)\nSSH Fallback: next poll refreshes surface
 
     ForegroundActive --> RoamingHandoff: Wi-Fi / Cellular / Tailscale Switch
     BackgroundParked --> RoamingHandoff: Network Change Detected
 
     state RoamingHandoff {
         [*] --> SeamlessResume
-        SeamlessResume: Mosh Backbone: Next UDP packet updates server peer IP (0ms downtime)\nSSH Fallback / Control Sideband: Retain screen state + NetworkCallback fast reconnect
+        SeamlessResume: Mosh Backbone: New UDP socket bound to active Network (no SSH reconnect)\nLazy Control Lane: 5 s settle in foreground / Dormant in background\nSSH Fallback: NetworkCallback liveness check + fast reconnect
     }
 
     RoamingHandoff --> ForegroundActive: Stream Synced
 ```
 
-**This version:** the SSH state does not use Herdr Endpoint Gen 1 or `client_shell.surface.set`. In the background, the surface lease pauses the poll of the client (`herdr api snapshot` and `pane.read`). On a resume, the app shows the last frame, and the next poll reads the new state. No code measures a resume time. After a network change, the app checks each session and connects again when the check fails (section 4).
+**This version:** the app does not run `herdr remote-client-bridge` or send `client_shell.surface.set`.
 
-### 3. Zero-Bandwidth Background Parking (`Mosh Suspend` + `surface_interest`)
+### 3. Zero-Bandwidth Background Park (`Mosh Park` + `surface_interest`)
 
-Both transport backbones are engineered so backgrounding the tablet app consumes **zero terminal rendering bandwidth** while never losing your session:
+Both transport backbones minimize background traffic while they preserve terminal sessions:
 
 1. **When Connected via Mosh UDP Backbone (`MoshBackboneActive`):**
-   - Mosh's SSP protocol is naturally pull/ack-driven: when the tablet app enters `BackgroundParked` (`onStop()`), the Mosh client stops sending frame acknowledgments and pauses its UDP heartbeat timer.
-   - `mosh-server` on the remote host immediately pauses frame diff transmission (consuming 0 bytes/sec on cellular) while keeping the `herdr` session and `mosh-server` process alive indefinitely.
-   - The instant the user wakes the tablet (`onStart()`), a single UDP SSP datagram resumes synchronization from the last acknowledged state number and paints the latest screen in `<20ms`.
+   - When the app enters `BackgroundParked` (`onStop()`), the Mosh engine parks each session and sends no datagrams unless a notification action or inline reply wakes a session for one user state.
+   - `mosh-server` on the remote host stops frame transmission about **40 s** after the last client datagram (not at once), and exits after `MOSH_SERVER_NETWORK_TMOUT` (900 s) of silence.
+   - After **3 minutes** in the background (and 15 s for a hidden pane), the app detaches each pane over Mosh (`0x02 q`) so `herdr terminal attach` exits and Herdr removes the pane size locks.
+   - When the user returns (`onStart()`) before the 3-minute detach, one UDP datagram wakes each parked session from its last acknowledged state. After 3 minutes or more in the background (also when CPU sleep delays timers), the engine stops stale servers by PID and starts new sessions.
 2. **When Connected via SSH Endpoint Fallback (`SshEndpointActive`):**
-   - Sends `{"id": "bg_lease", "method": "client_shell.surface.set", "params": {"active": false}}`.
-   - On the Herdr server (`src/server/headless/surface_interest.rs`), `set_client_shell_surface_active(client_id, false)` stops all `PaneSurfaceFrame` / `PaneSurfacePatch` rendering traffic while keeping the control socket open.
-   - **This version:** the app does not send `client_shell.surface.set`. On `onStop()`, the surface lease pauses the poll of the client (`herdr api snapshot` and `pane.read`), and the SSH session stays open. While the lease is off, the agent watch of section 3.3 runs. On `onStart()`, the app shows the last frame at once, and the next poll reads the new state. The lease is on only while an activity is started (`ForegroundState`). Thus a connect or a reconnect that completes in the background keeps the lease off.
-   - On `onStart()`, sending `client_shell.surface.set { active: true }` pushes a fresh coherent `PaneSurfaceFrame` without re-running the SSH handshake, followed by `ClientMessage::EndpointControl { kind: "endpoint.presentation.ready.v1", data }` once the frame is committed to release the server's `presentation_effects_fence`.
+   - Target design: send `client_shell.surface.set { active: false }` on `onStop()` and `{ active: true }` on `onStart()`.
+   - **This version:** the app does not send `client_shell.surface.set`. On `onStop()`, the surface lease pauses the client poll (`herdr api snapshot` and `pane.read`), and the SSH session stays open. While the lease is off, the agent watch of section 3.3 runs. On `onStart()`, the app shows the last frame at once, and the next poll reads the new state. The lease is on only while an activity is started (`ForegroundState`). Thus a connect or a reconnect that completes in the background keeps the lease off.
 3. **Actionable Android System Notifications (`BisonSessionService`):**
    - Runs as a `specialUse` `ForegroundService` (*"BisonHerdr: 2 machines (SSH)"*). The ongoing notification has a **Disconnect All** action. The service stops itself after 30 s with no connected machine, no connection in progress, and no started activity.
    - When an agent transitions to `Blocked` or `Done` (`SemanticNotification` or `ClientShellSnapshot` agent status change), posts a native Android notification with direct `PendingIntent` actions. The actions:
@@ -589,13 +582,13 @@ Both transport backbones are engineered so backgrounding the tablet app consumes
 ### 4. Roaming & Network Handoff Resilience
 
 1. **Instant IP Roaming on Mosh UDP:**
-   - Switching from home Wi-Fi to 5G cellular, or toggling a Tailscale/WireGuard tunnel, requires **zero reconnection** on the Mosh UDP backbone. Mosh's SSP layer authenticates each datagram via its AES-128-OCB sequence number and transparently migrates the remote peer endpoint.
-2. **Proactive `ConnectivityManager.NetworkCallback` for the SSH Session (this version):**
+   - On `onAvailable` and `onLinkPropertiesChanged`, `BisonSessionService` gives the active `Network` to `SshTransportManager`. Each active Mosh session opens a new UDP socket, binds it with `Network.bindSocket`, and sends one datagram at once. `mosh-server` updates its peer endpoint on the first authentic datagram with a higher sequence number, so terminal output and text input continue with no SSH reconnect.
+   - The SSH control lane of a Mosh machine uses lazy reconnect states (`Live`, `LossHold`, `Dormant`, `NetworkSettle`, `Reconnecting`, `NeedsLogin`, `Failed`, `Stopped`). In the foreground, the control lane settles for 5 s (up to 15 s on repeated changes) before it checks or reconnects SSH. In the background, it stays dormant until an SSH-only operation or a move to the foreground. If UDP gets no reply for 3 s after a network change while the SSH lane is live, the app switches the panes to `pane.read` with a reason (`UdpBlocked`) and tries Mosh again at the next network change.
+2. **Proactive `ConnectivityManager.NetworkCallback` for the SSH Endpoint Path:**
    - The SSH session of each machine uses TCP. A TCP stream can stall for 30–120 seconds when the tablet's source IP changes.
-   - `BisonSessionService` registers a `ConnectivityManager.NetworkCallback` for the default network. On `onAvailable` and `onLinkPropertiesChanged`, `SshTransportManager.onNetworkAvailable` checks each connected machine a maximum of one time each second. The check sends an SSH keepalive and runs `exec true`, with a limit of 3 s. When the check fails, the session supervisor connects again at once, with no delay.
-   - On `onLost`, `SshTransportManager.onNetworkLost` sets `RoamingReconnect` and closes the SSH sockets. Thus no attempt waits for a TCP timeout on the old network. The reconnect loop then waits for the next `onAvailable`.
+   - `BisonSessionService` registers a `ConnectivityManager.NetworkCallback` for the default network. For an SSH endpoint machine, on `onAvailable` and `onLinkPropertiesChanged`, `SshTransportManager.onNetworkAvailable` checks each connected machine a maximum of one time each second. The check sends an SSH keepalive and runs `exec true`, with a limit of 3 s. When the check fails, the session supervisor connects again at once, with no delay.
+   - On `onLost`, `SshTransportManager.onNetworkLost` closes the SSH sockets so no attempt waits for a TCP timeout on the old network. Mosh sessions stay open.
    - The reconnect loop of `SessionSupervisor` also starts when a session closes. It waits 1, 2, 4, 8, 16, and then 30 s between failed attempts, with a random jitter of up to 25 percent (`ReconnectBackoff`). It tries again only after a network failure. A changed or unknown host key, a failed login, or a missing key stops the loop. The app then shows the cause until the user connects again.
-   - **Planned with Mosh ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22)):** a Mosh UDP wakeup datagram on the new network interface. Then `mosh-server` learns the new IP address at once.
 3. **Retained Surface Store & Optimistic Prompt Queueing:**
    - The last terminal frame and `ClientShellSnapshot` remain rendered on screen at all times—never blanked out by a modal disconnect screen.
    - Prompts submitted in the **Native Prompt Composer** during a network handoff are queued locally with their machine and pane. The app sends them in sequence after the reconnect, or after a network check that passes.
@@ -658,6 +651,7 @@ Following `SnapshotPB/settings.gradle.kts` (`enableFeaturePreview("TYPESAFE_PROJ
 │   ├── fake-server/                  # FakeHerdrServer behind DebugServer seam; debugImplementation only!
 │   ├── di/                           # Kodein DI root (coreDiModule -> sshCoreModule, storeModule, viewModelModule)
 │   ├── model/                        # @Serializable domain models (HostMachine, SshAuthMethod, ProxyJumpConfig, AppSettings, ...)
+│   ├── mosh/                         # Pure-Kotlin Mosh UDP client (AES-128-OCB wire, SSP, MoshTerminal, MoshSurfaceComposer, input queue)
 │   ├── protocol/                     # KMP Herdr protocol (Endpoint Gen 1 JSON/Bincode, Surface Delta assembler, pane.layout splits)
 │   ├── resources/                    # Compose Multiplatform resources (strings.xml, icons, JetBrains Mono NerdFont)
 │   ├── ssh/                          # KMP Transport abstractions: SshRequestManager, SshStateManager, MoshSessionEngine, HardwareKeySigner
@@ -666,7 +660,7 @@ Following `SnapshotPB/settings.gradle.kts` (`enableFeaturePreview("TYPESAFE_PROJ
 └── platform/
     └── android/
         ├── di/                       # Android platformModule (imports sshModule)
-        ├── ssh/                      # Android JSch SSH client, SshTransportManager, Keystore, ProxyJump, YubiKey/FIDO2 and Mosh (planned)
+        ├── ssh/                      # Android JSch SSH client, SshTransportManager, MoshBootstrap, MoshUdpEngine, Keystore, ProxyJump, YubiKey/FIDO2
         └── store/                    # StoreIOProviderAndroid (Context file IO + ContentResolver)
 ```
 
@@ -971,7 +965,7 @@ Just as `SnapshotPB` isolates BLE behind `BluetoothRequestManager` and `Bluetoot
 - **`BisonSessionService`** is the only collector of `sshRequestManager.bus`. It collects the bus inside `runCatching` (re-throwing `CancellationException` so one failed request never kills the collector coroutine) and dispatches to `debugServer.handle(request)` or `sshTransportManager`.
 - **`SshStateManager`** exposes reactive `StateFlow`s consumed by ViewModels:
   - `connectedMachines: StateFlow<Set<String>>`
-  - `activeTransportBackbone: StateFlow<Map<String, ActiveBackbone>>` (`SshEndpoint(rttMs, fallbackReason)` for each machine in this version, where `rttMs` is the measured poll time. When the host has `mosh-server`, `fallbackReason` tells that Mosh is not available in this version. `MoshUdp(udpPort, rttMs, localEchoEnabled)` is planned ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22)), and no backend makes it.)
+  - `activeTransportBackbone: StateFlow<Map<String, ActiveBackbone>>` (`ActiveBackbone.MoshUdp(udpPort, rttMs, localEchoEnabled, roamedCount, sessionCount)` for machines on the Mosh UDP backbone where `rttMs` comes from measured SSP round trips, or `ActiveBackbone.SshEndpoint(rttMs, fallbackReason)` for SSH endpoint machines where `rttMs` is the measured poll time)
   - `connectionProgress: StateFlow<Map<String, ConnectionProgress>>` (4-step progress: `AuthenticatingSsh` → `BootstrappingMoshOrBridge` → `VerifyingUdpOrHello` → `SyncingHerdrSnapshot`, surfaced in `ConnectingMachineScreen`)
   - `failedConnectSteps: StateFlow<Map<String, ConnectionProgress>>` (the connect step that failed, for each machine whose progress is `Failed`. `ConnectingMachineScreen` marks this step as failed. A connect that stopped before its first step has no entry.)
   - `roamingState: StateFlow<Map<String, RoamingStatus>>` (`Healthy`, `SurfaceParked`, `RoamingReconnect`)
@@ -1030,7 +1024,7 @@ data class ScreenKeyMachineKeyStep(
 1. **Herdr Protocol Core (`:core:protocol`, Kotlin Multiplatform):**
    - Has the pure Kotlin models of the Endpoint Generation 1 handshake (`endpoint.hello.v1` / `endpoint.welcome.v1`) and of `ClientShellSnapshot` (`shell.snapshot.v1`). It also has the stateful cell buffer reconstruction (`PaneSurfaceFrame` + `endpoint.surface-delta.v1` / `endpoint.surface-reuse.v1` / `endpoint.surface-scroll.v1`). No code runs the handshake in this version. The real path puts the data of `herdr api snapshot` and `pane.read` into `ClientShellSnapshot` and `PaneSurfaceFrame`.
    - The standalone **`rust/herdr-protocol`** crate is a tested reference for the same wire types (`wire`, `endpoint`, `surface_delta`, `surface_reuse`, `surface_scroll`, plus `AgentStatus`, `WindowsKeyRecord`, `ToastHerdrPosition`, and `RgbColor`, with zero TUI or OS daemon dependencies). Gradle does not build it, and the app does not link it.
-   - **Planned, not in this version:** a Rust JNI core with a **clean-room Apache-2.0 Mosh UDP SSP (`AES-128-OCB`, RFC 7253 + Protobuf `mosh.transport` / `mosh.host` / `mosh.user`) client engine**, client-side predictive echo, instant source-IP roaming, and `PaneSurfaceFrame` synthesis from a VT emulator (`libghostty-vt`) + `pane.layout`. It must use only permissive crates (never link or copy GPLv3 `mosh` code). [Issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22) holds the work.
+   - **Pure-Kotlin Mosh UDP Core (`:core:mosh`, Kotlin Multiplatform):** Implements the clean-room Apache-2.0 Mosh UDP SSP client (`AES-128-OCB` via BouncyCastle `OCBBlockCipher`, RFC 1950 zlib, fragment assembly, `SspTransport`, `JvmDatagramPort`, `MoshConnection`), the `MoshTerminal` VT diff emulator in Kotlin with copy-on-write `MoshScreen` states, `MoshSurfaceComposer`, and the hybrid `OrderedInputQueue`. The app has no native Mosh or VT JNI library. Speculative local echo is a follow-up item.
 
 2. **Full v1 SSH Authentication, ProxyJump & Hardware Key Suite (`:core:ssh` + `:platform:android:ssh` + JSch):**
    - **Android Keystore Private Keys:** The app makes `Ed25519` (Android 13 and later), `RSA` 4096, and `ECDSA` P-256 keys in `AndroidKeyStore`. A custom JSch `Identity` (`AndroidKeystoreJschIdentity`) signs with them. The app shows the OpenSSH public key for `authorized_keys`. "Save & Connect" makes the key of a machine when the device does not have it, and then opens the key step. A login never makes a key. An optional biometric unlock shows a `BiometricPrompt` before the login. After a strong biometric or the device screen lock, the key can sign for 30 s. This version cannot import a PEM or OpenSSH private key file, and it makes no RSA 2048 key.
@@ -1052,12 +1046,12 @@ data class ScreenKeyMachineKeyStep(
 - Scaffold the KMP Gradle root in `/home/ian/workspace/bison-herdr` (`settings.gradle.kts`, `build.gradle.kts`, `gradle/libs.versions.toml`, and `composite/` build-logic plugin under `com.toxicbakery.app.bison`).
 - Scaffold KMP `:core:*` modules (`:core:model`, `:core:store` with `MachineStore` + `AppSettingsStore` defaulting to `Gruvbox Dark`, `:core:ssh`, `:core:protocol`, `:core:debug-server`, `:core:fake-server`, `:core:resources`, `:core:common`, `:core:di`) and Android modules (`:platform:android:store`, `:platform:android:ssh`, `:platform:android:di`, `:app:android`, `:app:android:baseline`).
 
-### Phase 2: Hybrid Rust JNI Core (`rust/herdr-mobile-core`), Mosh UDP Backbone & SSH Auth Suite
-- **Rust JNI core: not started.** The prototype `rust/herdr-mobile-core` crate did not build and is deleted (item 13 of [`02-ssh-defects-issue-20.md`](02-ssh-defects-issue-20.md)). [Issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22) holds the work. The target: a Rust JNI core exposing `russh` SSH2 channel multiplexing, Herdr's Endpoint Generation 1 `bincode` / `surface_delta` state machine, and the clean-room Apache-2.0 Mosh UDP SSP + `libghostty-vt` client over JNI.
-- **Mosh bootstrap: planned** ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22)). The target: SSH bootstrap (`command -v mosh-server` + `mosh-server new -s -c 256 -- env HERDR_CONFIG_PATH=<tablet_cfg> herdr` with `pane_borders = "off"`, `pane_outer_borders = false`, `pane_scrollbars = false`, `pane_gaps = false`), `MOSH CONNECT <port> <key>` parser, Mosh focus RPCs via `herdr.sock`, and automatic fallback to `herdr remote-client-bridge`. This version checks only for `mosh-server` and tells the result.
+### Phase 2: Pure-Kotlin Mosh UDP Backbone, Lazy Control Lane & SSH Auth Suite
+- **Pure-Kotlin Mosh UDP core: done** ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22); see [`03-mosh-udp-backbone.md`](03-mosh-udp-backbone.md)). The deleted Rust JNI prototype (`rust/herdr-mobile-core`) was replaced by pure Kotlin in `:core:mosh` (`wire`, `ssp`, `term`, `surface`, `input`) and `:platform:android:ssh` (`MoshBootstrap`, `MoshUdpEngine`, lazy `SessionSupervisor`).
+- **Mosh bootstrap and engine: done.** Over SSH, `MoshBootstrap` checks Unix OS, `mosh-server`, and `herdr --version` (`>= 0.9.0`), maintains a locked PID file, and starts one `mosh-server` with a UDP gate (`sh -c 'IFS= read -r _ && exec herdr [--session <name>] terminal attach <terminal_id>'`) for each visible pane. After a decrypted UDP reply (3 s budget) and the 500 ms attach check, `MoshUdpEngine` composes `PaneSurfaceFrame` from `MoshTerminal` screens and `pane.layout`, parks sessions in the background, detaches hidden panes after 15 s and all panes after 3 minutes, and falls back to SSH `pane.read` when UDP fails.
 - **SSH path: done.** One JSch session to the host of each machine, and one more to the bastion of a ProxyJump machine. The host session has two persistent `sh` channels that run `herdr api snapshot` and `herdr remote-api-bridge` requests. This version does not use the `herdr remote-client-bridge` Endpoint Gen 1 stream.
-- **SSH authentication suite: done, except the hardware keys.** This part has Android Keystore Ed25519/RSA-4096/ECDSA-P256 keys, encrypted passwords, keyboard-interactive prompts, and known hosts. It also has Tailscale hosts and `ProxyJump` bastion hopping over a `direct-tcpip` channel ([issue #20](https://github.com/ToxicBakery/BisonHerdr/issues/20)). **YubiKey/FIDO2 NFC/USB signing: planned** ([issue #23](https://github.com/ToxicBakery/BisonHerdr/issues/23)).
-- **Service and roaming: done for the SSH path.** This part has `BisonSessionService` (`ForegroundService` with `specialUse`), the `ConnectivityManager.NetworkCallback` session check, and the reconnect loop with backoff. It also has a background surface lease that pauses the poll (`herdr api snapshot` and `pane.read`). The `client_shell.surface.set` request is not sent in this version, and the `Mosh Suspend` part is planned ([issue #22](https://github.com/ToxicBakery/BisonHerdr/issues/22)).
+- **SSH authentication suite: done, except the hardware keys.** This part has Android Keystore Ed25519/RSA-4096/ECDSA-P256 keys, encrypted passwords, keyboard-interactive prompts, and known hosts. It also has Tailscale hosts and `ProxyJump` bastion tunnels over a `direct-tcpip` channel ([issue #20](https://github.com/ToxicBakery/BisonHerdr/issues/20)). **YubiKey/FIDO2 NFC/USB keys: behind `FeatureFlags.hardwareSecurityKeys`** ([issue #23](https://github.com/ToxicBakery/BisonHerdr/issues/23)).
+- **Service and roaming: done.** `BisonSessionService` (`ForegroundService` with `specialUse`) provides the active `Network` to `SshTransportManager` for instant Mosh UDP socket rebind and lazy SSH control-lane settle/reconnect, plus the `NetworkCallback` session check and backoff reconnect loop on the SSH endpoint path. Background surface lease parks Mosh sessions and pauses the SSH poll. The `client_shell.surface.set` request is not sent in this version.
 
 ### Phase 3: "Zen Canvas" (Design 2) UI, Terminal Renderer & All 19 Color Themes (`:core:common`)
 - Build the hardware-accelerated Compose `TerminalSurfaceCanvas` (cells, cursor shapes, scrollbars, Kitty graphics, and touch hit-testing) and wire all 18 Herdr color palettes + `OLED Pitch Black` with **`Gruvbox Dark` as default**.

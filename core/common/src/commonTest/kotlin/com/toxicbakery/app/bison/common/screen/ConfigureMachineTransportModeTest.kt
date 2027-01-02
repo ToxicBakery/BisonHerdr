@@ -64,6 +64,31 @@ class ConfigureMachineTransportModeTest {
     }
 
     @Test
+    fun moshOnlyIsSelectableWithDefaultFeatureFlags() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val machineStore = MachineStore(InMemoryStoreIOProvider(), dispatcher = dispatcher)
+            machineStore.awaitLoaded()
+            val viewModel = ConfigureMachineViewModel(
+                machineId = "",
+                machineStore = machineStore,
+                machineViewModelDelegate = MachineViewModelDelegateImpl(
+                    machineStore,
+                    SshRequestManager(),
+                    EndpointSnapshotBus(),
+                ),
+                secretStore = InMemorySecretStore(),
+            )
+
+            assertTrue(viewModel.state.value.moshTransportEnabled)
+            assertTrue(viewModel.state.value.isTransportModeSelectable(TransportMode.MoshOnly))
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun moshOnlyAndServerPathSaveWhenMoshTransportFlagIsOn() = runTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)

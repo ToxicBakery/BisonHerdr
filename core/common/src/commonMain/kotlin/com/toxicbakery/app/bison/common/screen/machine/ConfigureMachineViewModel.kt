@@ -84,7 +84,7 @@ class ConfigureMachineViewModel(
         val username: String = "",
         val transportMode: TransportMode = TransportMode.AutoPreferMosh,
         /** True when [FeatureFlags.moshTransport] is on in this build and [TransportMode.MoshOnly] is selectable. */
-        val moshTransportEnabled: Boolean = false,
+        val moshTransportEnabled: Boolean = true,
         val moshServerPath: String = "",
         val moshUdpPortRange: String = HostMachine.DEFAULT_MOSH_UDP_PORT_RANGE,
         val herdrSessionName: String = "",
@@ -708,7 +708,7 @@ class ConfigureMachineViewModel(
             existing: HostMachine?,
             keystoreKeySupport: KeystoreKeySupport = KeystoreKeySupport.AllAlgorithms,
             hardwareKeysEnabled: Boolean = false,
-            moshTransportEnabled: Boolean = false,
+            moshTransportEnabled: Boolean = true,
         ): State {
             val available = keystoreKeySupport.supportedAlgorithms
             if (existing == null) {

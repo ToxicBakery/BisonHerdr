@@ -223,6 +223,6 @@ class ModelSerializationTest {
         val legacyMoshJson = """{"type":"mosh_udp","udpPort":60004,"rttMs":14}"""
         val decodedLegacy = assertIs<ActiveBackbone.MoshUdp>(json.decodeFromString<ActiveBackbone>(legacyMoshJson))
         assertEquals(1, decodedLegacy.sessionCount)
-        assertFalse(FeatureFlags().moshTransport)
+        assertTrue(FeatureFlags().moshTransport)
     }
 }

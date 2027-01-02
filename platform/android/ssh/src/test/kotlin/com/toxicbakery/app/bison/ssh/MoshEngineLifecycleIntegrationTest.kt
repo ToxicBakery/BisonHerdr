@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.AssumptionViolatedException
 
 /**
@@ -168,15 +169,25 @@ class MoshEngineLifecycleIntegrationTest {
 
                 // 1. SIGKILL the live mosh-server -> silence rule restarts it with a new PID.
                 forceStopMoshPids(listOf(firstPid))
-                assertFalse(isProcessAlive(firstPid))
+                awaitValue(
+                    timeout = 5.seconds,
+                    description = "exit of mosh-server PID $firstPid after SIGKILL",
+                    diagnostics = { "PID $firstPid is still alive after SIGKILL.\n${h.debugDump()}" },
+                ) {
+                    if (!isProcessAlive(firstPid)) Unit else null
+                }
 
-                val restartedPid = withTimeout(10.seconds) {
-                    while (true) {
-                        val pid = h.moshEngine.activeServerProcesses(machine.id).firstOrNull()?.pid
-                        if (pid != null && pid != firstPid) return@withTimeout pid
-                        delay(50.milliseconds)
-                    }
-                    0L
+                val restartedPid = awaitValue(
+                    timeout = 10.seconds,
+                    description = "new mosh-server PID after SIGKILL of $firstPid",
+                    diagnostics = {
+                        "active=${h.moshEngine.activeServerProcesses(machine.id)}, " +
+                            "moshState=${h.stateManager.moshMachineStates.value[machine.id]}, " +
+                            "backbone=${h.stateManager.activeTransportBackbone.value[machine.id]}\n${h.debugDump()}"
+                    },
+                ) {
+                    val pid = h.moshEngine.activeServerProcesses(machine.id).firstOrNull()?.pid
+                    pid?.takeIf { it != firstPid }
                 }
                 assertTrue(isProcessAlive(restartedPid))
 
@@ -184,13 +195,17 @@ class MoshEngineLifecycleIntegrationTest {
                 File(server.commandHome, "attach-behavior-term-1").writeText("connect_failed\n")
                 forceStopMoshPids(listOf(restartedPid))
 
-                withTimeout(12.seconds) {
-                    while (
-                        h.stateManager.moshMachineStates.value[machine.id]?.paneStates?.get("w1:p1")?.mark !=
-                        MoshPaneStatusMark.Failed
-                    ) {
-                        delay(50.milliseconds)
-                    }
+                awaitValue(
+                    timeout = 12.seconds,
+                    description = "pane mark Failed after two failed starts",
+                    diagnostics = {
+                        "active=${h.moshEngine.activeServerProcesses(machine.id)}, " +
+                            "moshState=${h.stateManager.moshMachineStates.value[machine.id]}, " +
+                            "backbone=${h.stateManager.activeTransportBackbone.value[machine.id]}\n${h.debugDump()}"
+                    },
+                ) {
+                    h.stateManager.moshMachineStates.value[machine.id]?.paneStates?.get("w1:p1")
+                        ?.takeIf { it.mark == MoshPaneStatusMark.Failed }
                 }
                 val paneState = assertNotNull(h.stateManager.moshMachineStates.value[machine.id]?.paneStates?.get("w1:p1"))
                 assertEquals(MoshPaneStatusMark.Failed, paneState.mark)
@@ -647,6 +662,22 @@ class MoshEngineLifecycleIntegrationTest {
         pidFile.parentFile?.mkdirs()
         pidFile.appendText("$terminalId\t$pid\n")
         return pid
+    }
+
+    private suspend fun <T : Any> awaitValue(
+        timeout: Duration,
+        description: String,
+        diagnostics: () -> String,
+        poll: () -> T?,
+    ): T {
+        var found: T? = null
+        withTimeoutOrNull(timeout) {
+            while (found == null) {
+                found = poll()
+                if (found == null) delay(50.milliseconds)
+            }
+        }
+        return found ?: fail("Did not get $description in $timeout.\n${diagnostics()}")
     }
 
     private suspend fun awaitFrameContains(

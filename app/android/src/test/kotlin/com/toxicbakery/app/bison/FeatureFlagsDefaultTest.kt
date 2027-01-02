@@ -3,10 +3,12 @@ package com.toxicbakery.app.bison
 import com.toxicbakery.app.bison.model.FeatureFlags
 import kotlin.test.Test
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /**
- * Makes sure that FIDO2 security keys stay off in a build with no `bison.hardwareSecurityKeys` property, as in CI
- * (issue #23). A build with `-Pbison.hardwareSecurityKeys=true` is a test build, and this test fails in it.
+ * Checks the default feature flags in a build with no Gradle flag overrides, as in CI.
+ *
+ * FIDO2 security keys stay off by default (issue #23). The Mosh UDP backbone is on by default (issue #22).
  */
 class FeatureFlagsDefaultTest {
 
@@ -17,8 +19,8 @@ class FeatureFlagsDefaultTest {
     }
 
     @Test
-    fun moshTransportIsOffByDefault() {
-        assertFalse(BuildConfig.MOSH_TRANSPORT)
-        assertFalse(FeatureFlags().moshTransport)
+    fun moshTransportIsOnByDefault() {
+        assertTrue(BuildConfig.MOSH_TRANSPORT)
+        assertTrue(FeatureFlags().moshTransport)
     }
 }

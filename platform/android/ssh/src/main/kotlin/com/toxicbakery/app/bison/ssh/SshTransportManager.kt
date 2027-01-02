@@ -67,35 +67,34 @@ sealed interface NotificationInputResult {
 }
 
 /**
- * Android SSH transport coordinator for Herdr hosts.
+ * Android transport coordinator for Herdr hosts.
  *
- * Runs the connect steps of a machine (`Part IV.2` of `01-core-app-design.md` gives the target design):
- * 1. `AuthenticatingSsh` (via [AndroidKeystoreKeyManager], `Password`, or a FIDO2 security key, optionally via
- *    [ProxyJumpTunnel]). A machine with an [SshAuthMethod] that [featureFlags] does not support fails before this
- *    phase (issue #23).
- * 2. `BootstrappingMoshOrBridge`: The backend selects the backbone ([SshBackend.negotiateBackbone]). This version
- *    has no Mosh transport (issue #22), so the backbone is always [ActiveBackbone.SshEndpoint]: the SSH session of
- *    the machine.
- * 3. `VerifyingUdpOrHello`: The backend looks for `mosh-server` on the host, except for an SSH-only machine. When
- *    the host has it, the backbone tells it in [ActiveBackbone.SshEndpoint.fallbackReason]. No Herdr hello occurs.
- * 4. `SyncingHerdrSnapshot`: The backend reads the Herdr snapshot and the visible panes, and starts its poll. The
- *    real backend runs `herdr api snapshot` and `herdr remote-api-bridge` requests (`pane.read`, `pane.send_input`,
- *    and others) on persistent `sh` channels of the SSH session. This version does not run
- *    `herdr remote-client-bridge`.
- * 5. Background parking ([setSurfaceLease]) and the session checks after a network change ([onNetworkAvailable]
- *    and [onNetworkLost]). While the surface lease is off, the poll reads no snapshot and no panes. Then the real
- *    backend watches the agent statuses for the agent alerts (issue #53).
- *
- * The code for a Mosh backbone ([ActiveBackbone.MoshUdp] and [moshUdpEngine]) stays for issue #22, but the
- * backends never select it, and [MoshUdpEngine] starts no session.
+ * Runs the connect steps of a machine:
+ * 1. `AuthenticatingSsh`: logs in over SSH through [AndroidKeystoreKeyManager], `Password`, or a FIDO2 security
+ *    key, optionally over [ProxyJumpTunnel]. A machine with an [SshAuthMethod] that [featureFlags] does not support
+ *    fails before this phase (issue #23).
+ * 2. `BootstrappingMoshOrBridge` and `VerifyingUdpOrHello`: the backend selects the backbone
+ *    ([SshBackend.negotiateBackbone]). With [FeatureFlags.moshTransport] on, a direct Unix host with `mosh-server`
+ *    and Herdr 0.9.0 or later starts one `mosh-server` for each visible pane (`herdr terminal attach` after a UDP
+ *    gate) and returns [ActiveBackbone.MoshUdp] only after a decrypted reply and a passed attach check. When UDP is
+ *    blocked, the host lacks `mosh-server`, or a ProxyJump bastion is active, the backend selects
+ *    [ActiveBackbone.SshEndpoint] and records the reason.
+ * 3. `SyncingHerdrSnapshot`: the backend reads the Herdr snapshot and starts its poll. On [ActiveBackbone.MoshUdp],
+ *    the control poll runs each 1 s and skips `pane.read` for Mosh panes, while [moshUdpEngine] publishes frames in
+ *    the frame lock of the machine. On [ActiveBackbone.SshEndpoint], the real backend polls `herdr api snapshot` and
+ *    `pane.read` each 400 ms on persistent `sh` channels. This version does not run `herdr remote-client-bridge`.
+ * 4. Background park ([setSurfaceLease]) and network changes ([onNetworkAvailable] and [onNetworkLost]). When the
+ *    surface lease turns off, Mosh sessions park (and detach after 3 minutes), the SSH poll pauses, and the agent
+ *    watch monitors agent status changes (issue #53). On a network change, Mosh sockets bind to the new `Network`,
+ *    and the SSH control lane of a Mosh machine uses lazy reconnect states (`NetworkSettle`, `LossHold`, `Dormant`).
  *
  * The manager keeps the connection state. [backend] does the work that uses the connection to the machine.
  *
  * After a connect, the backend reconnects on its own when the session closes, and sends the events of its loop to
- * the manager ([SessionEvents]). The manager shows [RoamingStatus.RoamingReconnect] during the loop. After a
- * reconnect, it sets the surface lease again. While the lease is on, it also reads the surface again. Then it sends
- * the queued prompts. When the loop stops for the user, the manager puts the cause in [SshStateManager.needsUser]
- * and marks the machine disconnected.
+ * the manager ([SessionEvents]). On [ActiveBackbone.SshEndpoint], the manager shows [RoamingStatus.RoamingReconnect]
+ * during the loop, restores the surface lease after a reconnect, reads the surface again while the lease is on, and
+ * sends the queued prompts. On [ActiveBackbone.MoshUdp], Mosh sessions continue while the SSH control lane is
+ * offline, and `NeedsUser` releases only the control lane.
  *
  * [timeSource] measures the interval between two network checks of a machine. A test gives a source with virtual
  * time. [promptScope] sends the queued prompts after a network check, so that a slow prompt does not stop the next
