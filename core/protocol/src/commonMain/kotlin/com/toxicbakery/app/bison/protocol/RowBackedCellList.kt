@@ -1,6 +1,14 @@
 package com.toxicbakery.app.bison.protocol
 
 /**
+ * Wraps [rows] as an immutable row-backed [List] of [CellData] for [FrameData].
+ *
+ * The caller must not modify [rows] or any row array after this call.
+ */
+fun rowBackedCellList(width: Int, height: Int, rows: Array<Array<CellData>>): List<CellData> =
+    RowBackedCellList.fromRows(width, height, rows)
+
+/**
  * Immutable row-backed [List] of [CellData] for [FrameData].
  *
  * Unchanged rows share their row arrays across frames. Partial updates clone only the rows that change.
@@ -271,6 +279,17 @@ internal class RowBackedCellList private constructor(
                     }
                 }
             }
+            return RowBackedCellList(safeWidth, safeHeight, rows, blankRow)
+        }
+
+        fun fromRows(width: Int, height: Int, rows: Array<Array<CellData>>): RowBackedCellList {
+            val safeWidth = width.coerceAtLeast(0)
+            val safeHeight = height.coerceAtLeast(0)
+            if (safeWidth == 0 || safeHeight == 0) {
+                return RowBackedCellList(safeWidth, safeHeight, emptyArray(), emptyArray())
+            }
+            require(rows.size == safeHeight) { "Row count ${rows.size} does not match height $safeHeight." }
+            val blankRow = Array(safeWidth) { CellData.EMPTY }
             return RowBackedCellList(safeWidth, safeHeight, rows, blankRow)
         }
 

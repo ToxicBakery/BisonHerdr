@@ -396,4 +396,75 @@ class ProtocolTest {
         )
         assertEquals(ClientPaneInputEvent.KeyChord("ctrl+a"), legacyChord)
     }
+
+    @Test
+    fun herdrLimitsMatchesSerializedPasteRequestBytesAndBoundary() {
+        assertEquals(1_048_576, HerdrLimits.MAX_REQUEST_BYTES)
+        assertFalse(HerdrLimits.exceedsRequestLimit(HerdrLimits.MAX_REQUEST_BYTES))
+        assertTrue(HerdrLimits.exceedsRequestLimit(HerdrLimits.MAX_REQUEST_BYTES + 1))
+
+        val samples = listOf(
+            "",
+            "hello world",
+            "line1\nline2\t\"quoted\"\\slash\r\b\u000C",
+            "\u0000\u0001\u0002\u001B[201~\u001F",
+            "café 日本語 🦬",
+        )
+        for (sample in samples) {
+            val request = HerdrRpcBuilder.paneSendInput(
+                paneId = "w1:p1",
+                text = sample,
+                keys = emptyList(),
+                requestId = HerdrLimits.MAX_PASTE_REQUEST_ID,
+            )
+            val expectedBytes = HerdrRpcBuilder.toNdjsonLine(request).trimEnd('\n').encodeToByteArray().size
+            assertEquals(expectedBytes, HerdrLimits.pasteRequestLineBytes("w1:p1", sample), "sample=$sample")
+        }
+    }
+
+    @Test
+    fun scalePaneLayoutScalesPanesSplitsAndFallbackViewport() {
+        val snapshot = ClientShellSnapshot(focusedPaneId = "w1:p1")
+        val fallback = scalePaneLayout(snapshot, layout = null)
+        assertEquals(120, fallback.totalCols)
+        assertEquals(40, fallback.totalRows)
+        assertEquals(listOf(PaneLayoutPane("w1:p1", SurfaceRect(0u, 0u, 120u, 40u), focused = true)), fallback.panes)
+        assertNull(fallback.layout)
+
+        val layout = PaneLayoutSnapshot(
+            panes = listOf(
+                PaneLayoutPane("w1:p1", SurfaceRect(0u, 0u, 60u, 40u), focused = true),
+                PaneLayoutPane("w1:p2", SurfaceRect(60u, 0u, 60u, 40u), focused = false),
+            ),
+            splits = listOf(
+                PaneLayoutSplit(
+                    id = "s0:root",
+                    direction = PaneSurfaceSplitDirection.Vertical,
+                    ratio = 0.5f,
+                    rect = SurfaceRect(0u, 0u, 120u, 40u),
+                ),
+            ),
+        )
+        val scaled = scalePaneLayout(snapshot, layout, viewportCols = 80, viewportRows = 20)
+        assertEquals(80, scaled.totalCols)
+        assertEquals(20, scaled.totalRows)
+        assertEquals(120, scaled.rawTotalCols)
+        assertEquals(40, scaled.rawTotalRows)
+        assertEquals(SurfaceRect(0u, 0u, 40u, 20u), scaled.panes[0].rect)
+        assertEquals(SurfaceRect(40u, 0u, 40u, 20u), scaled.panes[1].rect)
+        assertEquals(SurfaceRect(0u, 0u, 80u, 20u), scaled.layout?.splits?.single()?.rect)
+    }
+
+    @Test
+    fun rowBackedCellListExposesRowsForFastFrameLookup() {
+        val rows = Array(2) { row ->
+            Array(3) { col -> CellData(symbol = "${row * 3 + col}") }
+        }
+        val list = rowBackedCellList(width = 3, height = 2, rows = rows)
+        val frame = FrameData(width = 3u, height = 2u, cells = list)
+        assertEquals(6, list.size)
+        assertEquals("0", frame.cellAt(0, 0)?.symbol)
+        assertEquals("5", frame.cellAt(2, 1)?.symbol)
+        assertNull(frame.cellAt(3, 0))
+    }
 }

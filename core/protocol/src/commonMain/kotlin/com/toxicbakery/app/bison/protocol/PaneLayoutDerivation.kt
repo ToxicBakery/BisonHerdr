@@ -152,6 +152,106 @@ fun PaneLayoutSnapshot.visibleLayout(zoomedPaneId: String?): PaneLayoutSnapshot 
 }
 
 /**
+ * A pane layout scaled to a target viewport grid ([totalCols] by [totalRows]).
+ *
+ * [rawPanes] keeps the pane rectangles before scale, and [panes] holds the scaled panes. [layout] holds the scaled
+ * [PaneLayoutSnapshot], or null when the caller gave no layout snapshot.
+ */
+data class ScaledPaneLayout(
+    val totalCols: Int,
+    val totalRows: Int,
+    val rawTotalCols: Int,
+    val rawTotalRows: Int,
+    val rawPanes: List<PaneLayoutPane>,
+    val panes: List<PaneLayoutPane>,
+    val layout: PaneLayoutSnapshot?,
+)
+
+private const val DEFAULT_FALLBACK_PANE_ID = "w1:p1"
+private const val DEFAULT_FALLBACK_COLS: Int = 120
+private const val DEFAULT_FALLBACK_ROWS: Int = 40
+private const val MIN_RAW_COLS = 20
+private const val MAX_RAW_COLS = 300
+private const val MIN_RAW_ROWS = 8
+private const val MAX_RAW_ROWS = 150
+
+/**
+ * Scales [rect] from a source grid of [rawTotalCols] by [rawTotalRows] to a target grid of [totalCols] by [totalRows].
+ */
+fun scaleSurfaceRect(
+    rect: SurfaceRect,
+    rawTotalCols: Int,
+    rawTotalRows: Int,
+    totalCols: Int,
+    totalRows: Int,
+): SurfaceRect {
+    if (totalCols == rawTotalCols && totalRows == rawTotalRows) return rect
+    val sx = ((rect.x.toInt() * totalCols) / rawTotalCols).coerceIn(0, totalCols - 1)
+    val sy = ((rect.y.toInt() * totalRows) / rawTotalRows).coerceIn(0, totalRows - 1)
+    val ex = (((rect.x.toInt() + rect.width.toInt()) * totalCols) / rawTotalCols).coerceIn(sx + 1, totalCols)
+    val ey = (((rect.y.toInt() + rect.height.toInt()) * totalRows) / rawTotalRows).coerceIn(sy + 1, totalRows)
+    return SurfaceRect(
+        x = sx.toUShort(),
+        y = sy.toUShort(),
+        width = (ex - sx).toUShort(),
+        height = (ey - sy).toUShort(),
+    )
+}
+
+/**
+ * Scales [layout] to a viewport of [viewportCols] by [viewportRows], or keeps the raw bounds when those values are
+ * null.
+ *
+ * When [layout] is null or has no panes, this function builds a single fallback pane from [snapshot]. Both the SSH
+ * composite frame builder and the Mosh surface composer use this function so both paths produce identical pane
+ * rectangles and split bounds.
+ */
+fun scalePaneLayout(
+    snapshot: ClientShellSnapshot,
+    layout: PaneLayoutSnapshot?,
+    viewportCols: Int? = null,
+    viewportRows: Int? = null,
+): ScaledPaneLayout {
+    val rawPanes = layout?.panes?.takeIf { it.isNotEmpty() } ?: run {
+        val fallbackPaneId = snapshot.focusedPaneId ?: snapshot.panes.firstOrNull()?.paneId ?: DEFAULT_FALLBACK_PANE_ID
+        listOf(
+            PaneLayoutPane(
+                paneId = fallbackPaneId,
+                rect = SurfaceRect(0u, 0u, DEFAULT_FALLBACK_COLS.toUShort(), DEFAULT_FALLBACK_ROWS.toUShort()),
+                focused = true,
+            ),
+        )
+    }
+
+    val rawTotalCols = rawPanes.maxOf { (it.rect.x + it.rect.width).toInt() }.coerceIn(MIN_RAW_COLS, MAX_RAW_COLS)
+    val rawTotalRows = rawPanes.maxOf { (it.rect.y + it.rect.height).toInt() }.coerceIn(MIN_RAW_ROWS, MAX_RAW_ROWS)
+    val totalCols = viewportCols?.coerceAtLeast(1) ?: rawTotalCols
+    val totalRows = viewportRows?.coerceAtLeast(1) ?: rawTotalRows
+
+    val scaledPanes = rawPanes.map { pane ->
+        val scaledRect = scaleSurfaceRect(pane.rect, rawTotalCols, rawTotalRows, totalCols, totalRows)
+        if (scaledRect == pane.rect) pane else pane.copy(rect = scaledRect)
+    }
+    val scaledLayout = layout?.copy(
+        panes = scaledPanes,
+        splits = layout.splits.map { split ->
+            val scaledRect = scaleSurfaceRect(split.rect, rawTotalCols, rawTotalRows, totalCols, totalRows)
+            if (scaledRect == split.rect) split else split.copy(rect = scaledRect)
+        },
+    )
+
+    return ScaledPaneLayout(
+        totalCols = totalCols,
+        totalRows = totalRows,
+        rawTotalCols = rawTotalCols,
+        rawTotalRows = rawTotalRows,
+        rawPanes = rawPanes,
+        panes = scaledPanes,
+        layout = scaledLayout,
+    )
+}
+
+/**
  * Pure KMP derivation of [PaneSurfaceSplit] items from a [PaneLayoutSnapshot].
  *
  * - Returns `emptyList()` when [PaneLayoutSnapshot.zoomed] is `true` (since a zoomed tab shows only
