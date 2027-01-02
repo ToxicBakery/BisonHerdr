@@ -70,6 +70,7 @@ internal class ComposeTerminalCellRenderer(
     private val fallbackSymbolLayouts: HashMap<String, Array<TextLayoutResult?>> = HashMap(64)
 
     private val scratchPath: Path = Path()
+    private val nonBlankRows: TerminalRowIndexBuffer = TerminalRowIndexBuffer(initialCapacity = 64)
     private var cachedCurlyStrokeDensityBits: Int = 0
     private var cachedCurlyStroke: Stroke = Stroke(width = 1.2f)
 
@@ -85,11 +86,25 @@ internal class ComposeTerminalCellRenderer(
         val frameHeight = frame.height.toInt()
         val cells = frame.cells
         val cellsSize = cells.size
-        val firstCol = gridFit.firstVisibleCol
-        val firstRow = gridFit.firstVisibleRow
-        val endCol = min(frameWidth, firstCol + gridFit.visibleCols)
-        val endRow = min(frameHeight, firstRow + gridFit.visibleRows)
-        if (endCol <= firstCol || endRow <= firstRow || cellsSize == 0) return
+        val firstCol = max(0, gridFit.firstVisibleCol)
+        val firstRow = max(0, gridFit.firstVisibleRow)
+        val endCol = min(frameWidth, gridFit.firstVisibleCol + gridFit.visibleCols)
+        val endRow = min(frameHeight, gridFit.firstVisibleRow + gridFit.visibleRows)
+        if (frameWidth <= 0 || endCol <= firstCol || endRow <= firstRow || cellsSize == 0) return
+
+        nonBlankRows.clear()
+        for (row in firstRow until endRow) {
+            val rowBase = row * frameWidth
+            if (rowBase >= cellsSize) break
+            val rowEndCol = min(endCol, cellsSize - rowBase)
+            if (rowEndCol <= firstCol) continue
+            if (!isTerminalRowBlank(cells, rowBase, firstCol, rowEndCol, predictiveEchoUnderlines)) {
+                nonBlankRows.add(row)
+            }
+        }
+        val nonBlankCount = nonBlankRows.count
+        if (nonBlankCount == 0) return
+        val rowIndices = nonBlankRows.rows
 
         val lut = getOrCreateColorLut(palette)
         ensureStyles(renderFontSizeSp, drawScope.density, drawScope.fontScale)
@@ -102,16 +117,13 @@ internal class ComposeTerminalCellRenderer(
         val curlyAmplitude = with(drawScope) { 1.5.dp.toPx() }
         val curlyBaselineOffset = cellHeight - with(drawScope) { 2.dp.toPx() }
 
-        for (row in firstRow until endRow) {
+        // Pass 1: Draw contiguous cell backgrounds and line decorations for all visible rows.
+        for (rowIdx in 0 until nonBlankCount) {
+            val row = rowIndices[rowIdx]
             val rowBase = row * frameWidth
-            if (rowBase >= cellsSize) break
             val rowEndCol = min(endCol, cellsSize - rowBase)
-            if (rowEndCol <= firstCol) continue
-            if (isTerminalRowBlank(cells, rowBase, firstCol, rowEndCol, predictiveEchoUnderlines)) continue
-
             val yPx = row * cellHeight
 
-            // Pass 1: Draw contiguous cell backgrounds and line decorations for this row.
             drawRowBackgroundsAndDecorations(
                 drawScope = drawScope,
                 cells = cells,
@@ -129,8 +141,15 @@ internal class ComposeTerminalCellRenderer(
                 lut = lut,
                 predictiveEchoUnderlines = predictiveEchoUnderlines,
             )
+        }
 
-            // Pass 2: Draw glyphs and box elements at exact (col * cellWidth, row * cellHeight) slots.
+        // Pass 2: Draw glyphs and box elements at exact (col * cellWidth, row * cellHeight) slots.
+        for (rowIdx in 0 until nonBlankCount) {
+            val row = rowIndices[rowIdx]
+            val rowBase = row * frameWidth
+            val rowEndCol = min(endCol, cellsSize - rowBase)
+            val yPx = row * cellHeight
+
             drawRowGlyphs(
                 drawScope = drawScope,
                 cells = cells,
@@ -150,6 +169,7 @@ internal class ComposeTerminalCellRenderer(
             asciiLayouts[styleIdx].fill(null)
         }
         fallbackSymbolLayouts.clear()
+        nonBlankRows.clear()
         cachedColorLut = null
         hasStyleCache = false
     }

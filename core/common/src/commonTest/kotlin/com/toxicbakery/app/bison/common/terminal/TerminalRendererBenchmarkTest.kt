@@ -12,7 +12,7 @@ import kotlin.time.TimeSource
 
 /**
  * Deterministic microbenchmarks for a dense 200x60 (12,000-cell) terminal frame, a 2-row
- * incremental update, and a 1-line vertical scroll.
+ * update, and a 1-line vertical scroll with direct batched glyph emission.
  */
 class TerminalRendererBenchmarkTest {
 
@@ -70,7 +70,7 @@ class TerminalRendererBenchmarkTest {
     }
 
     @Test
-    fun dense12000CellColorResolutionAndDirtyRowBenchmark() {
+    fun dense12000CellColorResolutionAndDirectBatchedEmitBenchmark() {
         val cols = 200
         val rows = 60
         val palette = BisonThemes.GruvboxDark
@@ -128,78 +128,79 @@ class TerminalRendererBenchmarkTest {
         }
         val lutColorUs = lutMark.elapsedNow().inWholeMicroseconds
 
-        // Benchmark dirty-row cache + batched glyph run assembly on 200x60 = 12,000 cells.
+        // Benchmark direct batched glyph run emission on 200x60 = 12,000 cells.
         val layout = TerminalGlyphLayout(
             cellWidthPx = 10f,
             cellHeightPx = 20f,
             ascentPx = -15f,
             descentPx = 4f,
         )
+        val tables = Array(TerminalGlyphLayout.STYLE_COUNT) { styleIdx ->
+            val font = "mono-$styleIdx"
+            TerminalStyleGlyphTable(
+                layout = layout,
+                glyphIds = IntArray(TerminalGlyphLayout.ASCII_COUNT) { it + 1 },
+                glyphFonts = Array<String?>(TerminalGlyphLayout.ASCII_COUNT) { font },
+                glyphOffsetsX = FloatArray(TerminalGlyphLayout.ASCII_COUNT) { 0.5f },
+            )
+        }
         val batch = GlyphRunBatch(cols)
-        val fp = RowFingerprintScratch()
-        val rowCache = TerminalRowCache<IntArray>(createEntry = { IntArray(1) })
+        val rowBuffer = TerminalRowIndexBuffer(rows)
 
-        fun assembleRow(rowCells: List<CellData>, rowBase: Int): Int {
-            batch.clear()
-            var glyphs = 0
-            for (col in 0 until cols) {
-                val cell = rowCells[rowBase + col]
-                if (cell.skip) continue
-                val code = cell.symbol[0].code
-                if (code in TerminalGlyphLayout.FIRST_ASCII..TerminalGlyphLayout.LAST_ASCII) {
-                    layout.appendGlyph(
-                        batch = batch,
-                        glyphId = code - TerminalGlyphLayout.FIRST_ASCII,
-                        originX = 0f,
-                        originY = 0f,
-                        colOffset = col,
-                        glyphOffsetX = 0.5f,
-                    )
-                    glyphs++
-                }
-            }
-            return glyphs
+        fun emitAll(targetFrame: FrameData): Pair<Int, Int> {
+            var totalGlyphs = 0
+            var totalBatches = 0
+            emitBatchedTerminalFrame(
+                frame = targetFrame,
+                firstCol = 0,
+                firstRow = 0,
+                endCol = cols,
+                endRow = rows,
+                cellWidthPx = 10f,
+                cellHeightPx = 20f,
+                lut = lut,
+                predictiveEchoUnderlines = true,
+                glyphBatch = batch,
+                nonBlankRows = rowBuffer,
+                drawBackgroundRect = { _, _, _, _, bgArgb -> sink += bgArgb.toLong() },
+                drawUnderline = { _, _, _, fgArgb -> sink += fgArgb.toLong() },
+                drawStrikethrough = { _, _, _, fgArgb -> sink += fgArgb.toLong() },
+                drawCurlyUnderline = { _, _, _, colorArgb -> sink += colorArgb.toLong() },
+                tableForStyle = { styleIdx -> tables[styleIdx] },
+                flushGlyphBatch = { flushed, _, fgArgb, _ ->
+                    totalGlyphs += flushed.count
+                    totalBatches++
+                    sink += fgArgb.toLong() + flushed.count
+                },
+                drawBoxHLine = { _, _, _, _, _ -> },
+                drawBoxVLine = { _, _, _, _, _ -> },
+                drawBoxRect = { _, _, _, _, _, _ -> },
+                drawFallbackSymbol = { _, _, _, _, _ -> },
+            )
+            return totalGlyphs to totalBatches
         }
 
-        // Full-frame cold pass (60 rows miss).
+        // Full-frame direct pass.
         val fullMark = clock.markNow()
-        rowCache.beginFrame(0, cols, 10f, 20f, 12f, 2f, 1f, palette, true, rows)
-        var totalSprites = 0
-        for (row in 0 until rows) {
-            val rowBase = row * cols
-            computeRowFingerprint(cells, rowBase, 0, cols, predictiveEchoUnderlines = true, out = fp)
-            val entry = rowCache.acquire(fp.hashA, fp.hashB) { holder ->
-                holder[0] = assembleRow(cells, rowBase)
-            }
-            totalSprites += entry[0]
-        }
-        val coldFrameUs = fullMark.elapsedNow().inWholeMicroseconds
-        assertEquals(cols * rows, totalSprites)
-        assertEquals(0L, rowCache.cacheHits)
-        assertEquals(rows.toLong(), rowCache.cacheMisses)
+        val (fullGlyphs, fullBatches) = emitAll(frame)
+        val fullFrameUs = fullMark.elapsedNow().inWholeMicroseconds
+        assertEquals(cols * rows, fullGlyphs)
+        assertTrue(fullBatches < fullGlyphs, "Expected batched draw calls ($fullBatches) below cell count ($fullGlyphs)")
 
-        // 2-row incremental update (rows 58 and 59 change).
+        // 2-row uniform update (rows 58 and 59 collapse to 1 batch per row).
         val updatedCells = cells.toMutableList()
         for (col in 0 until cols) {
-            updatedCells[58 * cols + col] = updatedCells[58 * cols + col].copy(symbol = "Z")
-            updatedCells[59 * cols + col] = updatedCells[59 * cols + col].copy(fg = CellData.rgbColor(255, 128, 0))
+            updatedCells[58 * cols + col] = CellData(symbol = "Z")
+            updatedCells[59 * cols + col] = CellData(symbol = "Y", fg = CellData.rgbColor(255, 128, 0))
         }
-        rowCache.resetMetrics()
+        val updatedFrame = FrameData(width = cols.toUShort(), height = rows.toUShort(), cells = updatedCells)
         val incMark = clock.markNow()
-        rowCache.beginFrame(0, cols, 10f, 20f, 12f, 2f, 1f, palette, true, rows)
-        for (row in 0 until rows) {
-            val rowBase = row * cols
-            computeRowFingerprint(updatedCells, rowBase, 0, cols, predictiveEchoUnderlines = true, out = fp)
-            val entry = rowCache.acquire(fp.hashA, fp.hashB) { holder ->
-                holder[0] = assembleRow(updatedCells, rowBase)
-            }
-            sink += entry[0]
-        }
-        val incremental2RowUs = incMark.elapsedNow().inWholeMicroseconds
-        assertEquals((rows - 2).toLong(), rowCache.cacheHits)
-        assertEquals(2L, rowCache.cacheMisses)
+        val (updatedGlyphs, updatedBatches) = emitAll(updatedFrame)
+        val updatedFrameUs = incMark.elapsedNow().inWholeMicroseconds
+        assertEquals(cols * rows, updatedGlyphs)
+        assertTrue(updatedBatches < fullBatches)
 
-        // 1-line full-screen scroll (rows 1..59 shift to 0..58, 1 new row at 59).
+        // 1-line vertical scroll.
         val scrolledCells = MutableList(cols * rows) { idx ->
             val r = idx / cols
             val c = idx % cols
@@ -209,25 +210,18 @@ class TerminalRendererBenchmarkTest {
                 CellData(symbol = "+", fg = CellData.indexedColor(42))
             }
         }
-        rowCache.resetMetrics()
+        val scrolledFrame = FrameData(width = cols.toUShort(), height = rows.toUShort(), cells = scrolledCells)
         val scrollMark = clock.markNow()
-        rowCache.beginFrame(0, cols, 10f, 20f, 12f, 2f, 1f, palette, true, rows)
-        for (row in 0 until rows) {
-            val rowBase = row * cols
-            computeRowFingerprint(scrolledCells, rowBase, 0, cols, predictiveEchoUnderlines = true, out = fp)
-            val entry = rowCache.acquire(fp.hashA, fp.hashB) { holder ->
-                holder[0] = assembleRow(scrolledCells, rowBase)
-            }
-            sink += entry[0]
-        }
-        val scroll1LineUs = scrollMark.elapsedNow().inWholeMicroseconds
-        assertEquals((rows - 1).toLong(), rowCache.cacheHits)
-        assertEquals(1L, rowCache.cacheMisses)
+        val (scrollGlyphs, scrollBatches) = emitAll(scrolledFrame)
+        val scrollFrameUs = scrollMark.elapsedNow().inWholeMicroseconds
+        assertEquals(cols * rows, scrollGlyphs)
+        assertTrue(scrollBatches < scrollGlyphs)
 
         println(
             "TerminalRendererBenchmark (200x60=12000 cells): " +
                 "colorLegacy=${legacyColorUs}us colorLut=${lutColorUs}us " +
-                "coldFrame=${coldFrameUs}us inc2Row=${incremental2RowUs}us scroll1Line=${scroll1LineUs}us sink=$sink",
+                "directFull=${fullFrameUs}us directUpdate=${updatedFrameUs}us directScroll=${scrollFrameUs}us " +
+                "batches=$fullBatches sink=$sink",
         )
         assertTrue(sink != 0L)
     }
