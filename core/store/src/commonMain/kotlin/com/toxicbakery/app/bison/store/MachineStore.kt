@@ -79,6 +79,16 @@ class MachineStore(
      */
     val restoredFromBackup: StateFlow<Boolean> = _restoredFromBackup.asStateFlow()
 
+    private val _installId = MutableStateFlow<String?>(null)
+
+    /**
+     * The install identifier from [DEVICE_MARKER_FILE_NAME] in [noBackupStoreIOProvider], or null before the initial
+     * load ends or when [noBackupStoreIOProvider] is null.
+     */
+    val installId: StateFlow<String?> = _installId.asStateFlow()
+
+    private val fallbackInstallId: String by lazy { newDeviceId() }
+
     init {
         scope.launch {
             loadMachinesFromDisk()
@@ -90,6 +100,15 @@ class MachineStore(
      */
     suspend fun awaitLoaded() {
         initialLoad.await()
+    }
+
+    /**
+     * Suspends until the initial disk read ends and returns the install identifier from [DEVICE_MARKER_FILE_NAME].
+     * When [noBackupStoreIOProvider] is null, this function returns a stable random identifier for this store instance.
+     */
+    suspend fun awaitInstallId(): String {
+        initialLoad.await()
+        return _installId.value ?: fallbackInstallId
     }
 
     /**
@@ -295,17 +314,42 @@ class MachineStore(
     }
 
     /**
-     * Does the first-start steps when [noBackupStoreIOProvider] has no device marker, and then writes the marker.
-     * Call it while [mutex] is held.
+     * Reads [DEVICE_MARKER_FILE_NAME] as the install identifier when it exists. When the marker is absent, does the
+     * first-start steps and writes a new marker. Call it while [mutex] is held.
      */
     private fun runFirstStartSteps(machinesFileExists: Boolean) {
         val markerStore = noBackupStoreIOProvider ?: return
-        if (markerStore.exists(DEVICE_MARKER_FILE_NAME)) return
+        if (markerStore.exists(DEVICE_MARKER_FILE_NAME)) {
+            val existing = try {
+                markerStore.readText(DEVICE_MARKER_FILE_NAME)?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.e(e) { "Could not read $DEVICE_MARKER_FILE_NAME." }
+                null
+            }
+            if (existing != null) {
+                _installId.value = existing
+                return
+            }
+            val repaired = newDeviceId()
+            _installId.value = repaired
+            try {
+                markerStore.writeAtomic(DEVICE_MARKER_FILE_NAME, repaired)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.e(e) { "Could not repair $DEVICE_MARKER_FILE_NAME." }
+            }
+            return
+        }
         // An earlier version can have put a plain-text password into a corrupt copy.
         storeIOProvider.deleteCorruptCopies(MACHINES_FILE_NAME)
         _restoredFromBackup.value = machinesFileExists
+        val created = newDeviceId()
+        _installId.value = created
         try {
-            markerStore.writeAtomic(DEVICE_MARKER_FILE_NAME, newDeviceId())
+            markerStore.writeAtomic(DEVICE_MARKER_FILE_NAME, created)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

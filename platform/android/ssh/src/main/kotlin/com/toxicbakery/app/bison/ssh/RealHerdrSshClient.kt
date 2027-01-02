@@ -47,6 +47,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.ArrayDeque
 import java.util.Properties
@@ -56,6 +57,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
@@ -82,6 +84,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
@@ -318,11 +321,21 @@ internal class RealHerdrSshClient(
         }
     }
 
+    /** The output and exit status of one `exec` channel command on a remote host. */
+    internal data class OneShotExecResult(
+        val stdout: String,
+        val stderr: String,
+        val exitStatus: Int,
+    )
+
     /**
      * Opens the sockets of the sessions. [localNetworkGuard] gives the address before the socket opens, and the error
-     * of a failed connect.
+     * of a failed connect. [onSocketConnected] receives the resolved peer IP address of the connected socket.
      */
-    private class LowLatencySocketFactory(private val localNetworkGuard: LocalNetworkGuard) : SocketFactory {
+    private class LowLatencySocketFactory(
+        private val localNetworkGuard: LocalNetworkGuard,
+        private val onSocketConnected: (String) -> Unit = {},
+    ) : SocketFactory {
         override fun createSocket(host: String, port: Int): Socket {
             val address = localNetworkGuard.socketAddressFor(host, port)
             val socket = Socket()
@@ -331,6 +344,10 @@ internal class RealHerdrSshClient(
                 socket.keepAlive = true
                 val _ = runCatching { socket.trafficClass = IPTOS_LOWDELAY }
                 socket.connect(address, SOCKET_CONNECT_TIMEOUT_MS)
+                val peerIp = (socket.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress
+                    ?: socket.inetAddress?.hostAddress
+                    ?: address.address?.hostAddress
+                if (peerIp != null) onSocketConnected(peerIp)
             } catch (error: IOException) {
                 val _ = runCatching { socket.close() }
                 throw localNetworkGuard.connectFailure(address, KnownHost.formatHostPort(host, port), error)
@@ -381,6 +398,9 @@ internal class RealHerdrSshClient(
     /** The id of each open target session. Each new session gets a new id. See [LivenessResult.Dead]. */
     private val sessionIds = ConcurrentHashMap<Session, Long>()
     private val sessionIdCounter = AtomicLong(1L)
+
+    /** The peer IP address of each direct target SSH socket. A bastion session has no entry. */
+    private val sessionPeerIps = ConcurrentHashMap<Session, String>()
 
     /** Receives the events of the reconnect loops. [RealSshBackend.setSessionEvents] sets it. */
     @Volatile
@@ -617,6 +637,68 @@ internal class RealHerdrSshClient(
             )
         }
     }
+
+    /**
+     * Runs [script] on one new `exec` channel of [machine] and returns its stdout, stderr, and exit status.
+     *
+     * This function never retries on a different worker. It disconnects the channel on cancellation or after
+     * [timeout].
+     */
+    internal suspend fun execOneShot(
+        machine: HostMachine,
+        route: ResolvedSshRoute,
+        script: String,
+        timeout: Duration = ONE_SHOT_EXEC_TIMEOUT,
+    ): OneShotExecResult = withContext(Dispatchers.IO) {
+        val session = getOrOpenSession(machine, route)
+        val deadline = TimeSource.Monotonic.markNow() + timeout
+        val channel = session.openChannel("exec") as ChannelExec
+        val stdoutOut = ByteArrayOutputStream()
+        val stderrOut = ByteArrayOutputStream()
+        channel.setCommand(script)
+        channel.setErrStream(stderrOut)
+        val stdout = channel.inputStream
+        try {
+            channel.connect(remainingMs(deadline))
+            val buffer = ByteArray(ONE_SHOT_READ_BUFFER_BYTES)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val available = stdout.available()
+                if (available > 0) {
+                    val read = stdout.read(buffer, 0, min(available, buffer.size))
+                    if (read > 0) stdoutOut.write(buffer, 0, read)
+                    continue
+                }
+                if (channel.isClosed) {
+                    // Read all bytes that JSch kept in the buffer before EOF.
+                    while (true) {
+                        val read = stdout.read(buffer)
+                        if (read <= 0) break
+                        stdoutOut.write(buffer, 0, read)
+                    }
+                    break
+                }
+                if (deadline.hasPassedNow()) {
+                    throw IOException("The remote command timed out after $timeout.")
+                }
+                delay(ONE_SHOT_POLL_INTERVAL_MS)
+            }
+            OneShotExecResult(
+                stdout = stdoutOut.toString(Charsets.UTF_8.name()),
+                stderr = stderrOut.toString(Charsets.UTF_8.name()),
+                exitStatus = channel.exitStatus,
+            )
+        } finally {
+            val _ = runCatching { channel.disconnect() }
+        }
+    }
+
+    /**
+     * Returns the resolved peer IP address of the open direct SSH socket of [machineId], or null when no direct
+     * session is open (for example when the route uses a ProxyJump bastion).
+     */
+    internal fun peerIpAddress(machineId: String): String? =
+        liveSession(machineId)?.let(sessionPeerIps::get)
 
     /**
      * Runs the shell [command] on [machine] and returns its standard output. The call opens the session when
@@ -3100,6 +3182,7 @@ internal class RealHerdrSshClient(
     private fun closeSessions(machineId: String) {
         sessions.remove(machineId)?.let { session ->
             sessionIds.remove(session)
+            sessionPeerIps.remove(session)
             val _ = runCatching { session.disconnect() }
         }
         bastionSessions.remove(machineId)?.let { val _ = runCatching { it.disconnect() } }
@@ -3215,8 +3298,12 @@ internal class RealHerdrSshClient(
             port = route.targetPort,
         )
         if (bastion == null) {
-            session.setSocketFactory(socketFactory)
+            var connectedPeerIp: String? = null
+            session.setSocketFactory(
+                LowLatencySocketFactory(localNetworkGuard) { peerIp -> connectedPeerIp = peerIp },
+            )
             knownHostsRepository.connect(session, SOCKET_CONNECT_TIMEOUT_MS)
+            connectedPeerIp?.let { peerIp -> sessionPeerIps[session] = peerIp }
         } else {
             val proxy = BastionChannelProxy(bastion, route.bastionAddress)
             session.setProxy(proxy)
@@ -3718,6 +3805,7 @@ internal class RealHerdrSshClient(
             val tId = obj["tab_id"]?.jsonPrimitive?.content ?: effectiveTabId.orEmpty()
             val label = obj["label"]?.jsonPrimitive?.content ?: id
             val cwd = obj["cwd"]?.jsonPrimitive?.content.orEmpty()
+            val terminalId = obj["terminal_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             ClientShellPane(
                 paneId = id,
                 workspaceId = wsId,
@@ -3725,6 +3813,7 @@ internal class RealHerdrSshClient(
                 label = label,
                 cwd = cwd,
                 focused = obj["focused"]?.jsonPrimitive?.booleanOrNull ?: (id == serverFocusedPaneId),
+                terminalId = terminalId,
             )
         }
 
@@ -4410,8 +4499,11 @@ internal class RealHerdrSshClient(
         internal const val AGENT_ALERT_LOG_TAG = "AgentAlert"
 
         /** Puts the common install places of `herdr` at the start of the `PATH` of a remote command. */
-        private const val REMOTE_PATH_EXPORT =
+        internal const val REMOTE_PATH_EXPORT =
             "export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:/usr/local/bin:\$PATH\""
+        private val ONE_SHOT_EXEC_TIMEOUT: Duration = 30.seconds
+        private const val ONE_SHOT_POLL_INTERVAL_MS = 5L
+        private const val ONE_SHOT_READ_BUFFER_BYTES = 4096
         private const val LIVENESS_POLL_INTERVAL_MS = 10L
         private const val PTY_ECHO_SETTLE_DELAY_MS = 18L
         private const val OPTIMISTIC_ECHO_TTL_MS = 1_500L

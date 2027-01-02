@@ -3884,7 +3884,6 @@ HSPLcom/toxicbakery/app/bison/protocol/HerdrRpcBuilder;->worktreeCreate$default(
 HSPLcom/toxicbakery/app/bison/protocol/HerdrRpcBuilder;->worktreeCreate(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Lcom/toxicbakery/app/bison/protocol/ClientShellEndpointRequest;
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;-><clinit>()V
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;-><init>()V
-HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->buildTabletHerdrConfigToml()Ljava/lang/String;
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->isClientShellSupportedMethod(Ljava/lang/String;)Z
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->isFocusRpcRequiringApiSocketInMoshMode(Ljava/lang/String;)Z
 HSPLcom/toxicbakery/app/bison/protocol/MoshBootstrapConfig;->parseMoshConnectLine(Ljava/lang/String;)Lcom/toxicbakery/app/bison/protocol/MoshConnectInfo;
@@ -5408,7 +5407,6 @@ HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->access$negotiateBackbone
 HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->access$startControlSidebandAndSeedSnapshot(Lcom/toxicbakery/app/bison/ssh/SshTransportManager;Lcom/toxicbakery/app/bison/model/HostMachine;Lcom/toxicbakery/app/bison/model/ActiveBackbone;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->applyFocusRpcMutation(Ljava/lang/String;Lcom/toxicbakery/app/bison/protocol/ClientShellEndpointRequest;Z)V
 HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->authenticateSshSession(Lcom/toxicbakery/app/bison/model/HostMachine;Lcom/toxicbakery/app/bison/ssh/ResolvedSshRoute;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->buildMoshServerBootstrapCommand(Lcom/toxicbakery/app/bison/model/HostMachine;)Ljava/lang/String;
 HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->buildSshApiBridgeCommand()Ljava/lang/String;
 HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->buildTwoPaneLayoutSnapshot(Ljava/lang/String;)Lcom/toxicbakery/app/bison/protocol/PaneLayoutSnapshot;
 HSPLcom/toxicbakery/app/bison/ssh/SshTransportManager;->connect$default(Lcom/toxicbakery/app/bison/ssh/SshTransportManager;Ljava/lang/String;Lcom/toxicbakery/app/bison/model/HostMachine;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;

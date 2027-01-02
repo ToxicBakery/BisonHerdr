@@ -174,6 +174,7 @@ data class ClientShellPane(
     @SerialName("foreground_cwd") val foregroundCwd: String? = null,
     val focused: Boolean = false,
     @SerialName("right_click_passthrough") val rightClickPassthrough: Boolean = false,
+    @SerialName("terminal_id") val terminalId: String? = null,
 ) {
     val id: String get() = paneId
 }

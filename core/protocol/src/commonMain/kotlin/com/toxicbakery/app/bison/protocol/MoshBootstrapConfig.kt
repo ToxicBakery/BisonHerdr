@@ -3,21 +3,27 @@ package com.toxicbakery.app.bison.protocol
 import kotlinx.serialization.Serializable
 
 /**
- * Parsed UDP port and 128-bit AES-OCB session key from `mosh-server`'s `MOSH CONNECT <port> <key>` banner.
+ * The UDP port, 128-bit AES-OCB session key, optional pane identifier, and optional server PID from
+ * `mosh-server` output (`MOSH CONNECT <port> <key>` and `[mosh-server detached, pid = <pid>]`).
  */
 @Serializable
 data class MoshConnectInfo(
     val udpPort: Int,
     val sessionKey: String,
+    val paneId: String? = null,
+    val pid: Long? = null,
 )
 
 /**
- * Mosh UDP bootstrap parser, ephemeral tablet `HERDR_CONFIG_PATH` generator, and
- * sideband routing rules against unmodified upstream Herdr servers.
+ * Mosh UDP banner parser and sideband rules for unmodified upstream Herdr servers.
  */
 object MoshBootstrapConfig {
 
-    private val MOSH_CONNECT_REGEX = Regex("""MOSH\s+CONNECT\s+(\d{1,5})\s+([A-Za-z0-9/+_=.-]+)""")
+    /** Prefix of each tagged pane output line emitted by the Mosh start script. */
+    const val PANE_TAG_PREFIX: String = "BISON_PANE"
+
+    private val MOSH_CONNECT_REGEX = Regex("""^MOSH\s+CONNECT\s+(\d{1,5})\s+([A-Za-z0-9/+_=.-]+)$""")
+    private val DETACHED_PID_REGEX = Regex("""^\[mosh-server detached, pid = (\d+)]$""")
 
     private val FOCUS_METHODS_REQUIRING_API_SOCKET_IN_MOSH_MODE = setOf(
         "workspace.focus",
@@ -75,41 +81,93 @@ object MoshBootstrapConfig {
     )
 
     /**
-     * Parses `MOSH CONNECT <udp_port> <base64_aes_ocb_key>` from `mosh-server` stdout.
+     * Parses `MOSH CONNECT <udp_port> <base64_aes_ocb_key>` and `[mosh-server detached, pid = <pid>]` from
+     * `mosh-server` output.
      */
-    fun parseMoshConnectLine(output: String): MoshConnectInfo? {
-        for (line in output.lineSequence()) {
-            val match = MOSH_CONNECT_REGEX.find(line.trim()) ?: continue
-            val port = match.groupValues[1].toIntOrNull() ?: continue
-            val key = match.groupValues[2].trim()
-            if (port in 1..65535 && key.isNotEmpty()) {
-                return MoshConnectInfo(udpPort = port, sessionKey = key)
+    fun parseMoshConnectLine(output: String): MoshConnectInfo? =
+        parseMoshConnectLine(output = output, paneTag = null)
+
+    /**
+     * Parses `MOSH CONNECT <udp_port> <base64_aes_ocb_key>` and `[mosh-server detached, pid = <pid>]` from
+     * `mosh-server` output.
+     *
+     * When [paneTag] is non-null, reads only lines prefixed with that pane tag (`BISON_PANE\t<paneTag>\t<line>` or
+     * `<paneTag>\t<line>`). When [paneTag] is null, reads untagged lines or the first tagged connect line.
+     */
+    fun parseMoshConnectLine(output: String, paneTag: String?): MoshConnectInfo? {
+        var foundPort: Int? = null
+        var foundKey: String? = null
+        var foundPaneId: String? = paneTag
+        var foundPid: Long? = null
+
+        for (rawLine in output.lineSequence()) {
+            val (lineTag, payload) = splitPaneTag(rawLine)
+            if (paneTag != null && lineTag != paneTag) continue
+            if (paneTag == null && foundPaneId != null && lineTag != null && lineTag != foundPaneId) continue
+            val trimmed = payload.trim()
+            if (foundPort == null) {
+                val connect = MOSH_CONNECT_REGEX.matchEntire(trimmed)
+                if (connect != null) {
+                    val port = connect.groupValues[1].toIntOrNull()
+                    val key = connect.groupValues[2].trim()
+                    if (port != null && port in 1..65535 && key.isNotEmpty()) {
+                        foundPort = port
+                        foundKey = key
+                        if (foundPaneId == null) foundPaneId = lineTag
+                    }
+                    continue
+                }
+            }
+            if (foundPid == null) {
+                val detached = DETACHED_PID_REGEX.matchEntire(trimmed)
+                if (detached != null && (paneTag != null || foundPaneId == null || lineTag == foundPaneId)) {
+                    foundPid = detached.groupValues[1].toLongOrNull()
+                }
             }
         }
-        return null
+
+        val port = foundPort ?: return null
+        val key = foundKey ?: return null
+        return MoshConnectInfo(
+            udpPort = port,
+            sessionKey = key,
+            paneId = foundPaneId,
+            pid = foundPid,
+        )
     }
 
     /**
-     * Builds the ephemeral tablet `config.toml` passed via `HERDR_CONFIG_PATH` when launching
-     * `herdr` inside `mosh-server` so unmodified `herdr` hides its TUI chrome, sidebar, and
-     * inner ASCII borders while Compose draws them. The Mosh path is planned (issue #22), and no app code uses this
-     * config in this version.
+     * Groups the tagged output lines of a multi-pane start script by pane identifier. Untagged lines are ignored.
      */
-    fun buildTabletHerdrConfigToml(): String =
-        """
-        onboarding = false
+    fun splitTaggedPaneLines(output: String): Map<String, List<String>> {
+        val grouped = LinkedHashMap<String, MutableList<String>>()
+        for (rawLine in output.lineSequence()) {
+            val (tag, payload) = splitPaneTag(rawLine)
+            if (tag == null) continue
+            grouped.getOrPut(tag) { mutableListOf() }.add(payload)
+        }
+        return grouped
+    }
 
-        [ui]
-        sidebar_start_collapsed = true
-        sidebar_collapsed_mode = "hidden"
-        mobile_width_threshold = 0
-        hide_tab_bar_when_single_tab = true
-        tab_bar_position = "top"
-        pane_borders = "off"
-        pane_outer_borders = false
-        pane_scrollbars = false
-        pane_gaps = false
-        """.trimIndent() + "\n"
+    /**
+     * Splits a tagged line (`BISON_PANE\t<paneId>\t<payload>` or `<paneId>\t<payload>`) into its pane tag and payload.
+     * Returns `(null, line)` when [line] has no pane tag.
+     */
+    internal fun splitPaneTag(line: String): Pair<String?, String> {
+        val cleaned = line.trimEnd('\r')
+        val firstTab = cleaned.indexOf('\t')
+        if (firstTab <= 0) return null to cleaned
+        val firstPart = cleaned.substring(0, firstTab)
+        if (firstPart == PANE_TAG_PREFIX) {
+            val secondTab = cleaned.indexOf('\t', startIndex = firstTab + 1)
+            if (secondTab <= firstTab + 1) return null to cleaned
+            val tag = cleaned.substring(firstTab + 1, secondTab)
+            val payload = cleaned.substring(secondTab + 1)
+            return tag to payload
+        }
+        val payload = cleaned.substring(firstTab + 1)
+        return firstPart to payload
+    }
 
     /**
      * Returns `true` when [method] is a focus/navigation RPC that must be routed over
