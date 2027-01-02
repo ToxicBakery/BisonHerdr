@@ -245,14 +245,29 @@ class HerdrCommandTest {
 
     @Test
     fun theMoshStartCommandQuotesTheSessionName() {
-        val prefix = "command -v mosh-server >/dev/null 2>&1 && mosh-server new -s -c 256 -l LANG=en_US.UTF-8 " +
-            "-p 60000:61000 -- env HERDR_CONFIG_PATH=/tmp/herdr-bison-tablet.toml "
-
-        assertEquals(
-            prefix + "herdr --session 'it'\\''s'",
-            SshTransportManager.buildMoshServerBootstrapCommand(machine(sessionName = "it's")),
+        val pane = MoshPaneTarget(paneId = "w1:p1", terminalId = "term-1", columns = 80, rows = 24)
+        val quotedScript = MoshBootstrap.buildStartScript(
+            machine = machine(sessionName = "it's"),
+            panes = listOf(pane),
+            installId = "install-1",
+            stopAllExisting = true,
         )
-        assertEquals(prefix + "herdr", SshTransportManager.buildMoshServerBootstrapCommand(machine(sessionName = null)))
+        val expectedQuotedGate = HerdrCommand.shellQuote(
+            "IFS= read -r _ && exec herdr --session 'it'\\''s' terminal attach term-1",
+        )
+        assertTrue(quotedScript.contains("-- sh -c $expectedQuotedGate"))
+
+        val defaultScript = MoshBootstrap.buildStartScript(
+            machine = machine(sessionName = null),
+            panes = listOf(pane),
+            installId = "install-1",
+            stopAllExisting = true,
+        )
+        val expectedDefaultGate = HerdrCommand.shellQuote(
+            "IFS= read -r _ && exec herdr terminal attach term-1",
+        )
+        assertTrue(defaultScript.contains("-- sh -c $expectedDefaultGate"))
+        assertFalse(defaultScript.contains("--takeover"))
     }
 
     /** Returns [output] for a batch with the snapshot command, and no output for a different batch. */

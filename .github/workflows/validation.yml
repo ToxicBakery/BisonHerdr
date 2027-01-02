@@ -179,15 +179,14 @@ jobs:
         if: matrix.target == 'jvm'
         run: ./gradlew -p composite test --rerun --no-daemon --stacktrace -Dorg.gradle.console=plain
 
-      # The jvm target runs the :core:mosh tests against a real mosh-server.
+      # Both targets run tests against a real mosh-server (:core:mosh on jvm and :platform:android:ssh on android).
       - name: Install mosh
-        if: matrix.target == 'jvm'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mosh
 
       - name: Build ${{ matrix.target }}
         env:
           # With the value 1, a real mosh-server test fails when mosh-server is absent. It does not skip.
-          BISON_REQUIRE_MOSH: ${{ matrix.target == 'jvm' && '1' || '0' }}
+          BISON_REQUIRE_MOSH: '1'
         run: ./gradlew ${{ matrix.tasks }} --stacktrace -Dorg.gradle.console=plain
 
       # The console gives only the name of a failed test. The reports hold the message and the

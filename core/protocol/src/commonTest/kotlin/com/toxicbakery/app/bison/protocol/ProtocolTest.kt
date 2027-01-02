@@ -306,26 +306,52 @@ class ProtocolTest {
     }
 
     @Test
-    fun moshBootstrapConfigParsesConnectBannerAndGeneratesCleanTabletConfig() {
+    fun moshBootstrapConfigParsesUntaggedAndTaggedConnectBannersAndTerminalId() {
         val banner = """
             Warning: Permanently added '100.64.0.12' (ED25519) to the list of known hosts.
 
             MOSH CONNECT 60004 4k9X2vL8pQ1mN7zR3wT6yA
             mosh-server (mosh 1.4.0) [build mosh 1.4.0]
+            [mosh-server detached, pid = 4242]
         """.trimIndent()
 
         val parsed = MoshBootstrapConfig.parseMoshConnectLine(banner)
         assertNotNull(parsed)
         assertEquals(60004, parsed.udpPort)
         assertEquals("4k9X2vL8pQ1mN7zR3wT6yA", parsed.sessionKey)
+        assertNull(parsed.paneId)
+        assertEquals(4242L, parsed.pid)
         assertNull(MoshBootstrapConfig.parseMoshConnectLine("no mosh connect here"))
 
-        val configToml = MoshBootstrapConfig.buildTabletHerdrConfigToml()
-        assertTrue(configToml.contains("onboarding = false"))
-        assertTrue(configToml.contains("""pane_borders = "off""""))
-        assertTrue(configToml.contains("pane_outer_borders = false"))
-        assertTrue(configToml.contains("pane_scrollbars = false"))
-        assertTrue(configToml.contains("pane_gaps = false"))
+        val taggedBatch = """
+            ${MoshBootstrapConfig.PANE_TAG_PREFIX}	w1:p1	MOSH CONNECT 60001 AAAAAAAAAAAAAAAAAAAAAA
+            ${MoshBootstrapConfig.PANE_TAG_PREFIX}	w1:p1	[mosh-server detached, pid = 1001]
+            ${MoshBootstrapConfig.PANE_TAG_PREFIX}	w1:p2	mosh-server needs a UTF-8 native locale to run.
+            ${MoshBootstrapConfig.PANE_TAG_PREFIX}	w1:p3	[mosh-server detached, pid = 1003]
+            ${MoshBootstrapConfig.PANE_TAG_PREFIX}	w1:p3	MOSH CONNECT 60003 BBBBBBBBBBBBBBBBBBBBBB
+        """.trimIndent()
+
+        val pane1 = MoshBootstrapConfig.parseMoshConnectLine(taggedBatch, paneTag = "w1:p1")
+        assertNotNull(pane1)
+        assertEquals(60001, pane1.udpPort)
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAA", pane1.sessionKey)
+        assertEquals("w1:p1", pane1.paneId)
+        assertEquals(1001L, pane1.pid)
+
+        assertNull(MoshBootstrapConfig.parseMoshConnectLine(taggedBatch, paneTag = "w1:p2"))
+
+        val pane3 = MoshBootstrapConfig.parseMoshConnectLine(taggedBatch, paneTag = "w1:p3")
+        assertNotNull(pane3)
+        assertEquals(60003, pane3.udpPort)
+        assertEquals("BBBBBBBBBBBBBBBBBBBBBB", pane3.sessionKey)
+        assertEquals("w1:p3", pane3.paneId)
+        assertEquals(1003L, pane3.pid)
+
+        val paneJson = """
+            {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","terminal_id":"term-abc-123","focused":true}
+        """.trimIndent()
+        val decodedPane = json.decodeFromString<ClientShellPane>(paneJson)
+        assertEquals("term-abc-123", decodedPane.terminalId)
 
         assertTrue(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("workspace.focus"))
         assertTrue(MoshBootstrapConfig.isFocusRpcRequiringApiSocketInMoshMode("tab.focus"))

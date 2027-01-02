@@ -20,6 +20,7 @@ kotlin {
 
 dependencies {
     implementation(projects.core.model)
+    implementation(projects.core.mosh)
     implementation(projects.core.protocol)
     implementation(projects.core.ssh)
     implementation(projects.core.store)
@@ -44,4 +45,21 @@ dependencies {
     androidTestImplementation(libs.androidx.testExt.junit)
     androidTestImplementation(libs.kotlin.test)
     androidTestImplementation(libs.kotlin.testJunit)
+}
+
+// The real mosh-server tests skip when mosh-server is absent, and fail when BISON_REQUIRE_MOSH is 1. The variable
+// and the path of mosh-server on the PATH are inputs. Thus a run never uses a cached result of a run that skipped
+// for a different reason.
+tasks.withType<Test>().configureEach {
+    inputs.property("bisonRequireMosh", providers.environmentVariable("BISON_REQUIRE_MOSH").orElse(""))
+    inputs.property(
+        "moshServerPath",
+        providers.environmentVariable("PATH").orElse("").map { path ->
+            path.split(File.pathSeparator)
+                .map { directory -> File(directory, "mosh-server") }
+                .firstOrNull { file -> file.isFile && file.canExecute() }
+                ?.absolutePath
+                .orEmpty()
+        },
+    )
 }

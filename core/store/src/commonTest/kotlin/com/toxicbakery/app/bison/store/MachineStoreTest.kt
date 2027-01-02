@@ -396,4 +396,46 @@ class MachineStoreTest {
         assertEquals(3, writeCount)
         assertNull(store.getMachine("workbox"))
     }
+
+    @Test
+    fun installIdReadsExistingMarkerGeneratesOnFirstStartAndFallsBackWithoutMarkerStore() = runTest {
+        val existingNoBackup = InMemoryStoreIOProvider(mapOf(MachineStore.DEVICE_MARKER_FILE_NAME to "  0a1b2c3d \n"))
+        val existingStore = MachineStore(
+            storeIOProvider = InMemoryStoreIOProvider(),
+            dispatcher = UnconfinedTestDispatcher(testScheduler),
+            noBackupStoreIOProvider = existingNoBackup,
+        )
+        assertEquals("0a1b2c3d", existingStore.awaitInstallId())
+        assertEquals("0a1b2c3d", existingStore.installId.value)
+
+        val freshNoBackup = InMemoryStoreIOProvider()
+        val freshStore = MachineStore(
+            storeIOProvider = InMemoryStoreIOProvider(),
+            dispatcher = UnconfinedTestDispatcher(testScheduler),
+            noBackupStoreIOProvider = freshNoBackup,
+        )
+        val created = freshStore.awaitInstallId()
+        assertTrue(created.isNotBlank())
+        assertEquals(created, freshStore.installId.value)
+        assertEquals(created, freshNoBackup.textAt(MachineStore.DEVICE_MARKER_FILE_NAME))
+
+        val blankNoBackup = InMemoryStoreIOProvider(mapOf(MachineStore.DEVICE_MARKER_FILE_NAME to "   \n"))
+        val repairedStore = MachineStore(
+            storeIOProvider = InMemoryStoreIOProvider(),
+            dispatcher = UnconfinedTestDispatcher(testScheduler),
+            noBackupStoreIOProvider = blankNoBackup,
+        )
+        val repaired = repairedStore.awaitInstallId()
+        assertTrue(repaired.isNotBlank())
+        assertEquals(repaired, blankNoBackup.textAt(MachineStore.DEVICE_MARKER_FILE_NAME))
+
+        val noMarkerStore = MachineStore(
+            storeIOProvider = InMemoryStoreIOProvider(),
+            dispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        val fallback = noMarkerStore.awaitInstallId()
+        assertTrue(fallback.isNotBlank())
+        assertNull(noMarkerStore.installId.value)
+        assertEquals(fallback, noMarkerStore.awaitInstallId())
+    }
 }
